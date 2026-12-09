@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from minibrain.bpe import BOS_ID, ByteBPETokenizer
+from minibrain.data import build_default_corpus
 
 
 def test_bpe_lossless_korean_english_emoji_roundtrip() -> None:
@@ -47,3 +49,17 @@ def test_bpe_deterministic_and_save_load(tmp_path: Path) -> None:
     assert tok3.merges == tok1.merges
     probe = "RMSNorm RoPE 테스트!"
     assert tok3.encode(probe, add_bos=True) == tok1.encode(probe, add_bos=True)
+
+
+def test_bpe_vocab_600_speed_and_determinism() -> None:
+    corpus_text = "\n".join(build_default_corpus())
+    t0 = time.monotonic()
+    tok1 = ByteBPETokenizer.train(corpus_text, vocab_size=600, min_freq=2)
+    elapsed = time.monotonic() - t0
+    tok2 = ByteBPETokenizer.train(corpus_text, vocab_size=600, min_freq=2)
+
+    assert tok1.merges == tok2.merges
+    assert tok1.vocab_size == 600
+    assert elapsed < 3.0
+    sample = "한국어와 영어 Byte-BPE 동시 왕복 테스트! Case 99"
+    assert tok1.decode(tok1.encode(sample, add_bos=True, add_eos=True)) == sample

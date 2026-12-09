@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Iterable
 
 import torch
+
+from .cli_common import cosine_lr  # re-exported for backward compatibility
 
 
 def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
@@ -171,24 +172,6 @@ def build_optimizer(
         betas=(0.9, 0.95),
         eps=1e-8,
     )
-
-
-def cosine_lr(
-    step: int,
-    total_steps: int,
-    max_lr: float,
-    min_lr_ratio: float = 0.1,
-    warmup_ratio: float = 0.1,
-) -> float:
-    if total_steps <= 1:
-        return max_lr
-    warmup = max(1, int(total_steps * warmup_ratio))
-    if step < warmup:
-        return max_lr * float(step + 1) / float(warmup)
-    progress = float(step - warmup) / float(max(1, total_steps - warmup))
-    progress = min(1.0, max(0.0, progress))
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return max_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
 
 
 def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:

@@ -1,8 +1,7 @@
-"""PyTorch training, VAL_BPB evaluation, generation, and checkpoint CLI for MiniBrain Step 2."""
+"""PyTorch training, VAL_BPB evaluation, time-budget loop, grad accumulation, and checkpoint CLI."""
 
 from __future__ import annotations
 
-import argparse
 import math
 import random
 import sys
@@ -14,10 +13,12 @@ import torch
 import torch.nn.functional as F
 
 from .bpe import ByteBPETokenizer
+from .cli_common import build_arg_parser, cosine_lr, cosine_lr_progress
 from .config import ModelConfig, build_config
 from .data import encode_stream, load_corpus, split_docs
+from .data_prep import load_cached_dataset
 from .model_torch import ModernGPT
-from .optim_torch import build_optimizer, cosine_lr, set_optimizer_lr
+from .optim_torch import build_optimizer, set_optimizer_lr
 
 
 def resolve_device(requested: str = "auto") -> torch.device:
@@ -88,10 +89,11 @@ def generate_samples_torch(
     model: ModernGPT,
     tok: ByteBPETokenizer,
     device: torch.device,
-    prompt: str = "",
+    prompt: str = "[트랜스포머 구조]",
     n_samples: int = 2,
     max_new_tokens: int = 64,
-    temperature: float = 0.8,
+    temperature: float = 0.7,
+    top_k: int = 40,
 ) -> list[str]:
     prefix = tok.encode(prompt, add_bos=True, add_eos=False)
     if len(prefix) > model.cfg.block_size - 1:
@@ -103,11 +105,31 @@ def generate_samples_torch(
             idx,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
-            top_k=40,
+            top_k=top_k,
             eos_id=tok.bos_id,
         )
         out.append(tok.decode(gen[0].tolist()))
     return out
+
+
+def _prepare_streams(
+    data_dir: Path | None,
+    corpus_path: Path | None,
+    vocab_size: int,
+    seed: int,
+    preloaded: tuple[ByteBPETokenizer, list[int], list[int]] | None,
+) -> tuple[ByteBPETokenizer, list[int], list[int]]:
+    if preloaded is not None:
+        return preloaded
+    if data_dir is not None:
+        tok, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+        return tok, train_stream, val_stream
+    docs = load_corpus(corpus_path)
+    train_docs, val_docs = split_docs(docs, seed=seed)
+    tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=vocab_size)
+    train_stream, _ = encode_stream(train_docs, tok)
+    val_stream, _ = encode_stream(val_docs, tok)
+    return tok, train_stream, val_stream
 
 
 def run_training_torch(
@@ -119,19 +141,25 @@ def run_training_torch(
     vocab_size: int = 512,
     optim_name: str = "adamw",
     steps: int = 80,
+    time_budget: float = 0.0,
     batch_size: int = 8,
+    grad_accum: int = 1,
     lr: float = 3e-3,
     seed: int = 42,
     device_str: str = "auto",
     corpus_path: Path | None = None,
+    data_dir: Path | None = None,
     load_path: Path | None = None,
+    preloaded: tuple[ByteBPETokenizer, list[int], list[int]] | None = None,
+    prompt: str = "[트랜스포머 구조]",
+    temp: float = 0.7,
+    top_k: int = 40,
+    max_new_tokens: int = 64,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
-
-    docs = load_corpus(corpus_path)
-    train_docs, val_docs = split_docs(docs, seed=seed)
+    grad_accum = max(1, int(grad_accum))
 
     if load_path is not None:
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
@@ -139,8 +167,21 @@ def run_training_torch(
         cfg = ModelConfig.from_dict(ckpt["config"])
         model = ModernGPT(cfg).to(device)
         model.load_state_dict(ckpt["weights"])
+        if data_dir is not None:
+            _, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+        else:
+            docs = load_corpus(corpus_path)
+            train_docs, val_docs = split_docs(docs, seed=seed)
+            train_stream, _ = encode_stream(train_docs, tok)
+            val_stream, _ = encode_stream(val_docs, tok)
     else:
-        tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=vocab_size)
+        tok, train_stream, val_stream = _prepare_streams(
+            data_dir=data_dir,
+            corpus_path=corpus_path,
+            vocab_size=vocab_size,
+            seed=seed,
+            preloaded=preloaded,
+        )
         cfg = build_config(
             preset=preset,
             vocab_size=tok.vocab_size,
@@ -151,32 +192,57 @@ def run_training_torch(
         )
         model = ModernGPT(cfg).to(device)
 
-    train_stream, _ = encode_stream(train_docs, tok)
-    val_stream, _ = encode_stream(val_docs, tok)
-
     init_val_loss, init_val_bpb = evaluate_torch(model, val_stream, tok, device)
-    before_samples = generate_samples_torch(model, tok, device, prompt="작은 모델은", n_samples=2)
+    before_samples = generate_samples_torch(
+        model,
+        tok,
+        device,
+        prompt=prompt,
+        n_samples=2,
+        max_new_tokens=max_new_tokens,
+        temperature=temp,
+        top_k=top_k,
+    )
 
     optimizer = build_optimizer(model, optim_name=optim_name, lr=lr, weight_decay=0.01)
     model.train()
     tokens_seen = 0
     step_logs: list[tuple[int, float]] = []
+    use_budget = time_budget > 0.0 and steps > 0
+    step_idx = 0
 
     t0 = time.monotonic()
-    for step in range(steps):
-        lr_t = cosine_lr(step, steps, lr)
+    while True:
+        if use_budget:
+            elapsed_now = time.monotonic() - t0
+            if step_idx > 0 and elapsed_now >= time_budget:
+                break
+            lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
+        else:
+            if step_idx >= steps:
+                break
+            lr_t = cosine_lr(step_idx, steps, lr)
+
         set_optimizer_lr(optimizer, lr_t)
-        x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
-        _, loss = model(x, y)
-        assert loss is not None
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        accum_loss = 0.0
+        for _ in range(grad_accum):
+            x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
+            _, micro_loss = model(x, y)
+            assert micro_loss is not None
+            (micro_loss / float(grad_accum)).backward()
+            accum_loss += float(micro_loss.item()) / float(grad_accum)
+            tokens_seen += x.numel()
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+        step_idx += 1
 
-        tokens_seen += x.numel()
-        if step == 0 or (step + 1) % max(1, steps // 4) == 0 or step == steps - 1:
-            step_logs.append((step + 1, float(loss.item())))
+        if use_budget:
+            if step_idx == 1 or step_idx % 20 == 0:
+                step_logs.append((step_idx, accum_loss))
+        elif step_idx == 1 or step_idx % max(1, steps // 4) == 0 or step_idx == steps:
+            step_logs.append((step_idx, accum_loss))
 
     elapsed = max(1e-6, time.monotonic() - t0)
     final_val_loss, final_val_bpb = evaluate_torch(model, val_stream, tok, device)
@@ -188,6 +254,7 @@ def run_training_torch(
         "device": str(device),
         "params": model.count_parameters(),
         "vocab_size": tok.vocab_size,
+        "steps_run": step_idx,
         "init_val_loss": init_val_loss,
         "final_val_loss": final_val_loss,
         "init_val_bpb": init_val_bpb,
@@ -199,30 +266,8 @@ def run_training_torch(
     }
 
 
-def build_arg_parser(description: str = "MiniBrain PyTorch training CLI") -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--preset", default="micro", choices=["micro", "nano", "small", "base"])
-    parser.add_argument("--norm", default="rms", choices=["rms", "layer"])
-    parser.add_argument("--pos", default="rope", choices=["rope", "learned"])
-    parser.add_argument("--mlp", default="swiglu", choices=["swiglu", "relu"])
-    parser.add_argument("--n-kv-head", type=int, default=None)
-    parser.add_argument("--vocab-size", type=int, default=512)
-    parser.add_argument("--optim", default="adamw", choices=["adamw", "muon"])
-    parser.add_argument("--steps", type=int, default=80)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=3e-3)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--corpus", type=Path, default=None)
-    parser.add_argument("--prompt", default="작은 모델은")
-    parser.add_argument("--samples", type=int, default=3)
-    parser.add_argument("--save", type=Path, default=None)
-    parser.add_argument("--load", type=Path, default=None)
-    return parser
-
-
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    args = build_arg_parser("MiniBrain PyTorch training CLI").parse_args(argv)
     res = run_training_torch(
         preset=args.preset,
         norm=args.norm,
@@ -232,12 +277,19 @@ def main(argv: list[str] | None = None) -> int:
         vocab_size=args.vocab_size,
         optim_name=args.optim,
         steps=args.steps,
+        time_budget=args.time_budget,
         batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
         lr=args.lr,
         seed=args.seed,
         device_str=args.device,
         corpus_path=args.corpus,
+        data_dir=args.data_dir,
         load_path=args.load,
+        prompt=args.prompt,
+        temp=args.temp,
+        top_k=args.top_k,
+        max_new_tokens=args.max_new_tokens,
     )
 
     cfg: ModelConfig = res["config"]
@@ -248,13 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"MiniBrain PyTorch | device={res['device']} | preset={args.preset} | params={res['params']:,} "
         f"| vocab={res['vocab_size']} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
-        f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={args.optim}"
+        f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={args.optim} | grad_accum={args.grad_accum}"
     )
     for i, s in enumerate(res["before_samples"], start=1):
         print(f"  before {i}: {s}")
+    total_lbl = "budget" if (args.time_budget > 0.0 and args.steps > 0) else str(args.steps)
     for st, lv in res["step_logs"]:
-        print(f"  step {st:4d}/{args.steps:<4d} | train_loss={lv:.4f}")
+        print(f"  step {st:4d}/{total_lbl:<6} | train_loss={lv:.4f}")
 
+    print(f"STEPS_RUN={res['steps_run']}")
     print(f"INIT_VAL_LOSS={res['init_val_loss']:.4f}")
     print(f"FINAL_VAL_LOSS={res['final_val_loss']:.4f}")
     print(f"INIT_VAL_BPB={res['init_val_bpb']:.4f}")
@@ -265,7 +319,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.samples > 0:
         torch.manual_seed(args.seed + 100)
         after = generate_samples_torch(
-            model, tok, device, prompt=args.prompt, n_samples=args.samples
+            model,
+            tok,
+            device,
+            prompt=args.prompt,
+            n_samples=args.samples,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temp,
+            top_k=args.top_k,
         )
         for i, s in enumerate(after, start=1):
             print(f"  after {i}: {s}")

@@ -1,4 +1,4 @@
-"""Native Apple Silicon MLX training CLI sharing flags and VAL_BPB metrics with train_torch."""
+"""Pure Apple Silicon MLX training CLI (never imports torch) supporting --data-dir, --time-budget, --grad-accum, and --top-k."""
 
 from __future__ import annotations
 
@@ -7,15 +7,14 @@ import math
 import random
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 from .bpe import ByteBPETokenizer
+from .cli_common import build_arg_parser, cosine_lr, cosine_lr_progress
 from .config import ModelConfig, build_config
 from .data import encode_stream, load_corpus, split_docs
+from .data_prep import load_cached_dataset
 from .model_mlx import MLXModernGPT, MLX_AVAILABLE, mx, nn, require_mlx
-from .optim_torch import cosine_lr
-from .train_torch import build_arg_parser
 
 
 def evaluate_mlx(
@@ -48,10 +47,11 @@ def evaluate_mlx(
 def generate_samples_mlx(
     model: MLXModernGPT,
     tok: ByteBPETokenizer,
-    prompt: str = "",
+    prompt: str = "[트랜스포머 구조]",
     n_samples: int = 2,
     max_new_tokens: int = 64,
-    temperature: float = 0.8,
+    temperature: float = 0.7,
+    top_k: int = 40,
 ) -> list[str]:
     require_mlx()
     prefix = tok.encode(prompt, add_bos=True, add_eos=False)
@@ -65,12 +65,31 @@ def generate_samples_mlx(
             cond = ids[-model.cfg.block_size :]
             logits = model(mx.array([cond], dtype=mx.int32))
             next_logits = logits[0, -1, :] / temp
+            if top_k > 0:
+                k = min(top_k, int(next_logits.shape[-1]))
+                thresh = mx.min(mx.topk(next_logits, k))
+                next_logits = mx.where(next_logits < thresh, -1e9, next_logits)
             next_id = int(mx.random.categorical(next_logits).item())
             if next_id == tok.bos_id:
                 break
             ids.append(next_id)
         out.append(tok.decode(ids))
     return out
+
+
+def _sample_batch_mlx(
+    stream: list[int], batch_size: int, block_size: int, rng: random.Random
+) -> tuple[Any, Any]:
+    max_start = len(stream) - block_size - 1
+    if max_start <= 0:
+        eff_len = len(stream) - 1
+        x_row = stream[:eff_len]
+        y_row = stream[1 : eff_len + 1]
+        return mx.array([x_row] * batch_size, dtype=mx.int32), mx.array([y_row] * batch_size, dtype=mx.int32)
+    starts = [rng.randint(0, max_start) for _ in range(batch_size)]
+    xb = mx.array([stream[s : s + block_size] for s in starts], dtype=mx.int32)
+    yb = mx.array([stream[s + 1 : s + 1 + block_size] for s in starts], dtype=mx.int32)
+    return xb, yb
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,12 +103,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten
+    from mlx.utils import tree_flatten, tree_map
 
     mx.random.seed(args.seed)
     rng = random.Random(args.seed)
-    docs = load_corpus(args.corpus)
-    train_docs, val_docs = split_docs(docs, seed=args.seed)
+    grad_accum = max(1, int(args.grad_accum))
 
     if args.load is not None:
         base = args.load.resolve()
@@ -98,8 +116,23 @@ def main(argv: list[str] | None = None) -> int:
         cfg = ModelConfig.from_dict(meta["config"])
         model = MLXModernGPT(cfg)
         model.load_weights(str(base))
+        if args.data_dir is not None:
+            _, train_stream, val_stream, _ = load_cached_dataset(args.data_dir)
+        else:
+            docs = load_corpus(args.corpus)
+            train_docs, val_docs = split_docs(docs, seed=args.seed)
+            train_stream, _ = encode_stream(train_docs, tok)
+            val_stream, _ = encode_stream(val_docs, tok)
     else:
-        tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=args.vocab_size)
+        if args.data_dir is not None:
+            tok, train_stream, val_stream, _ = load_cached_dataset(args.data_dir)
+        else:
+            docs = load_corpus(args.corpus)
+            train_docs, val_docs = split_docs(docs, seed=args.seed)
+            tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=args.vocab_size)
+            train_stream, _ = encode_stream(train_docs, tok)
+            val_stream, _ = encode_stream(val_docs, tok)
+
         cfg = build_config(
             preset=args.preset,
             vocab_size=tok.vocab_size,
@@ -112,11 +145,17 @@ def main(argv: list[str] | None = None) -> int:
 
     mx.eval(model.parameters())
     param_count = sum(v.size for _, v in tree_flatten(model.parameters()))
-    train_stream, _ = encode_stream(train_docs, tok)
-    val_stream, _ = encode_stream(val_docs, tok)
 
     init_val_loss, init_val_bpb = evaluate_mlx(model, val_stream, tok)
-    before = generate_samples_mlx(model, tok, prompt=args.prompt, n_samples=2)
+    before = generate_samples_mlx(
+        model,
+        tok,
+        prompt=args.prompt,
+        n_samples=2,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temp,
+        top_k=args.top_k,
+    )
 
     if args.optim == "muon":
         print("[안내] MLX 백엔드는 현재 AdamW 옵티마이저로 학습합니다 (Muon 직교화는 train_torch.py 지원).")
@@ -128,22 +167,49 @@ def main(argv: list[str] | None = None) -> int:
         return nn.losses.cross_entropy(logits, y, reduction="mean")
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
-    max_start = max(1, len(train_stream) - cfg.block_size - 1)
     tokens_seen = 0
     step_logs: list[tuple[int, float]] = []
+    use_budget = args.time_budget > 0.0 and args.steps > 0
+    step_idx = 0
 
     t0 = time.monotonic()
-    for step in range(args.steps):
-        optimizer.learning_rate = cosine_lr(step, args.steps, args.lr)
-        starts = [rng.randint(0, max_start) for _ in range(args.batch_size)]
-        xb = mx.array([train_stream[s : s + cfg.block_size] for s in starts], dtype=mx.int32)
-        yb = mx.array([train_stream[s + 1 : s + 1 + cfg.block_size] for s in starts], dtype=mx.int32)
-        loss, grads = loss_and_grad(model, xb, yb)
-        optimizer.update(model, grads)
-        mx.eval(model.parameters(), optimizer.state, loss)
-        tokens_seen += args.batch_size * cfg.block_size
-        if step == 0 or (step + 1) % max(1, args.steps // 4) == 0 or step == args.steps - 1:
-            step_logs.append((step + 1, float(loss.item())))
+    while True:
+        if use_budget:
+            elapsed_now = time.monotonic() - t0
+            if step_idx > 0 and elapsed_now >= args.time_budget:
+                break
+            optimizer.learning_rate = cosine_lr_progress(elapsed_now / args.time_budget, args.lr)
+        else:
+            if step_idx >= args.steps:
+                break
+            optimizer.learning_rate = cosine_lr(step_idx, args.steps, args.lr)
+
+        acc_grads = None
+        acc_loss = 0.0
+        for _ in range(grad_accum):
+            xb, yb = _sample_batch_mlx(train_stream, args.batch_size, cfg.block_size, rng)
+            loss, grads = loss_and_grad(model, xb, yb)
+            mx.eval(loss, grads)
+            acc_loss += float(loss.item()) / float(grad_accum)
+            if acc_grads is None:
+                acc_grads = grads
+            else:
+                acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
+            tokens_seen += args.batch_size * cfg.block_size
+
+        if grad_accum > 1 and acc_grads is not None:
+            inv_ga = 1.0 / float(grad_accum)
+            acc_grads = tree_map(lambda g: g * inv_ga, acc_grads)
+
+        optimizer.update(model, acc_grads)
+        mx.eval(model.parameters(), optimizer.state)
+        step_idx += 1
+
+        if use_budget:
+            if step_idx == 1 or step_idx % 20 == 0:
+                step_logs.append((step_idx, acc_loss))
+        elif step_idx == 1 or step_idx % max(1, args.steps // 4) == 0 or step_idx == args.steps:
+            step_logs.append((step_idx, acc_loss))
 
     elapsed = max(1e-6, time.monotonic() - t0)
     final_val_loss, final_val_bpb = evaluate_mlx(model, val_stream, tok)
@@ -151,13 +217,15 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"MiniBrain MLX | device={mx.default_device()} | preset={args.preset} | params={param_count:,} "
         f"| vocab={tok.vocab_size} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
-        f"| kv_heads={cfg.n_kv_head}/{cfg.n_head}"
+        f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | grad_accum={grad_accum}"
     )
     for i, s in enumerate(before, start=1):
         print(f"  before {i}: {s}")
+    total_lbl = "budget" if use_budget else str(args.steps)
     for st, lv in step_logs:
-        print(f"  step {st:4d}/{args.steps:<4d} | train_loss={lv:.4f}")
+        print(f"  step {st:4d}/{total_lbl:<6} | train_loss={lv:.4f}")
 
+    print(f"STEPS_RUN={step_idx}")
     print(f"INIT_VAL_LOSS={init_val_loss:.4f}")
     print(f"FINAL_VAL_LOSS={final_val_loss:.4f}")
     print(f"INIT_VAL_BPB={init_val_bpb:.4f}")
@@ -166,7 +234,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"ELAPSED_SEC={elapsed:.2f}")
 
     if args.samples > 0:
-        after = generate_samples_mlx(model, tok, prompt=args.prompt, n_samples=args.samples)
+        after = generate_samples_mlx(
+            model,
+            tok,
+            prompt=args.prompt,
+            n_samples=args.samples,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temp,
+            top_k=args.top_k,
+        )
         for i, s in enumerate(after, start=1):
             print(f"  after {i}: {s}")
 
