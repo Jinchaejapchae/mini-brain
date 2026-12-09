@@ -338,7 +338,11 @@ class ModernGPT(nn.Module):
 
         loss: Optional[torch.Tensor] = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            loss = F.cross_entropy(
+                logits.view(-1, logits.size(-1)),
+                targets.view(-1),
+                ignore_index=-100,
+            )
             if self.training and self.last_aux_loss is not None:
                 loss = loss + self.cfg.moe_aux_coef * self.last_aux_loss
         return logits, loss

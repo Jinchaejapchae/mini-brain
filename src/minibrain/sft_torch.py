@@ -1,0 +1,368 @@
+"""From-scratch ChatML Supervised Fine-Tuning (SFT) with assistant-only loss masking."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .bpe import ByteBPETokenizer
+from .cli_common import cosine_lr
+from .config import PRESETS, ModelConfig, build_config
+from .model_torch import ModernGPT
+from .optim_torch import build_optimizer, set_optimizer_lr
+from .posttrain_data import (
+    CHATML_END,
+    DEFAULT_SYSTEM_PROMPT,
+    format_chat_prompt,
+    generate_reasoning_dataset,
+)
+from .train_torch import (
+    generate_samples_torch,
+    resolve_amp_dtype,
+    resolve_device,
+    save_torch_checkpoint,
+)
+
+
+def encode_sft_example(
+    tok: ByteBPETokenizer,
+    user_prompt: str,
+    assistant_response: str,
+    block_size: int,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+) -> tuple[list[int], list[int]]:
+    """Tokenize ChatML example into (x, y) with prompt target positions strictly masked as -100."""
+    prompt_str = format_chat_prompt(user_prompt, system_prompt=system_prompt)
+    prompt_ids = tok.encode(prompt_str, add_bos=True, add_eos=False)
+    resp_ids = tok.encode(assistant_response + CHATML_END, add_bos=False, add_eos=True)
+    if not resp_ids:
+        resp_ids = [tok.bos_id]
+
+    max_full = block_size + 1
+    if len(prompt_ids) + len(resp_ids) > max_full:
+        min_resp = min(len(resp_ids), max(4, block_size // 3))
+        max_prompt = max(1, max_full - min_resp)
+        if len(prompt_ids) > max_prompt:
+            if max_prompt == 1:
+                prompt_ids = [tok.bos_id]
+            else:
+                prompt_ids = [tok.bos_id] + prompt_ids[-(max_prompt - 1) :]
+        avail_resp = max(1, max_full - len(prompt_ids))
+        resp_ids = resp_ids[:avail_resp]
+
+    full = prompt_ids + resp_ids
+    x = full[:-1]
+    y = list(full[1:])
+    mask_len = max(0, len(prompt_ids) - 1)
+    for i in range(mask_len):
+        y[i] = -100
+    return x, y
+
+
+def collate_sft_batch(
+    examples: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    max_len = max(len(x) for x, _ in examples)
+    xb: list[list[int]] = []
+    yb: list[list[int]] = []
+    for x, y in examples:
+        pad_n = max_len - len(x)
+        xb.append(x + [pad_id] * pad_n)
+        yb.append(y + [-100] * pad_n)
+    return (
+        torch.tensor(xb, dtype=torch.long, device=device),
+        torch.tensor(yb, dtype=torch.long, device=device),
+    )
+
+
+def _extract_record(raw: dict[str, Any]) -> dict[str, str]:
+    msgs = raw.get("messages")
+    if isinstance(msgs, list):
+        sys_txt = DEFAULT_SYSTEM_PROMPT
+        user_txt = ""
+        asst_txt = ""
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = str(msg.get("content") or "")
+            if role == "system":
+                sys_txt = content
+            elif role == "user":
+                user_txt = content
+            elif role == "assistant":
+                asst_txt = content
+        return {"system": sys_txt, "prompt": user_txt, "response": asst_txt}
+    return {
+        "system": str(raw.get("system") or DEFAULT_SYSTEM_PROMPT),
+        "prompt": str(raw.get("prompt") or ""),
+        "response": str(raw.get("response") or ""),
+    }
+
+
+def _read_jsonl_records(path: Path) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for line in path.resolve().read_text(encoding="utf-8").splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        rec = _extract_record(json.loads(clean))
+        if rec["prompt"] and rec["response"]:
+            out.append(rec)
+    return out
+
+
+def load_sft_records(
+    sft_data: Path | None = None,
+    val_data: Path | None = None,
+    n_examples: int = 120,
+    seed: int = 42,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    if sft_data is not None:
+        all_train = _read_jsonl_records(sft_data)
+        if val_data is not None:
+            return all_train, _read_jsonl_records(val_data)
+        sibling_val = sft_data.resolve().with_name("valid.jsonl")
+        if sft_data.name == "train.jsonl" and sibling_val.is_file():
+            return all_train, _read_jsonl_records(sibling_val)
+        shuffled = list(all_train)
+        random.Random(seed).shuffle(shuffled)
+        n_val = max(2, min(len(shuffled) - 1, int(round(len(shuffled) * 0.15))))
+        return shuffled[n_val:], shuffled[:n_val]
+
+    raw = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    records = [{"system": r["system"], "prompt": r["prompt"], "response": r["response"]} for r in raw]
+    random.Random(seed).shuffle(records)
+    n_val = max(2, min(len(records) - 1, int(round(len(records) * 0.15))))
+    return records[n_val:], records[:n_val]
+
+
+@torch.no_grad()
+def evaluate_sft_torch(
+    model: ModernGPT,
+    val_examples: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+    batch_size: int = 8,
+) -> float:
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    total_tokens = 0
+    for start in range(0, len(val_examples), batch_size):
+        batch = val_examples[start : start + batch_size]
+        x, y = collate_sft_batch(batch, pad_id=pad_id, device=device)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits, _ = model(x)
+        loss_sum = F.cross_entropy(
+            logits.float().view(-1, logits.size(-1)),
+            y.view(-1),
+            ignore_index=-100,
+            reduction="sum",
+        )
+        valid_tokens = int((y != -100).sum().item())
+        total_loss += float(loss_sum.item())
+        total_tokens += valid_tokens
+    if was_training:
+        model.train()
+    return total_loss / max(1, total_tokens)
+
+
+def run_sft_torch(
+    load_path: Path | None = None,
+    preset: str = "micro",
+    vocab_size: int = 768,
+    sft_data: Path | None = None,
+    val_data: Path | None = None,
+    n_examples: int = 120,
+    steps: int = 60,
+    batch_size: int = 8,
+    lr: float = 2e-3,
+    amp: str = "auto",
+    device_str: str = "auto",
+    seed: int = 42,
+    save_path: Path | None = None,
+) -> dict[str, Any]:
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+    device = resolve_device(device_str)
+    amp_dtype, use_scaler = resolve_amp_dtype(amp, device)
+
+    train_recs, val_recs = load_sft_records(
+        sft_data=sft_data,
+        val_data=val_data,
+        n_examples=n_examples,
+        seed=seed,
+    )
+
+    if load_path is not None:
+        ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
+        cfg = ModelConfig.from_dict(ckpt["config"])
+        model = ModernGPT(cfg).to(device)
+        model.load_state_dict(ckpt["weights"])
+    else:
+        sft_corpus = "\n".join(
+            format_chat_prompt(r["prompt"], r["system"]) + r["response"] + CHATML_END
+            for r in train_recs
+        )
+        tok = ByteBPETokenizer.train(sft_corpus, vocab_size=vocab_size)
+        cfg = build_config(preset=preset, vocab_size=tok.vocab_size)
+        model = ModernGPT(cfg).to(device)
+
+    train_ex = [
+        encode_sft_example(tok, r["prompt"], r["response"], cfg.block_size, r["system"])
+        for r in train_recs
+    ]
+    val_ex = [
+        encode_sft_example(tok, r["prompt"], r["response"], cfg.block_size, r["system"])
+        for r in val_recs
+    ]
+
+    init_val_loss = evaluate_sft_torch(
+        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=batch_size
+    )
+    optimizer = build_optimizer(model, optim_name="adamw", lr=lr, weight_decay=0.01)
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
+
+    model.train()
+    step_logs: list[tuple[int, float]] = []
+    t0 = time.monotonic()
+    for step_idx in range(steps):
+        lr_t = cosine_lr(step_idx, max(1, steps), lr)
+        set_optimizer_lr(optimizer, lr_t)
+        batch = [train_ex[rng.randrange(len(train_ex))] for _ in range(batch_size)]
+        x, y = collate_sft_batch(batch, pad_id=tok.bos_id, device=device)
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            _, loss = model(x, y)
+        assert loss is not None
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+        step_num = step_idx + 1
+        if step_num == 1 or step_num % max(1, steps // 4) == 0 or step_num == steps:
+            step_logs.append((step_num, float(loss.item())))
+
+    elapsed = max(1e-6, time.monotonic() - t0)
+    final_val_loss = evaluate_sft_torch(
+        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=batch_size
+    )
+
+    saved_path: Path | None = None
+    if save_path is not None:
+        saved_path = save_torch_checkpoint(
+            save_path,
+            cfg,
+            tok,
+            model,
+            optimizer=optimizer,
+            train_state={"stage": "sft", "steps": steps, "sft_val_loss": final_val_loss},
+        )
+
+    return {
+        "model": model,
+        "tokenizer": tok,
+        "config": cfg,
+        "device": str(device),
+        "params": model.count_parameters(),
+        "train_examples": len(train_ex),
+        "valid_examples": len(val_ex),
+        "steps_run": steps,
+        "init_val_loss": init_val_loss,
+        "final_val_loss": final_val_loss,
+        "elapsed_sec": elapsed,
+        "step_logs": step_logs,
+        "sample_prompt": val_recs[0]["prompt"],
+        "sample_system": val_recs[0]["system"],
+        "saved_path": saved_path,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MiniBrain PyTorch ChatML SFT CLI")
+    parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument("--preset", default="micro", choices=sorted(PRESETS))
+    parser.add_argument("--vocab-size", type=int, default=768)
+    parser.add_argument("--sft-data", type=Path, default=None)
+    parser.add_argument("--val-data", type=Path, default=None)
+    parser.add_argument("--n-examples", type=int, default=120)
+    parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--amp", default="auto", choices=["auto", "bf16", "fp16", "none"])
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--save", type=Path, default=None)
+    parser.add_argument("--samples", type=int, default=1)
+    args = parser.parse_args(argv)
+
+    res = run_sft_torch(
+        load_path=args.load,
+        preset=args.preset,
+        vocab_size=args.vocab_size,
+        sft_data=args.sft_data,
+        val_data=args.val_data,
+        n_examples=args.n_examples,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        amp=args.amp,
+        device_str=args.device,
+        seed=args.seed,
+        save_path=args.save,
+    )
+
+    print(
+        f"MiniBrain SFT | device={res['device']} | params={res['params']:,} "
+        f"| train={res['train_examples']} | val={res['valid_examples']} | steps={res['steps_run']}"
+    )
+    for st, lv in res["step_logs"]:
+        print(f"  step {st:4d}/{res['steps_run']:<4} | sft_loss={lv:.4f}")
+    print(f"STEPS_RUN={res['steps_run']}")
+    print(f"SFT_INIT_VAL_LOSS={res['init_val_loss']:.4f}")
+    print(f"SFT_FINAL_VAL_LOSS={res['final_val_loss']:.4f}")
+    print(f"ELAPSED_SEC={res['elapsed_sec']:.2f}")
+
+    if args.samples > 0:
+        chat_prefix = format_chat_prompt(res["sample_prompt"], res["sample_system"])
+        gens = generate_samples_torch(
+            res["model"],
+            res["tokenizer"],
+            torch.device(res["device"]),
+            prompt=chat_prefix,
+            n_samples=args.samples,
+            max_new_tokens=64,
+            temperature=0.6,
+            top_k=30,
+        )
+        for i, g in enumerate(gens, start=1):
+            print(f"  sample {i}: {g}")
+
+    if res["saved_path"] is not None:
+        print(f"CHECKPOINT_SAVED={res['saved_path']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

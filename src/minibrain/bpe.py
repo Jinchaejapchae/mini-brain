@@ -52,6 +52,7 @@ class ByteBPETokenizer:
         self._token_lens: dict[int, int] = {
             k: (1 if k == BOS_ID else len(v)) for k, v in token_bytes.items()
         }
+        self._encode_cache: dict[bytes, tuple[int, ...]] = {}
 
     @classmethod
     def train(cls, text: str, vocab_size: int = 512, min_freq: int = 2) -> ByteBPETokenizer:
@@ -132,8 +133,15 @@ class ByteBPETokenizer:
 
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:
         ids: list[int] = [self.bos_id] if add_bos else []
+        cache = self._encode_cache
         for chunk in CHUNK_RE.findall(text):
-            ids.extend(self._encode_chunk(chunk.encode("utf-8")))
+            cb = chunk.encode("utf-8")
+            cached = cache.get(cb)
+            if cached is None:
+                cached = tuple(self._encode_chunk(cb))
+                if len(cache) < 65536:
+                    cache[cb] = cached
+            ids.extend(cached)
         if add_eos:
             ids.append(self.bos_id)
         return ids

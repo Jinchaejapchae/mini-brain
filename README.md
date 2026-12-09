@@ -12,9 +12,15 @@
 | `src/minibrain/config.py` | `micro` · `nano` · `small` · `base` 프리셋 및 `--attn gqa\|sda\|hybrid`, `--mlp swiglu\|relu\|moe` 설정 |
 | `src/minibrain/model_torch.py` | PyTorch `ModernGPT` (`GQA`, Upstage `SolarDeltaAttention`, `Hybrid`, `SwiGLU`, `Top-2 MoE`) |
 | `src/minibrain/optim_torch.py` | `AdamW` + 5-step Newton-Schulz 직교화 `MuonAdamW` |
-| `src/minibrain/train_torch.py` | CUDA · Apple MPS · CPU 학습 + 시간 예산 + Gradient Accumulation |
+| `src/minibrain/train_torch.py` | CUDA (`bf16`/`fp16` AMP, `--compile`) · Apple MPS · CPU 학습 + `--save-every`/`--resume` |
 | `src/minibrain/model_mlx.py` | Apple Silicon 네이티브 MLX `MLXModernGPT` 대칭 구현 (`GQA`, `SDA`, `Hybrid`, `MoE`) |
 | `src/minibrain/train_mlx.py` | `torch` 미로딩 순수 Apple MLX 학습 + `--time-budget` + `--grad-accum` + Top-K 샘플링 |
+| `src/minibrain/posttrain_data.py` | ChatML SFT/GRPO 데이터셋, 검증 가능 보상 함수(`format`/`correctness`/`concise`), 비밀필터 내보내기 |
+| `src/minibrain/sft_torch.py` | 바닥부터 구현한 PyTorch SFT (응답 토큰 전용 `-100` 마스킹 손실) |
+| `src/minibrain/grpo_torch.py` | 바닥부터 구현한 PyTorch GRPO/RLVR (그룹 상대 이점 + Schulman KL 패널티) |
+| `colab/pretrain_colab.py` | Colab T4/L4/A100 VRAM 자동 감지 `small`/`base` GPU 사전학습 런처 |
+| `colab/finetune_grpo_gguf_colab.py` | Unsloth+TRL `Qwen3.5-4B` SFT+GRPO → `Q4_K_M` `.gguf` 변환기 (`PocketPal AI`/`Qwen AI`) |
+| `scripts/finetune_mlx_mac.sh` | M4 맥북 16GB 로컬 `mlx-lm` LoRA SFT + Fuse 스크립트 |
 | `src/minibrain/ablate.py` | Step 2(`legacy` vs `modern`+`muon`) 및 Step 4(`GQA` vs `SDA` vs `Hybrid` vs `MoE`) A/B 비교 |
 | `scripts/init_experiment.sh` | 실험 브랜치에서 잠긴 채점기(`experiment_loop.py`) 기준선을 1줄로 고정 |
 
@@ -57,7 +63,21 @@ Step 4 4종 아키텍처 공정 A/B 비교 (`gqa_swiglu` · `sda_swiglu` · `hyb
 ~/mini-brain/.venv/bin/python -m minibrain.ablate --suite step4 --data-dir ~/mini-brain/data/wiki-ko --preset micro --steps 80 --seed 42
 ```
 
-## 3. 자동 탐색 루프 & 단위 테스트
+## 3. Step 5 — Colab GPU 스케일업 & SFT/GRPO 후처리·경량 배포
+
+PyTorch SFT + GRPO 기초 체인 (로컬/Colab 공용):
+```zsh
+~/mini-brain/.venv/bin/python -m minibrain.sft_torch --preset micro --n-examples 80 --steps 40 --save ~/mini-brain/runs/sft_micro.pt && ~/mini-brain/.venv/bin/python -m minibrain.grpo_torch --load ~/mini-brain/runs/sft_micro.pt --steps 8 --group-size 4 --save ~/mini-brain/runs/grpo_micro.pt
+```
+
+M4 맥북 16GB 로컬 `mlx-lm` LoRA SFT + Fuse (`--dry-run`으로 명령 먼저 확인):
+```zsh
+bash ~/mini-brain/scripts/finetune_mlx_mac.sh --dry-run
+```
+
+Google Colab 실전 스케일업·GGUF 내보내기: `colab/MiniBrain_Step5_Colab.ipynb` 파일을 Colab에 업로드해 GPU 런타임에서 실행하세요 (`pretrain_colab.py` + `finetune_grpo_gguf_colab.py` 포함).
+
+## 4. 자동 탐색 루프 & 단위 테스트
 
 실험 브랜치에서 기준선(`VAL_BPB`) 잠금:
 ```zsh

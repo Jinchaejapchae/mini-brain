@@ -1,0 +1,288 @@
+"""Turnkey Unsloth + TRL Qwen3.5 SFT + GRPO fine-tuning & GGUF export for PocketPal AI / Qwen AI.app."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from minibrain.posttrain_data import (  # noqa: E402
+    DEFAULT_SYSTEM_PROMPT,
+    concise_korean_reward,
+    correctness_reward,
+    format_reward,
+    score_reasoning_response,
+    write_posttrain_jsonl,
+)
+
+
+def resolve_precision(precision: str, vram_gb: float) -> tuple[bool, str]:
+    """Return (load_in_4bit, mode_label) respecting Unsloth Qwen3.5 quantization guidance."""
+    if precision == "bf16":
+        return False, "bf16"
+    if precision == "4bit":
+        return True, "4bit"
+    if vram_gb >= 20.0:
+        return False, "bf16"
+    return True, "4bit_t4_fallback"
+
+
+def _completion_to_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, list):
+        parts: list[str] = []
+        for msg in item:
+            if isinstance(msg, dict) and msg.get("content") is not None:
+                parts.append(str(msg["content"]))
+        return "\n".join(parts)
+    if isinstance(item, dict) and item.get("content") is not None:
+        return str(item["content"])
+    return str(item)
+
+
+def build_trl_reward_funcs() -> list[Any]:
+    """Build TRL GRPOTrainer-compatible verifiable reward callables backed by minibrain.posttrain_data."""
+
+    def trl_format_reward(completions: list[Any], **kwargs: Any) -> list[float]:
+        return [format_reward(_completion_to_text(c)) for c in completions]
+
+    def trl_correctness_reward(
+        completions: list[Any],
+        answer: list[str] | None = None,
+        **kwargs: Any,
+    ) -> list[float]:
+        golds = answer or [""] * len(completions)
+        return [
+            correctness_reward(_completion_to_text(c), str(g))
+            for c, g in zip(completions, golds)
+        ]
+
+    def trl_korean_style_reward(completions: list[Any], **kwargs: Any) -> list[float]:
+        return [concise_korean_reward(_completion_to_text(c)) for c in completions]
+
+    trl_format_reward.__name__ = "format_reward"
+    trl_correctness_reward.__name__ = "correctness_reward"
+    trl_korean_style_reward.__name__ = "concise_korean_reward"
+    return [trl_format_reward, trl_correctness_reward, trl_korean_style_reward]
+
+
+def _detect_vram_gb() -> float:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return round(float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
+    d = data_dir.resolve()
+    req = ("train.jsonl", "valid.jsonl", "grpo_train.jsonl")
+    if all((d / name).is_file() for name in req):
+        return d
+    write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
+    return d
+
+
+def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        clean = line.strip()
+        if clean:
+            rows.append(json.loads(clean))
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Unsloth Qwen3.5 SFT + GRPO + GGUF export pipeline for Colab GPU.")
+    parser.add_argument("--base-model", default="unsloth/Qwen3.5-4B")
+    parser.add_argument("--stage", default="both", choices=["sft", "grpo", "both"])
+    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "4bit"])
+    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--n-examples", type=int, default=240)
+    parser.add_argument("--max-seq-length", type=int, default=2048)
+    parser.add_argument("--lora-rank", type=int, default=16)
+    parser.add_argument("--sft-steps", type=int, default=120)
+    parser.add_argument("--grpo-steps", type=int, default=100)
+    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--quant", default="q4_k_m", choices=["q4_k_m", "q5_k_m", "q8_0"])
+    parser.add_argument("--drive-export-dir", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--dry-run", action="store_true", default=False)
+    args = parser.parse_args(argv)
+
+    out_dir = (args.out_dir or (REPO_ROOT / "runs" / "finetune_qwen35")).resolve()
+    data_dir = _ensure_posttrain_data(
+        args.data_dir or (out_dir / "data"),
+        n_examples=args.n_examples,
+        seed=args.seed,
+    )
+    vram_gb = _detect_vram_gb()
+    load_in_4bit, precision_mode = resolve_precision(args.precision, vram_gb)
+    reward_funcs = build_trl_reward_funcs()
+
+    grpo_rows = _load_jsonl_rows(data_dir / "grpo_train.jsonl")
+    sample = grpo_rows[0]
+    probe_scores = score_reasoning_response(sample["response"], sample["answer"])
+
+    print(f"BASE_MODEL={args.base_model}")
+    print(f"STAGE={args.stage}")
+    print(f"PRECISION_MODE={precision_mode} (load_in_4bit={load_in_4bit}, vram_gb={vram_gb})")
+    print(f"EXPORT_QUANT={args.quant}")
+    print(f"REWARD_FUNCS={len(reward_funcs)}")
+    print(f"DATA_DIR={data_dir}")
+    print(f"SAMPLE_GOLD_SCORE={probe_scores['total']:.2f}")
+
+    if load_in_4bit and "qwen3.5" in args.base_model.lower():
+        print(
+            "[안내] Qwen3.5는 Unsloth 권장 사항상 L4/A100에서 bf16 LoRA가 더 안정적이며, T4(16GB)에서는 4bit로 폴백합니다.",
+            file=sys.stderr,
+        )
+
+    if args.dry_run:
+        print("DRY_RUN_OK=1")
+        return 0
+
+    try:
+        import transformers
+        from datasets import Dataset  # type: ignore[import-not-found]
+        from unsloth import FastLanguageModel  # type: ignore[import-not-found]
+        from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        print(
+            f"[오류] Colab GPU 실행 패키지가 누락되었습니다: {exc}\n"
+            "설치 예시: pip install --upgrade unsloth trl 'transformers>=5.0.0' datasets",
+            file=sys.stderr,
+        )
+        return 2
+
+    if "qwen3.5" in args.base_model.lower():
+        major = int(str(transformers.__version__).split(".", 1)[0])
+        if major < 5:
+            print(
+                f"[오류] {args.base_model}는 transformers>=5가 필요합니다 (현재: {transformers.__version__}).",
+                file=sys.stderr,
+            )
+            return 2
+
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=args.base_model,
+        max_seq_length=args.max_seq_length,
+        load_in_4bit=load_in_4bit,
+        fast_inference=False,
+    )
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=args.lora_rank,
+        target_modules=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ],
+        lora_alpha=args.lora_rank,
+        lora_dropout=0,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+        random_state=args.seed,
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.stage in ("sft", "both"):
+        sft_raw = _load_jsonl_rows(data_dir / "train.jsonl")
+
+        def _fmt_row(row: dict[str, Any]) -> dict[str, str]:
+            return {
+                "text": tokenizer.apply_chat_template(
+                    row["messages"],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                )
+            }
+
+        sft_ds = Dataset.from_list([_fmt_row(r) for r in sft_raw])
+        sft_trainer = SFTTrainer(
+            model=model,
+            processing_class=tokenizer,
+            train_dataset=sft_ds,
+            args=SFTConfig(
+                output_dir=str(out_dir / "sft_out"),
+                max_steps=args.sft_steps,
+                per_device_train_batch_size=2,
+                gradient_accumulation_steps=4,
+                learning_rate=args.lr,
+                logging_steps=10,
+                save_strategy="no",
+                seed=args.seed,
+                dataset_text_field="text",
+            ),
+        )
+        sft_trainer.train()
+
+    if args.stage in ("grpo", "both"):
+        grpo_ds = Dataset.from_list(
+            [
+                {
+                    "prompt": [
+                        {"role": "system", "content": str(r.get("system") or DEFAULT_SYSTEM_PROMPT)},
+                        {"role": "user", "content": str(r["prompt"])},
+                    ],
+                    "answer": str(r["answer"]),
+                }
+                for r in grpo_rows
+            ]
+        )
+        grpo_trainer = GRPOTrainer(
+            model=model,
+            processing_class=tokenizer,
+            reward_funcs=reward_funcs,
+            train_dataset=grpo_ds,
+            args=GRPOConfig(
+                output_dir=str(out_dir / "grpo_out"),
+                max_steps=args.grpo_steps,
+                per_device_train_batch_size=1,
+                gradient_accumulation_steps=4,
+                num_generations=args.group_size,
+                max_prompt_length=512,
+                max_completion_length=512,
+                learning_rate=args.lr * 0.1,
+                logging_steps=10,
+                save_strategy="no",
+                seed=args.seed,
+            ),
+        )
+        grpo_trainer.train()
+
+    gguf_dir = out_dir / "gguf"
+    gguf_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=args.quant)
+    print(f"GGUF_EXPORT_DIR={gguf_dir}")
+
+    if args.drive_export_dir is not None:
+        dest = args.drive_export_dir.resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        for gguf_file in sorted(gguf_dir.glob("*.gguf")):
+            shutil.copy2(gguf_file, dest / gguf_file.name)
+            print(f"DRIVE_COPIED={dest / gguf_file.name}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

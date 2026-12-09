@@ -71,4 +71,10 @@ def build_arg_parser(description: str = "MiniBrain training CLI") -> argparse.Ar
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--save", type=Path, default=None)
     parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument("--amp", default="auto", choices=["auto", "bf16", "fp16", "none"])
+    parser.add_argument("--compile", action="store_true", default=False)
+    parser.add_argument("--save-every", type=int, default=0, help="Save resumable checkpoint every N steps to --save")
+    parser.add_argument("--eval-every", type=int, default=0, help="Evaluate VAL_BPB every N steps (0=only start/end)")
+    parser.add_argument("--resume", action="store_true", default=False, help="Restore optimizer & step state from --load")
+    parser.add_argument("--max-val-tokens", type=int, default=0, help="Cap validation tokens per eval (0=full stream)")
     return parser
