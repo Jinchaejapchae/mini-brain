@@ -75,15 +75,55 @@ def build_trl_reward_funcs() -> list[Any]:
     return [trl_format_reward, trl_correctness_reward, trl_korean_style_reward]
 
 
-def _detect_vram_gb() -> float:
+def _detect_gpu_caps() -> tuple[float, bool]:
     try:
         import torch
 
         if torch.cuda.is_available():
-            return round(float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3), 2)
+            vram = round(float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3), 2)
+            return vram, bool(torch.cuda.is_bf16_supported())
     except Exception:
         pass
-    return 0.0
+    return 0.0, False
+
+
+def resolve_finetune_target(
+    requested_model: str,
+    vram_gb: float,
+    bf16_supported: bool,
+) -> dict[str, Any]:
+    """Resolve base model and step defaults by GPU tier (T4 falls back to fast native fp16 Qwen2.5-3B on auto)."""
+    if requested_model == "auto":
+        if bf16_supported and vram_gb >= 20.0:
+            return {
+                "base_model": "unsloth/Qwen3.5-4B",
+                "sft_steps": 80,
+                "grpo_steps": 40,
+                "max_seq_length": 2048,
+                "max_completion_length": 384,
+            }
+        return {
+            "base_model": "unsloth/Qwen2.5-3B-Instruct",
+            "sft_steps": 40,
+            "grpo_steps": 20,
+            "max_seq_length": 1024,
+            "max_completion_length": 256,
+        }
+    if bf16_supported and vram_gb >= 20.0:
+        return {
+            "base_model": requested_model,
+            "sft_steps": 120,
+            "grpo_steps": 100,
+            "max_seq_length": 2048,
+            "max_completion_length": 512,
+        }
+    return {
+        "base_model": requested_model,
+        "sft_steps": 40,
+        "grpo_steps": 20,
+        "max_seq_length": 1024,
+        "max_completion_length": 256,
+    }
 
 
 def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
@@ -105,17 +145,19 @@ def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Unsloth Qwen3.5 SFT + GRPO + GGUF export pipeline for Colab GPU.")
-    parser.add_argument("--base-model", default="unsloth/Qwen3.5-4B")
+    parser = argparse.ArgumentParser(description="Unsloth Qwen SFT + GRPO + GGUF export pipeline for Colab GPU.")
+    parser.add_argument("--base-model", default="unsloth/Qwen3.5-4B", help="'auto' picks Qwen2.5-3B on T4 and Qwen3.5-4B on L4+")
     parser.add_argument("--stage", default="both", choices=["sft", "grpo", "both"])
     parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "4bit"])
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--n-examples", type=int, default=240)
-    parser.add_argument("--max-seq-length", type=int, default=2048)
+    parser.add_argument("--max-seq-length", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--lora-rank", type=int, default=16)
-    parser.add_argument("--sft-steps", type=int, default=120)
-    parser.add_argument("--grpo-steps", type=int, default=100)
+    parser.add_argument("--sft-steps", type=int, default=0, help="0 = auto by GPU tier")
+    parser.add_argument("--grpo-steps", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--logging-steps", type=int, default=1)
+    parser.add_argument("--max-completion-length", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--quant", default="q4_k_m", choices=["q4_k_m", "q5_k_m", "q8_0"])
@@ -130,7 +172,14 @@ def main(argv: list[str] | None = None) -> int:
         n_examples=args.n_examples,
         seed=args.seed,
     )
-    vram_gb = _detect_vram_gb()
+    vram_gb, bf16_supported = _detect_gpu_caps()
+    target = resolve_finetune_target(args.base_model, vram_gb, bf16_supported)
+    base_model = str(target["base_model"])
+    sft_steps = args.sft_steps if args.sft_steps > 0 else int(target["sft_steps"])
+    grpo_steps = args.grpo_steps if args.grpo_steps > 0 else int(target["grpo_steps"])
+    max_seq_length = args.max_seq_length if args.max_seq_length > 0 else int(target["max_seq_length"])
+    max_comp_len = args.max_completion_length if args.max_completion_length > 0 else int(target["max_completion_length"])
+
     load_in_4bit, precision_mode = resolve_precision(args.precision, vram_gb)
     reward_funcs = build_trl_reward_funcs()
 
@@ -138,49 +187,60 @@ def main(argv: list[str] | None = None) -> int:
     sample = grpo_rows[0]
     probe_scores = score_reasoning_response(sample["response"], sample["answer"])
 
-    print(f"BASE_MODEL={args.base_model}")
-    print(f"STAGE={args.stage}")
-    print(f"PRECISION_MODE={precision_mode} (load_in_4bit={load_in_4bit}, vram_gb={vram_gb})")
-    print(f"EXPORT_QUANT={args.quant}")
-    print(f"REWARD_FUNCS={len(reward_funcs)}")
-    print(f"DATA_DIR={data_dir}")
-    print(f"SAMPLE_GOLD_SCORE={probe_scores['total']:.2f}")
+    print(f"BASE_MODEL={base_model}", flush=True)
+    print(f"STAGE={args.stage}", flush=True)
+    print(f"PRECISION_MODE={precision_mode} (load_in_4bit={load_in_4bit}, vram_gb={vram_gb}, bf16={bf16_supported})", flush=True)
+    print(f"SFT_STEPS={sft_steps} | GRPO_STEPS={grpo_steps} | MAX_SEQ={max_seq_length}", flush=True)
+    print(f"EXPORT_QUANT={args.quant}", flush=True)
+    print(f"REWARD_FUNCS={len(reward_funcs)}", flush=True)
+    print(f"DATA_DIR={data_dir}", flush=True)
+    print(f"SAMPLE_GOLD_SCORE={probe_scores['total']:.2f}", flush=True)
 
-    if load_in_4bit and "qwen3.5" in args.base_model.lower():
+    if args.base_model == "auto" and not bf16_supported and vram_gb > 0:
+        print(
+            "[안내] T4 GPU(bf16 미지원)에서는 float16 네이티브 가속이 되는 Qwen2.5-3B-Instruct로 빠르게 굽습니다 "
+            "(Qwen3.5-4B는 --base-model unsloth/Qwen3.5-4B로 강제 지정 가능).",
+            flush=True,
+        )
+    if load_in_4bit and "qwen3.5" in base_model.lower():
         print(
             "[안내] Qwen3.5는 Unsloth 권장 사항상 L4/A100에서 bf16 LoRA가 더 안정적이며, T4(16GB)에서는 4bit로 폴백합니다.",
             file=sys.stderr,
+            flush=True,
         )
 
     if args.dry_run:
-        print("DRY_RUN_OK=1")
+        print("DRY_RUN_OK=1", flush=True)
         return 0
 
     try:
+        from unsloth import FastLanguageModel  # type: ignore[import-not-found]
         import transformers
         from datasets import Dataset  # type: ignore[import-not-found]
-        from unsloth import FastLanguageModel  # type: ignore[import-not-found]
         from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer  # type: ignore[import-not-found]
     except ImportError as exc:
         print(
             f"[오류] Colab GPU 실행 패키지가 누락되었습니다: {exc}\n"
             "설치 예시: pip install --upgrade unsloth trl 'transformers>=5.0.0' datasets",
             file=sys.stderr,
+            flush=True,
         )
         return 2
 
-    if "qwen3.5" in args.base_model.lower():
+    if "qwen3.5" in base_model.lower():
         major = int(str(transformers.__version__).split(".", 1)[0])
         if major < 5:
             print(
-                f"[오류] {args.base_model}는 transformers>=5가 필요합니다 (현재: {transformers.__version__}).",
+                f"[오류] {base_model}는 transformers>=5가 필요합니다 (현재: {transformers.__version__}).",
                 file=sys.stderr,
+                flush=True,
             )
             return 2
 
+    print(f"[1/4] 모델 로드 시작: {base_model} (max_seq_length={max_seq_length})...", flush=True)
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=args.base_model,
-        max_seq_length=args.max_seq_length,
+        model_name=base_model,
+        max_seq_length=max_seq_length,
         load_in_4bit=load_in_4bit,
         fast_inference=False,
     )
@@ -205,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.stage in ("sft", "both"):
+        print(f"[2/4] SFT 학습 시작 (max_steps={sft_steps}, logging_steps={args.logging_steps})...", flush=True)
         sft_raw = _load_jsonl_rows(data_dir / "train.jsonl")
 
         def _fmt_row(row: dict[str, Any]) -> dict[str, str]:
@@ -223,11 +284,11 @@ def main(argv: list[str] | None = None) -> int:
             train_dataset=sft_ds,
             args=SFTConfig(
                 output_dir=str(out_dir / "sft_out"),
-                max_steps=args.sft_steps,
+                max_steps=sft_steps,
                 per_device_train_batch_size=2,
                 gradient_accumulation_steps=4,
                 learning_rate=args.lr,
-                logging_steps=10,
+                logging_steps=args.logging_steps,
                 save_strategy="no",
                 seed=args.seed,
                 dataset_text_field="text",
@@ -236,6 +297,10 @@ def main(argv: list[str] | None = None) -> int:
         sft_trainer.train()
 
     if args.stage in ("grpo", "both"):
+        print(
+            f"[3/4] GRPO 학습 시작 (max_steps={grpo_steps}, group_size={args.group_size}, max_completion_length={max_comp_len})...",
+            flush=True,
+        )
         grpo_ds = Dataset.from_list(
             [
                 {
@@ -255,31 +320,32 @@ def main(argv: list[str] | None = None) -> int:
             train_dataset=grpo_ds,
             args=GRPOConfig(
                 output_dir=str(out_dir / "grpo_out"),
-                max_steps=args.grpo_steps,
+                max_steps=grpo_steps,
                 per_device_train_batch_size=1,
                 gradient_accumulation_steps=4,
                 num_generations=args.group_size,
-                max_prompt_length=512,
-                max_completion_length=512,
+                max_prompt_length=384,
+                max_completion_length=max_comp_len,
                 learning_rate=args.lr * 0.1,
-                logging_steps=10,
+                logging_steps=args.logging_steps,
                 save_strategy="no",
                 seed=args.seed,
             ),
         )
         grpo_trainer.train()
 
+    print(f"[4/4] GGUF({args.quant}) 변환 시작...", flush=True)
     gguf_dir = out_dir / "gguf"
     gguf_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=args.quant)
-    print(f"GGUF_EXPORT_DIR={gguf_dir}")
+    print(f"GGUF_EXPORT_DIR={gguf_dir}", flush=True)
 
     if args.drive_export_dir is not None:
         dest = args.drive_export_dir.resolve()
         dest.mkdir(parents=True, exist_ok=True)
         for gguf_file in sorted(gguf_dir.glob("*.gguf")):
             shutil.copy2(gguf_file, dest / gguf_file.name)
-            print(f"DRIVE_COPIED={dest / gguf_file.name}")
+            print(f"DRIVE_COPIED={dest / gguf_file.name}", flush=True)
 
     return 0
 
