@@ -12,3 +12,5 @@ data/
 *.egg-info/
 build/
 dist/
+runs/
+*.gguf

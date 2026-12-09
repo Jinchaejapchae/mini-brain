@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minibrain"
-version = "0.2.0"
-description = "MiniBrain Step 2: From-scratch Byte-BPE & Modern LLM (RMSNorm, RoPE, SwiGLU, GQA, Muon) for PyTorch and Apple MLX"
+version = "0.5.0"
+description = "MiniBrain Step 2-5: From-scratch Byte-BPE, ModernGPT/SDA/MoE, Colab GPU scale-up, and SFT/GRPO post-training"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
@@ -13,6 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 torch = ["torch>=2.2"]
 mlx = ["mlx>=0.20"]
+colab = ["datasets>=2.18"]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]

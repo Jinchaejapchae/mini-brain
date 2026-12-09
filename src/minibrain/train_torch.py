@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 import sys
 import time
@@ -31,12 +32,57 @@ def resolve_device(requested: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def resolve_amp_dtype(amp: str, device: torch.device) -> tuple[torch.dtype | None, bool]:
+    """Return (autocast_dtype, use_grad_scaler) from CLI --amp flag and device."""
+    if amp == "none":
+        return None, False
+    if amp == "auto":
+        if device.type == "cuda":
+            if torch.cuda.is_bf16_supported():
+                return torch.bfloat16, False
+            return torch.float16, True
+        return None, False
+    if amp == "bf16":
+        return torch.bfloat16, False
+    if amp == "fp16":
+        return torch.float16, device.type == "cuda"
+    raise ValueError(f"Unknown --amp mode {amp!r}; choose auto, bf16, fp16, or none")
+
+
+def save_torch_checkpoint(
+    path: Path,
+    cfg: ModelConfig,
+    tok: ByteBPETokenizer,
+    raw_model: ModernGPT,
+    optimizer: torch.optim.Optimizer | None = None,
+    train_state: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically save a weights_only=True compatible MiniBrain checkpoint."""
+    out = path.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "config": cfg.to_dict(),
+        "tokenizer": tok.to_dict(),
+        "weights": raw_model.state_dict(),
+    }
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
+    if train_state is not None:
+        payload["train_state"] = dict(train_state)
+    tmp = out.with_name(f"{out.name}.tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, out)
+    return out
+
+
 @torch.no_grad()
 def evaluate_torch(
     model: ModernGPT,
     val_stream: list[int],
     tok: ByteBPETokenizer,
     device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+    max_val_tokens: int = 0,
 ) -> tuple[float, float]:
     was_training = model.training
     model.eval()
@@ -45,14 +91,19 @@ def evaluate_torch(
     total_tokens = 0
     total_bytes = 0
 
-    for start in range(0, len(val_stream) - 1, block_size):
-        end = min(start + block_size, len(val_stream) - 1)
+    val_limit = len(val_stream) - 1
+    if max_val_tokens > 0:
+        val_limit = min(val_limit, max_val_tokens)
+
+    for start in range(0, val_limit, block_size):
+        end = min(start + block_size, val_limit)
         if end <= start:
             continue
         x = torch.tensor(val_stream[start:end], dtype=torch.long, device=device).unsqueeze(0)
         y = torch.tensor(val_stream[start + 1 : end + 1], dtype=torch.long, device=device)
-        logits, _ = model(x)
-        loss_sum = F.cross_entropy(logits.view(-1, logits.size(-1)), y, reduction="sum")
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits, _ = model(x)
+        loss_sum = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y, reduction="sum")
         total_nats += float(loss_sum.item())
         total_tokens += y.numel()
         total_bytes += tok.total_byte_len(val_stream[start + 1 : end + 1])
@@ -160,19 +211,30 @@ def run_training_torch(
     temp: float = 0.7,
     top_k: int = 40,
     max_new_tokens: int = 64,
+    amp: str = "auto",
+    use_compile: bool = False,
+    save_path: Path | None = None,
+    save_every: int = 0,
+    eval_every: int = 0,
+    resume: bool = False,
+    max_val_tokens: int = 0,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
     grad_accum = max(1, int(grad_accum))
+    amp_dtype, use_scaler = resolve_amp_dtype(amp, device)
 
+    ckpt: dict[str, Any] | None = None
     if load_path is not None:
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
-        model = ModernGPT(cfg).to(device)
-        model.load_state_dict(ckpt["weights"])
-        if data_dir is not None:
+        raw_model = ModernGPT(cfg).to(device)
+        raw_model.load_state_dict(ckpt["weights"])
+        if preloaded is not None:
+            _, train_stream, val_stream = preloaded
+        elif data_dir is not None:
             _, train_stream, val_stream, _ = load_cached_dataset(data_dir)
         else:
             docs = load_corpus(corpus_path)
@@ -200,11 +262,18 @@ def run_training_torch(
             moe_aux_coef=moe_aux_coef,
             n_kv_head=n_kv_head,
         )
-        model = ModernGPT(cfg).to(device)
+        raw_model = ModernGPT(cfg).to(device)
 
-    init_val_loss, init_val_bpb = evaluate_torch(model, val_stream, tok, device)
+    init_val_loss, init_val_bpb = evaluate_torch(
+        raw_model,
+        val_stream,
+        tok,
+        device,
+        amp_dtype=amp_dtype,
+        max_val_tokens=max_val_tokens,
+    )
     before_samples = generate_samples_torch(
-        model,
+        raw_model,
         tok,
         device,
         prompt=prompt,
@@ -214,64 +283,179 @@ def run_training_torch(
         top_k=top_k,
     )
 
-    optimizer = build_optimizer(model, optim_name=optim_name, lr=lr, weight_decay=0.01)
-    model.train()
-    tokens_seen = 0
+    optimizer = build_optimizer(raw_model, optim_name=optim_name, lr=lr, weight_decay=0.01)
+
+    start_step = 0
+    tokens_seen_total = 0
+    best_val_bpb = init_val_bpb
+    if ckpt is not None and resume:
+        train_state = ckpt.get("train_state") or {}
+        start_step = int(train_state.get("step_idx", 0))
+        tokens_seen_total = int(train_state.get("tokens_seen", 0))
+        best_val_bpb = float(train_state.get("best_val_bpb", init_val_bpb))
+        ckpt_opt = ckpt.get("optimizer")
+        if ckpt_opt is not None and train_state.get("optim_name", optim_name) == optim_name:
+            optimizer.load_state_dict(ckpt_opt)
+
+    train_model: torch.nn.Module = raw_model
+    if use_compile:
+        if device.type == "cuda":
+            train_model = torch.compile(raw_model)  # type: ignore[assignment]
+        else:
+            print(
+                f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
+                file=sys.stderr,
+            )
+
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
+    best_path: Path | None = None
+    if save_path is not None:
+        resolved_save = save_path.resolve()
+        best_path = resolved_save.with_name(f"{resolved_save.stem}.best{resolved_save.suffix}")
+
+    raw_model.train()
+    tokens_seen_session = 0
     step_logs: list[tuple[int, float]] = []
+    eval_logs: list[tuple[int, float, float]] = []
     use_budget = time_budget > 0.0 and steps > 0
-    step_idx = 0
+    step_idx = start_step
+    steps_run_session = 0
 
     t0 = time.monotonic()
     while True:
         if use_budget:
             elapsed_now = time.monotonic() - t0
-            if step_idx > 0 and elapsed_now >= time_budget:
+            if steps_run_session > 0 and elapsed_now >= time_budget:
                 break
             lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
         else:
             if step_idx >= steps:
                 break
-            lr_t = cosine_lr(step_idx, steps, lr)
+            lr_t = cosine_lr(step_idx, max(1, steps), lr)
 
         set_optimizer_lr(optimizer, lr_t)
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for _ in range(grad_accum):
             x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
-            _, micro_loss = model(x, y)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                _, micro_loss = train_model(x, y)
             assert micro_loss is not None
-            (micro_loss / float(grad_accum)).backward()
+            scaled_loss = micro_loss / float(grad_accum)
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
             accum_loss += float(micro_loss.item()) / float(grad_accum)
-            tokens_seen += x.numel()
+            tokens_seen_session += x.numel()
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            optimizer.step()
+
         step_idx += 1
+        steps_run_session += 1
 
         if use_budget:
-            if step_idx == 1 or step_idx % 20 == 0:
+            if steps_run_session == 1 or steps_run_session % 20 == 0:
                 step_logs.append((step_idx, accum_loss))
-        elif step_idx == 1 or step_idx % max(1, steps // 4) == 0 or step_idx == steps:
+        elif steps_run_session == 1 or step_idx % max(1, steps // 4) == 0 or step_idx == steps:
             step_logs.append((step_idx, accum_loss))
 
+        if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
+            ev_loss, ev_bpb = evaluate_torch(
+                raw_model,
+                val_stream,
+                tok,
+                device,
+                amp_dtype=amp_dtype,
+                max_val_tokens=max_val_tokens,
+            )
+            eval_logs.append((step_idx, ev_loss, ev_bpb))
+            if ev_bpb < best_val_bpb:
+                best_val_bpb = ev_bpb
+                if best_path is not None:
+                    save_torch_checkpoint(
+                        best_path,
+                        cfg,
+                        tok,
+                        raw_model,
+                        optimizer=optimizer,
+                        train_state={
+                            "step_idx": step_idx,
+                            "tokens_seen": tokens_seen_total + tokens_seen_session,
+                            "best_val_bpb": best_val_bpb,
+                            "optim_name": optim_name,
+                        },
+                    )
+
+        if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
+            save_torch_checkpoint(
+                save_path,
+                cfg,
+                tok,
+                raw_model,
+                optimizer=optimizer,
+                train_state={
+                    "step_idx": step_idx,
+                    "tokens_seen": tokens_seen_total + tokens_seen_session,
+                    "best_val_bpb": best_val_bpb,
+                    "optim_name": optim_name,
+                },
+            )
+
     elapsed = max(1e-6, time.monotonic() - t0)
-    final_val_loss, final_val_bpb = evaluate_torch(model, val_stream, tok, device)
+    final_val_loss, final_val_bpb = evaluate_torch(
+        raw_model,
+        val_stream,
+        tok,
+        device,
+        amp_dtype=amp_dtype,
+        max_val_tokens=max_val_tokens,
+    )
+    best_val_bpb = min(best_val_bpb, final_val_bpb)
+    if eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
+        save_torch_checkpoint(
+            best_path,
+            cfg,
+            tok,
+            raw_model,
+            optimizer=optimizer,
+            train_state={
+                "step_idx": step_idx,
+                "tokens_seen": tokens_seen_total + tokens_seen_session,
+                "best_val_bpb": best_val_bpb,
+                "optim_name": optim_name,
+            },
+        )
 
     return {
-        "model": model,
+        "model": raw_model,
+        "optimizer": optimizer,
+        "optim_name": optim_name,
         "tokenizer": tok,
         "config": cfg,
         "device": str(device),
-        "params": model.count_parameters(),
+        "amp": str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32",
+        "params": raw_model.count_parameters(),
         "vocab_size": tok.vocab_size,
-        "steps_run": step_idx,
+        "steps_run": steps_run_session,
+        "total_steps": step_idx,
+        "tokens_seen": tokens_seen_total + tokens_seen_session,
         "init_val_loss": init_val_loss,
         "final_val_loss": final_val_loss,
         "init_val_bpb": init_val_bpb,
         "final_val_bpb": final_val_bpb,
+        "best_val_bpb": best_val_bpb,
         "elapsed_sec": elapsed,
-        "tok_per_sec": tokens_seen / elapsed,
+        "tok_per_sec": tokens_seen_session / elapsed,
         "step_logs": step_logs,
+        "eval_logs": eval_logs,
         "before_samples": before_samples,
     }
 
@@ -305,6 +489,13 @@ def main(argv: list[str] | None = None) -> int:
         temp=args.temp,
         top_k=args.top_k,
         max_new_tokens=args.max_new_tokens,
+        amp=args.amp,
+        use_compile=args.compile,
+        save_path=args.save,
+        save_every=args.save_every,
+        eval_every=args.eval_every,
+        resume=args.resume,
+        max_val_tokens=args.max_val_tokens,
     )
 
     cfg: ModelConfig = res["config"]
@@ -313,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device(res["device"])
 
     print(
-        f"MiniBrain PyTorch | device={res['device']} | preset={args.preset} | params={res['params']:,} "
+        f"MiniBrain PyTorch | device={res['device']} | amp={res['amp']} | preset={args.preset} | params={res['params']:,} "
         f"| vocab={res['vocab_size']} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
         f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={args.optim} | grad_accum={args.grad_accum}"
     )
@@ -322,12 +513,16 @@ def main(argv: list[str] | None = None) -> int:
     total_lbl = "budget" if (args.time_budget > 0.0 and args.steps > 0) else str(args.steps)
     for st, lv in res["step_logs"]:
         print(f"  step {st:4d}/{total_lbl:<6} | train_loss={lv:.4f}")
+    for st, vl, vb in res["eval_logs"]:
+        print(f"  eval step {st:4d} | val_loss={vl:.4f} | val_bpb={vb:.4f}")
 
     print(f"STEPS_RUN={res['steps_run']}")
+    print(f"TOTAL_STEPS={res['total_steps']}")
     print(f"INIT_VAL_LOSS={res['init_val_loss']:.4f}")
     print(f"FINAL_VAL_LOSS={res['final_val_loss']:.4f}")
     print(f"INIT_VAL_BPB={res['init_val_bpb']:.4f}")
     print(f"VAL_BPB={res['final_val_bpb']:.4f}")
+    print(f"BEST_VAL_BPB={res['best_val_bpb']:.4f}")
     print(f"TOK_PER_SEC={res['tok_per_sec']:.1f}")
     print(f"ELAPSED_SEC={res['elapsed_sec']:.2f}")
 
@@ -347,14 +542,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  after {i}: {s}")
 
     if args.save is not None:
-        out_path = args.save.resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "config": cfg.to_dict(),
-            "tokenizer": tok.to_dict(),
-            "weights": model.state_dict(),
-        }
-        torch.save(payload, out_path)
+        out_path = save_torch_checkpoint(
+            args.save,
+            cfg,
+            tok,
+            model,
+            optimizer=res["optimizer"],
+            train_state={
+                "step_idx": res["total_steps"],
+                "tokens_seen": res["tokens_seen"],
+                "best_val_bpb": res["best_val_bpb"],
+                "optim_name": args.optim,
+            },
+        )
         print(f"CHECKPOINT_SAVED={out_path}")
 
     return 0

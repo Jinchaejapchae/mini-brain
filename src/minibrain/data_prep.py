@@ -85,6 +85,89 @@ def fetch_wikipedia_docs(
     return docs
 
 
+CODE_SUFFIXES = {".py", ".md", ".ts", ".tsx", ".js", ".sh", ".rs", ".go"}
+SKIP_CODE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", ".next"}
+
+
+def load_code_corpus(
+    root: Path,
+    max_files: int = 2000,
+    max_bytes_per_file: int = 200_000,
+) -> list[str]:
+    """Collect clean non-empty text lines from source/doc files while skipping caches and hidden dirs."""
+    src_root = root.resolve()
+    if not src_root.exists():
+        raise FileNotFoundError(f"Code corpus directory not found: {src_root}")
+    docs: list[str] = []
+    file_count = 0
+    for path in sorted(src_root.rglob("*")):
+        if file_count >= max_files:
+            break
+        if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
+            continue
+        rel_parts = path.relative_to(src_root).parts[:-1]
+        if any(part in SKIP_CODE_DIRS or part.startswith(".") for part in rel_parts):
+            continue
+        file_count += 1
+        raw = path.read_bytes()[:max_bytes_per_file].decode("utf-8", errors="ignore")
+        for ln in raw.splitlines():
+            clean = ln.strip()
+            if clean:
+                docs.append(clean)
+    return docs
+
+
+def fetch_hf_docs(
+    dataset_name: str,
+    config_name: str | None = None,
+    split: str = "train",
+    text_field: str = "text",
+    max_docs: int = 20000,
+) -> list[str]:
+    """Stream text documents from Hugging Face Hub with lazy datasets import."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Hugging Face datasets 패키지가 필요합니다. Colab/로컬에서 `pip install datasets` 후 실행하세요."
+        ) from exc
+
+    ds = (
+        load_dataset(dataset_name, config_name, split=split, streaming=True)
+        if config_name
+        else load_dataset(dataset_name, split=split, streaming=True)
+    )
+    docs: list[str] = []
+    for row in ds:
+        if len(docs) >= max_docs:
+            break
+        if not isinstance(row, dict):
+            continue
+        val = row.get(text_field)
+        if not isinstance(val, str):
+            continue
+        clean = re.sub(r"\s+", " ", val).strip()
+        if len(clean) >= 20:
+            docs.append(clean)
+    return docs
+
+
+def _sample_bpe_text(train_docs: list[str], bpe_sample_bytes: int) -> str:
+    if bpe_sample_bytes <= 0:
+        return "\n".join(train_docs)
+    picked: list[str] = []
+    used_bytes = 0
+    for doc in train_docs:
+        b_len = len(doc.encode("utf-8")) + 1
+        if picked and used_bytes + b_len > bpe_sample_bytes:
+            break
+        picked.append(doc)
+        used_bytes += b_len
+        if used_bytes >= bpe_sample_bytes:
+            break
+    return "\n".join(picked)
+
+
 def _write_u32(path: Path, ids: list[int]) -> None:
     arr = array.array("I", ids)
     if sys.byteorder != "little":
@@ -108,6 +191,12 @@ def prepare_dataset(
     seed: int = 42,
     val_ratio: float = 0.15,
     wiki_articles: int = 60,
+    bpe_sample_bytes: int = 0,
+    hf_dataset: str | None = None,
+    hf_config: str | None = None,
+    hf_split: str = "train",
+    hf_text_field: str = "text",
+    hf_max_docs: int = 20000,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     out = out_dir.resolve()
@@ -119,12 +208,26 @@ def prepare_dataset(
         if corpus is None:
             raise ValueError("--corpus is required when --dataset local")
         docs = load_corpus(corpus)
+    elif dataset == "code":
+        docs = load_code_corpus(corpus if corpus is not None else Path.cwd())
     elif dataset == "wiki-ko":
         docs = fetch_wikipedia_docs(lang="ko", target_articles=wiki_articles)
     elif dataset == "wiki-en":
         docs = fetch_wikipedia_docs(lang="en", target_articles=wiki_articles)
+    elif dataset == "hf":
+        if not hf_dataset:
+            raise ValueError("--hf-dataset is required when --dataset hf")
+        docs = fetch_hf_docs(
+            dataset_name=hf_dataset,
+            config_name=hf_config,
+            split=hf_split,
+            text_field=hf_text_field,
+            max_docs=hf_max_docs,
+        )
     else:
-        raise ValueError(f"Unknown dataset {dataset!r}; choose starter, local, wiki-ko, or wiki-en")
+        raise ValueError(
+            f"Unknown dataset {dataset!r}; choose starter, local, code, wiki-ko, wiki-en, or hf"
+        )
 
     if len(docs) < 6:
         raise RuntimeError(f"Too few clean documents collected ({len(docs)}) for dataset={dataset!r}")
@@ -132,7 +235,8 @@ def prepare_dataset(
     raw_text = "\n".join(docs) + "\n"
     (out / "raw_corpus.txt").write_text(raw_text, encoding="utf-8")
     train_docs, val_docs = split_docs(docs, seed=seed, val_ratio=val_ratio)
-    tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=vocab_size)
+    bpe_text = _sample_bpe_text(train_docs, bpe_sample_bytes=bpe_sample_bytes)
+    tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size)
     train_ids, train_bytes = encode_stream(train_docs, tok)
     val_ids, val_bytes = encode_stream(val_docs, tok)
 
@@ -146,6 +250,7 @@ def prepare_dataset(
         "docs_collected": len(docs),
         "raw_bytes": len(raw_text.encode("utf-8")),
         "vocab_size": tok.vocab_size,
+        "bpe_sample_bytes": bpe_sample_bytes,
         "seed": seed,
         "val_ratio": val_ratio,
         "train_docs": len(train_docs),
@@ -170,11 +275,21 @@ def load_cached_dataset(data_dir: Path) -> tuple[ByteBPETokenizer, list[int], li
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Prepare cached binary token streams for MiniBrain Step 3/4.")
-    parser.add_argument("--dataset", default="starter", choices=["starter", "local", "wiki-ko", "wiki-en"])
+    parser = argparse.ArgumentParser(description="Prepare cached binary token streams for MiniBrain Step 3/4/5.")
+    parser.add_argument(
+        "--dataset",
+        default="starter",
+        choices=["starter", "local", "code", "wiki-ko", "wiki-en", "hf"],
+    )
     parser.add_argument("--out", type=Path, required=True, help="Output cache directory")
-    parser.add_argument("--corpus", type=Path, default=None, help="Input file or dir when --dataset local")
+    parser.add_argument("--corpus", type=Path, default=None, help="Input file or dir when --dataset local or code")
     parser.add_argument("--vocab-size", type=int, default=1024)
+    parser.add_argument("--bpe-sample-bytes", type=int, default=0, help="Sample prefix bytes for fast BPE training (0=all)")
+    parser.add_argument("--hf-dataset", default=None, help="HF dataset repo ID when --dataset hf")
+    parser.add_argument("--hf-config", default=None)
+    parser.add_argument("--hf-split", default="train")
+    parser.add_argument("--hf-text-field", default="text")
+    parser.add_argument("--hf-max-docs", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--wiki-articles", type=int, default=60)
@@ -188,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         val_ratio=args.val_ratio,
         wiki_articles=args.wiki_articles,
+        bpe_sample_bytes=args.bpe_sample_bytes,
+        hf_dataset=args.hf_dataset,
+        hf_config=args.hf_config,
+        hf_split=args.hf_split,
+        hf_text_field=args.hf_text_field,
+        hf_max_docs=args.hf_max_docs,
     )
     print(f"DATA_DIR={info['out_dir']}")
     print(f"DATASET={info['dataset']}")

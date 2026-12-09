@@ -1,0 +1,358 @@
+"""From-scratch PyTorch GRPO (Group Relative Policy Optimization / RLVR) trainer."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .bpe import ByteBPETokenizer
+from .config import PRESETS, ModelConfig, build_config
+from .model_torch import ModernGPT
+from .posttrain_data import (
+    CHATML_END,
+    DEFAULT_SYSTEM_PROMPT,
+    format_chat_prompt,
+    generate_reasoning_dataset,
+    score_reasoning_response,
+)
+from .train_torch import resolve_device, save_torch_checkpoint
+
+
+def compute_group_advantages(rewards: list[float], eps: float = 1e-6) -> list[float]:
+    """Normalize rewards within a rollout group; guard zero-variance groups to avoid NaN."""
+    if not rewards:
+        return []
+    mean = sum(rewards) / float(len(rewards))
+    var = sum((r - mean) ** 2 for r in rewards) / float(len(rewards))
+    std = math.sqrt(var)
+    if std < 1e-8:
+        return [0.0] * len(rewards)
+    return [(r - mean) / (std + eps) for r in rewards]
+
+
+def schulman_kl_penalty(logp_new: torch.Tensor, logp_ref: torch.Tensor) -> torch.Tensor:
+    """Non-negative unbiased KL estimator exp(ref - new) - (ref - new) - 1."""
+    diff = torch.clamp(logp_ref - logp_new, -20.0, 20.0)
+    return torch.exp(diff) - diff - 1.0
+
+
+def _completion_token_logprobs(
+    model: ModernGPT,
+    full_ids: torch.Tensor,
+    prompt_len: int,
+) -> torch.Tensor:
+    """Compute per-token log-probabilities for completion slice full_ids[:, prompt_len:]."""
+    inputs = full_ids[:, :-1]
+    target_comp = full_ids[:, prompt_len:]
+    logits, _ = model(inputs)
+    comp_logits = logits[:, prompt_len - 1 :, :]
+    log_probs = F.log_softmax(comp_logits.float(), dim=-1)
+    return torch.gather(log_probs, dim=-1, index=target_comp.unsqueeze(-1)).squeeze(-1)
+
+
+@torch.no_grad()
+def _rollout_group(
+    model: ModernGPT,
+    prompt_ids: list[int],
+    group_size: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int,
+    eos_id: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Generate group_size completions and return (full_ids, comp_mask, effective_prompt_len)."""
+    was_training = model.training
+    model.eval()
+
+    min_gen = min(max_new_tokens, max(4, model.cfg.block_size // 3))
+    max_prompt = max(1, model.cfg.block_size - min_gen)
+    p_ids = list(prompt_ids)
+    if len(p_ids) > max_prompt:
+        p_ids = [p_ids[0]] + p_ids[-(max_prompt - 1) :] if max_prompt > 1 else [p_ids[0]]
+
+    prompt_len = len(p_ids)
+    eff_new = max(1, min(max_new_tokens, model.cfg.block_size - prompt_len))
+    cur = torch.tensor([p_ids] * group_size, dtype=torch.long, device=device)
+    finished = torch.zeros(group_size, dtype=torch.bool, device=device)
+    masks: list[torch.Tensor] = []
+
+    temp = max(temperature, 1e-4)
+    for _ in range(eff_new):
+        logits, _ = model(cur)
+        next_logits = logits[:, -1, :].float() / temp
+        if top_k > 0:
+            k = min(top_k, next_logits.size(-1))
+            vals, _ = torch.topk(next_logits, k)
+            next_logits = next_logits.masked_fill(next_logits < vals[:, [-1]], float("-inf"))
+        probs = F.softmax(next_logits, dim=-1)
+        next_tok = torch.multinomial(probs, num_samples=1)
+
+        active = ~finished
+        masks.append(active.float())
+        next_tok = torch.where(active.unsqueeze(1), next_tok, torch.full_like(next_tok, eos_id))
+        cur = torch.cat([cur, next_tok], dim=1)
+        finished = finished | (next_tok.squeeze(1) == eos_id)
+        if bool(finished.all().item()):
+            break
+
+    if was_training:
+        model.train()
+    return cur, torch.stack(masks, dim=1), prompt_len
+
+
+def load_grpo_records(
+    grpo_data: Path | None = None,
+    n_examples: int = 32,
+    seed: int = 42,
+) -> list[dict[str, str]]:
+    if grpo_data is not None:
+        out: list[dict[str, str]] = []
+        for line in grpo_data.resolve().read_text(encoding="utf-8").splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            row = json.loads(clean)
+            if "prompt" in row and "answer" in row:
+                out.append(
+                    {
+                        "system": str(row.get("system") or DEFAULT_SYSTEM_PROMPT),
+                        "prompt": str(row["prompt"]),
+                        "answer": str(row["answer"]),
+                        "response": str(row.get("response") or ""),
+                    }
+                )
+        if not out:
+            raise RuntimeError(f"No valid prompt/answer records found in {grpo_data}")
+        return out
+
+    raw = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    return [
+        {
+            "system": r["system"],
+            "prompt": r["prompt"],
+            "answer": r["answer"],
+            "response": r["response"],
+        }
+        for r in raw
+    ]
+
+
+def _decode_completion(tok: ByteBPETokenizer, token_ids: list[int], eos_id: int) -> str:
+    clean: list[int] = []
+    for tid in token_ids:
+        if tid == eos_id:
+            break
+        clean.append(tid)
+    return tok.decode(clean)
+
+
+def run_grpo_torch(
+    load_path: Path | None = None,
+    preset: str = "micro",
+    vocab_size: int = 768,
+    grpo_data: Path | None = None,
+    n_examples: int = 32,
+    steps: int = 6,
+    group_size: int = 4,
+    ppo_epochs: int = 2,
+    max_new_tokens: int = 48,
+    temp: float = 0.8,
+    top_k: int = 40,
+    clip_eps: float = 0.2,
+    kl_coef: float = 0.04,
+    lr: float = 5e-4,
+    device_str: str = "auto",
+    seed: int = 42,
+    save_path: Path | None = None,
+) -> dict[str, Any]:
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+    device = resolve_device(device_str)
+    records = load_grpo_records(grpo_data=grpo_data, n_examples=n_examples, seed=seed)
+
+    if load_path is not None:
+        ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
+        cfg = ModelConfig.from_dict(ckpt["config"])
+        model = ModernGPT(cfg).to(device)
+        model.load_state_dict(ckpt["weights"])
+    else:
+        corpus = "\n".join(
+            format_chat_prompt(r["prompt"], r["system"]) + r.get("response", "") + CHATML_END
+            for r in records
+        )
+        tok = ByteBPETokenizer.train(corpus, vocab_size=vocab_size)
+        cfg = build_config(preset=preset, vocab_size=tok.vocab_size)
+        model = ModernGPT(cfg).to(device)
+
+    ref_model = copy.deepcopy(model).to(device).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), eps=1e-8)
+
+    reward_history: list[float] = []
+    kl_history: list[float] = []
+    loss_history: list[float] = []
+    t0 = time.monotonic()
+
+    for step_idx in range(steps):
+        rec = records[rng.randrange(len(records))]
+        prompt_text = format_chat_prompt(rec["prompt"], system_prompt=rec["system"])
+        prompt_ids = tok.encode(prompt_text, add_bos=True, add_eos=False)
+
+        full_ids, comp_mask, prompt_len = _rollout_group(
+            model=model,
+            prompt_ids=prompt_ids,
+            group_size=group_size,
+            max_new_tokens=max_new_tokens,
+            temperature=temp,
+            top_k=top_k,
+            eos_id=tok.bos_id,
+            device=device,
+        )
+
+        rewards: list[float] = []
+        for g_idx in range(group_size):
+            comp_txt = _decode_completion(tok, full_ids[g_idx, prompt_len:].tolist(), eos_id=tok.bos_id)
+            rewards.append(score_reasoning_response(comp_txt, rec["answer"])["total"])
+
+        mean_reward = sum(rewards) / float(len(rewards))
+        reward_history.append(mean_reward)
+        adv = torch.tensor(
+            compute_group_advantages(rewards),
+            dtype=torch.float32,
+            device=device,
+        ).unsqueeze(1)
+
+        with torch.no_grad():
+            logp_old = _completion_token_logprobs(model, full_ids, prompt_len)
+            logp_ref = _completion_token_logprobs(ref_model, full_ids, prompt_len)
+
+        model.train()
+        last_step_kl = 0.0
+        last_step_loss = 0.0
+        mask_denom = comp_mask.sum().clamp_min(1.0)
+        for _ in range(max(1, ppo_epochs)):
+            logp_new = _completion_token_logprobs(model, full_ids, prompt_len)
+            ratio = torch.exp(torch.clamp(logp_new - logp_old, -10.0, 10.0))
+            surr1 = ratio * adv
+            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            pg_obj = torch.minimum(surr1, surr2)
+            kl = schulman_kl_penalty(logp_new, logp_ref)
+            per_tok_loss = -(pg_obj - kl_coef * kl)
+            loss = (per_tok_loss * comp_mask).sum() / mask_denom
+            if model.last_aux_loss is not None:
+                loss = loss + cfg.moe_aux_coef * model.last_aux_loss
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+            last_step_kl = float(((kl.detach() * comp_mask).sum() / mask_denom).item())
+            last_step_loss = float(loss.detach().item())
+
+        kl_history.append(last_step_kl)
+        loss_history.append(last_step_loss)
+
+    elapsed = max(1e-6, time.monotonic() - t0)
+    init_mean_reward = reward_history[0] if reward_history else 0.0
+    final_mean_reward = reward_history[-1] if reward_history else 0.0
+    mean_kl = sum(kl_history) / float(max(1, len(kl_history)))
+
+    saved_path: Path | None = None
+    if save_path is not None:
+        saved_path = save_torch_checkpoint(
+            save_path,
+            cfg,
+            tok,
+            model,
+            optimizer=optimizer,
+            train_state={"stage": "grpo", "steps": steps, "mean_kl": mean_kl},
+        )
+
+    return {
+        "model": model,
+        "tokenizer": tok,
+        "config": cfg,
+        "device": str(device),
+        "params": model.count_parameters(),
+        "steps_run": steps,
+        "init_mean_reward": init_mean_reward,
+        "final_mean_reward": final_mean_reward,
+        "mean_kl": mean_kl,
+        "last_loss": loss_history[-1] if loss_history else 0.0,
+        "elapsed_sec": elapsed,
+        "saved_path": saved_path,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MiniBrain PyTorch GRPO / RLVR training CLI")
+    parser.add_argument("--load", type=Path, default=None)
+    parser.add_argument("--preset", default="micro", choices=sorted(PRESETS))
+    parser.add_argument("--vocab-size", type=int, default=768)
+    parser.add_argument("--grpo-data", type=Path, default=None)
+    parser.add_argument("--n-examples", type=int, default=32)
+    parser.add_argument("--steps", type=int, default=6)
+    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--ppo-epochs", type=int, default=2)
+    parser.add_argument("--max-new-tokens", type=int, default=48)
+    parser.add_argument("--temp", type=float, default=0.8)
+    parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--clip-eps", type=float, default=0.2)
+    parser.add_argument("--kl-coef", type=float, default=0.04)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--save", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    res = run_grpo_torch(
+        load_path=args.load,
+        preset=args.preset,
+        vocab_size=args.vocab_size,
+        grpo_data=args.grpo_data,
+        n_examples=args.n_examples,
+        steps=args.steps,
+        group_size=args.group_size,
+        ppo_epochs=args.ppo_epochs,
+        max_new_tokens=args.max_new_tokens,
+        temp=args.temp,
+        top_k=args.top_k,
+        clip_eps=args.clip_eps,
+        kl_coef=args.kl_coef,
+        lr=args.lr,
+        device_str=args.device,
+        seed=args.seed,
+        save_path=args.save,
+    )
+
+    print(
+        f"MiniBrain GRPO | device={res['device']} | params={res['params']:,} "
+        f"| steps={res['steps_run']} | last_loss={res['last_loss']:.4f}"
+    )
+    print(f"STEPS_RUN={res['steps_run']}")
+    print(f"GRPO_INIT_REWARD={res['init_mean_reward']:.4f}")
+    print(f"GRPO_FINAL_REWARD={res['final_mean_reward']:.4f}")
+    print(f"GRPO_MEAN_KL={res['mean_kl']:.6f}")
+    print(f"ELAPSED_SEC={res['elapsed_sec']:.2f}")
+    if res["saved_path"] is not None:
+        print(f"CHECKPOINT_SAVED={res['saved_path']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
