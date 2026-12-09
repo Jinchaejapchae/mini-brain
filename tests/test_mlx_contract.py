@@ -1,4 +1,4 @@
-"""Contract tests verifying Apple MLX parity with PyTorch CLI & config (plus live test when on Mac)."""
+"""Contract tests verifying Apple MLX parity, zero torch import, and conditional live MLX."""
 
 from __future__ import annotations
 
@@ -9,25 +9,38 @@ from pathlib import Path
 
 import pytest
 
+from minibrain.cli_common import build_arg_parser
 from minibrain.config import ModelConfig
 from minibrain.model_mlx import MLX_AVAILABLE, MLXModernGPT
-from minibrain.train_torch import build_arg_parser
 
 PKG_DIR = Path(__file__).resolve().parents[1] / "src" / "minibrain"
 
 
 def test_mlx_modules_ast_valid_and_cli_contract() -> None:
-    for fname in ("model_mlx.py", "train_mlx.py"):
+    for fname in ("cli_common.py", "model_mlx.py", "train_mlx.py"):
         src = (PKG_DIR / fname).read_text(encoding="utf-8")
         ast.parse(src, filename=fname)
 
     train_mlx_src = (PKG_DIR / "train_mlx.py").read_text(encoding="utf-8")
-    assert "VAL_BPB=" in train_mlx_src
-    assert "build_arg_parser" in train_mlx_src
+    for expected in ("VAL_BPB=", "STEPS_RUN=", "build_arg_parser", "cosine_lr_progress", "load_cached_dataset"):
+        assert expected in train_mlx_src, f"Missing {expected} in train_mlx.py"
 
     parser = build_arg_parser("mlx")
     opts = {opt for action in parser._actions for opt in action.option_strings}
-    for req in ("--preset", "--norm", "--pos", "--mlp", "--n-kv-head", "--steps", "--seed"):
+    for req in (
+        "--preset",
+        "--norm",
+        "--pos",
+        "--mlp",
+        "--n-kv-head",
+        "--steps",
+        "--seed",
+        "--data-dir",
+        "--time-budget",
+        "--grad-accum",
+        "--temp",
+        "--top-k",
+    ):
         assert req in opts
 
     if not MLX_AVAILABLE:
@@ -40,6 +53,22 @@ def test_mlx_modules_ast_valid_and_cli_contract() -> None:
         )
         assert proc.returncode == 2
         assert "setup_mac.sh" in proc.stderr
+
+
+def test_train_mlx_does_not_import_torch() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, minibrain.cli_common, minibrain.model_mlx, minibrain.train_mlx; "
+            "assert 'torch' not in sys.modules, 'train_mlx unexpectedly imported torch!'",
+        ],
+        cwd="/tmp",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.mark.skipif(not MLX_AVAILABLE, reason="Apple MLX runtime unavailable on Linux")

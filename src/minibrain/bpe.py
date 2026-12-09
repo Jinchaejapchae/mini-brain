@@ -1,10 +1,10 @@
-"""Pure Python 3 stdlib Byte-Level BPE tokenizer with fixed <BOS> token (ID 256)."""
+"""Pure Python 3 stdlib Byte-Level BPE tokenizer with incremental indexed pair updates."""
 
 from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,7 @@ FIRST_MERGE_ID = 257
 CHUNK_RE = re.compile(r"\S+[ \t]*|[ \t]+|\n+")
 
 
-def _apply_merge_to_seq(seq: tuple[int, ...], pair: tuple[int, int], new_id: int) -> tuple[int, ...]:
+def _apply_merge_to_seq(seq: list[int] | tuple[int, ...], pair: tuple[int, int], new_id: int) -> list[int]:
     out: list[int] = []
     i = 0
     n = len(seq)
@@ -25,7 +25,7 @@ def _apply_merge_to_seq(seq: tuple[int, ...], pair: tuple[int, int], new_id: int
         else:
             out.append(seq[i])
             i += 1
-    return tuple(out)
+    return out
 
 
 class ByteBPETokenizer:
@@ -65,31 +65,51 @@ class ByteBPETokenizer:
             if seq:
                 chunk_counts[seq] += 1
 
+        seqs: list[list[int]] = [list(s) for s in chunk_counts.keys()]
+        freqs: list[int] = list(chunk_counts.values())
+
+        pair_counts: dict[tuple[int, int], int] = defaultdict(int)
+        pair_to_seqs: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for idx, seq in enumerate(seqs):
+            w = freqs[idx]
+            for i in range(len(seq) - 1):
+                pair = (seq[i], seq[i + 1])
+                pair_counts[pair] += w
+                pair_to_seqs[pair].add(idx)
+
         merges: list[tuple[int, int, int]] = []
         for step in range(target_merges):
-            pair_stats: dict[tuple[int, int], int] = {}
-            for seq, freq in chunk_counts.items():
-                if len(seq) < 2:
+            best_pair: tuple[int, int] | None = None
+            best_freq = 0
+            for pair, cnt in list(pair_counts.items()):
+                if cnt <= 0:
+                    del pair_counts[pair]
+                    pair_to_seqs.pop(pair, None)
                     continue
-                for i in range(len(seq) - 1):
-                    pair = (seq[i], seq[i + 1])
-                    pair_stats[pair] = pair_stats.get(pair, 0) + freq
-            if not pair_stats:
+                if cnt > best_freq or (cnt == best_freq and (best_pair is None or pair > best_pair)):
+                    best_freq = cnt
+                    best_pair = pair
+            if best_pair is None or best_freq < min_freq:
                 break
-            best_pair, best_freq = max(pair_stats.items(), key=lambda kv: (kv[1], kv[0]))
-            if best_freq < min_freq:
-                break
+
             new_id = FIRST_MERGE_ID + step
             merges.append((best_pair[0], best_pair[1], new_id))
 
-            next_counts: Counter[tuple[int, ...]] = Counter()
-            for seq, freq in chunk_counts.items():
-                if len(seq) >= 2:
-                    merged = _apply_merge_to_seq(seq, best_pair, new_id)
-                else:
-                    merged = seq
-                next_counts[merged] += freq
-            chunk_counts = next_counts
+            affected = list(pair_to_seqs.get(best_pair, ()))
+            for idx in affected:
+                old_seq = seqs[idx]
+                w = freqs[idx]
+                for i in range(len(old_seq) - 1):
+                    p = (old_seq[i], old_seq[i + 1])
+                    pair_counts[p] -= w
+                    pair_to_seqs[p].discard(idx)
+
+                new_seq = _apply_merge_to_seq(old_seq, best_pair, new_id)
+                seqs[idx] = new_seq
+                for i in range(len(new_seq) - 1):
+                    p = (new_seq[i], new_seq[i + 1])
+                    pair_counts[p] += w
+                    pair_to_seqs[p].add(idx)
 
         return cls(merges)
 
@@ -107,7 +127,7 @@ class ByteBPETokenizer:
                     best_pair = pair
             if best_pair is None:
                 break
-            ids = list(_apply_merge_to_seq(tuple(ids), best_pair, best_nid))
+            ids = _apply_merge_to_seq(ids, best_pair, best_nid)
         return ids
 
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:

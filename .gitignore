@@ -6,7 +6,8 @@ checkpoints/
 *.safetensors
 *.npz
 results.tsv
-data/downloaded/
+.autoresearch-state.json
+data/
 .DS_Store
 *.egg-info/
 build/
