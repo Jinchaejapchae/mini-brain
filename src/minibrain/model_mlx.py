@@ -181,13 +181,15 @@ if MLX_AVAILABLE:
             bsz, seq_len, dim = x.shape
             x_flat = x.reshape(bsz * seq_len, dim)
             probs = mx.softmax(self.router(x_flat), axis=-1)
-            top_idx = mx.argpartition(-probs, self.top_k - 1, axis=-1)[:, : self.top_k]
+            top_idx = mx.stop_gradient(
+                mx.argpartition(-mx.stop_gradient(probs), self.top_k - 1, axis=-1)[:, : self.top_k]
+            )
             eye = mx.eye(self.n_experts, dtype=probs.dtype)
-            mask = mx.sum(eye[top_idx], axis=1)
+            mask = mx.stop_gradient(mx.sum(eye[top_idx], axis=1))
             masked = probs * mask
             weights = masked / (mx.sum(masked, axis=-1, keepdims=True) + 1e-9)
 
-            f = mx.mean(mx.stop_gradient(mask), axis=0) / float(self.top_k)
+            f = mx.mean(mask, axis=0) / float(self.top_k)
             p_mean = mx.mean(probs, axis=0)
             aux_loss = float(self.n_experts) * mx.sum(f * p_mean)
 
