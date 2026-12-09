@@ -1,4 +1,4 @@
-"""Dataset downloaders and binary uint32 token cache for fast repeatable Step 3 experiments."""
+"""Dataset downloaders and binary uint32 token cache for fast repeatable Step 3/4 experiments."""
 
 from __future__ import annotations
 
@@ -50,27 +50,37 @@ def fetch_wikipedia_docs(
     batch_size: int = 20,
     timeout: float = 15.0,
 ) -> list[str]:
-    """Fetch plain-text extracts from public MediaWiki API (ko.wikipedia.org / en.wikipedia.org)."""
+    """Fetch plain-text article introductions via MediaWiki API (exintro=1&exlimit=20)."""
     docs: list[str] = []
-    seen: set[str] = set()
-    rounds = max(1, (target_articles + batch_size - 1) // batch_size + 1)
-    headers = {"User-Agent": "MiniBrain-Research/0.3 (https://github.com/Jinchaejapchae/mini-brain)"}
+    seen_lines: set[str] = set()
+    collected_articles = 0
+    max_requests = max(8, (target_articles // 10) + 6)
+    headers = {"User-Agent": "MiniBrain-Research/0.4 (https://github.com/Jinchaejapchae/mini-brain)"}
 
-    for _ in range(rounds):
+    for _ in range(max_requests):
         limit = min(20, max(1, batch_size))
         url = (
             f"https://{lang}.wikipedia.org/w/api.php?"
             f"action=query&generator=random&grnnamespace=0&grnlimit={limit}"
-            f"&prop=extracts&explaintext=1&format=json"
+            f"&prop=extracts&exintro=1&explaintext=1&exlimit={limit}&format=json"
         )
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        for line in parse_wiki_response(payload):
-            if line not in seen:
-                seen.add(line)
-                docs.append(line)
-        if len(docs) >= target_articles * 4:
+
+        pages = (payload.get("query") or {}).get("pages") or {}
+        page_iter = pages if isinstance(pages, list) else pages.values() if isinstance(pages, dict) else []
+        for page in page_iter:
+            lines = parse_wiki_response({"query": {"pages": [page]}})
+            added_any = False
+            for ln in lines:
+                if ln not in seen_lines:
+                    seen_lines.add(ln)
+                    docs.append(ln)
+                    added_any = True
+            if added_any:
+                collected_articles += 1
+        if collected_articles >= target_articles:
             break
     return docs
 
@@ -119,7 +129,8 @@ def prepare_dataset(
     if len(docs) < 6:
         raise RuntimeError(f"Too few clean documents collected ({len(docs)}) for dataset={dataset!r}")
 
-    (out / "raw_corpus.txt").write_text("\n".join(docs) + "\n", encoding="utf-8")
+    raw_text = "\n".join(docs) + "\n"
+    (out / "raw_corpus.txt").write_text(raw_text, encoding="utf-8")
     train_docs, val_docs = split_docs(docs, seed=seed, val_ratio=val_ratio)
     tok = ByteBPETokenizer.train("\n".join(train_docs), vocab_size=vocab_size)
     train_ids, train_bytes = encode_stream(train_docs, tok)
@@ -132,6 +143,8 @@ def prepare_dataset(
     elapsed = max(1e-6, time.monotonic() - t0)
     meta = {
         "dataset": dataset,
+        "docs_collected": len(docs),
+        "raw_bytes": len(raw_text.encode("utf-8")),
         "vocab_size": tok.vocab_size,
         "seed": seed,
         "val_ratio": val_ratio,
@@ -157,7 +170,7 @@ def load_cached_dataset(data_dir: Path) -> tuple[ByteBPETokenizer, list[int], li
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Prepare cached binary token streams for MiniBrain Step 3.")
+    parser = argparse.ArgumentParser(description="Prepare cached binary token streams for MiniBrain Step 3/4.")
     parser.add_argument("--dataset", default="starter", choices=["starter", "local", "wiki-ko", "wiki-en"])
     parser.add_argument("--out", type=Path, required=True, help="Output cache directory")
     parser.add_argument("--corpus", type=Path, default=None, help="Input file or dir when --dataset local")
@@ -178,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"DATA_DIR={info['out_dir']}")
     print(f"DATASET={info['dataset']}")
+    print(f"DOCS_COLLECTED={info['docs_collected']}")
+    print(f"RAW_BYTES={info['raw_bytes']}")
     print(f"VOCAB_SIZE={info['vocab_size']}")
     print(f"TRAIN_TOKENS={info['train_tokens']}")
     print(f"VAL_TOKENS={info['val_tokens']}")
