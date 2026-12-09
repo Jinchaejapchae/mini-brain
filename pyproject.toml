@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minibrain"
+version = "0.2.0"
+description = "MiniBrain Step 2: From-scratch Byte-BPE & Modern LLM (RMSNorm, RoPE, SwiGLU, GQA, Muon) for PyTorch and Apple MLX"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch>=2.2"]
+mlx = ["mlx>=0.20"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

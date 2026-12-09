@@ -1,0 +1,196 @@
+"""PyTorch optimizers: AdamW and hybrid Muon+AdamW (Newton-Schulz matrix orthogonalization)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Iterable
+
+import torch
+
+
+def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """5-step Newton-Schulz orthogonalization of 2D matrix gradients."""
+    assert g.ndim == 2
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.float()
+    transposed = False
+    if x.size(0) > x.size(1):
+        x = x.t()
+        transposed = True
+    x = x / (x.norm() + 1e-7)
+    for _ in range(steps):
+        a_mat = x @ x.t()
+        b_mat = b * a_mat + c * (a_mat @ a_mat)
+        x = a * x + b_mat @ x
+    if transposed:
+        x = x.t()
+    return x.to(dtype=g.dtype)
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Hybrid optimizer: Muon for 2D Transformer matrices + AdamW for embeddings & norms."""
+
+    def __init__(
+        self,
+        muon_params: Iterable[torch.nn.Parameter],
+        adam_decay_params: Iterable[torch.nn.Parameter],
+        adam_nodecay_params: Iterable[torch.nn.Parameter],
+        lr: float = 3e-3,
+        muon_lr_mult: float = 4.0,
+        momentum: float = 0.95,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+    ) -> None:
+        param_groups: list[dict[str, Any]] = [
+            {
+                "params": list(muon_params),
+                "kind": "muon",
+                "lr": lr * muon_lr_mult,
+                "base_mult": muon_lr_mult,
+                "momentum": momentum,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": list(adam_decay_params),
+                "kind": "adamw",
+                "lr": lr,
+                "base_mult": 1.0,
+                "betas": betas,
+                "eps": eps,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": list(adam_nodecay_params),
+                "kind": "adamw",
+                "lr": lr,
+                "base_mult": 1.0,
+                "betas": betas,
+                "eps": eps,
+                "weight_decay": 0.0,
+            },
+        ]
+        super().__init__(param_groups, {})
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            kind = group["kind"]
+            lr = group["lr"]
+            wd = group["weight_decay"]
+
+            if kind == "muon":
+                mom = group["momentum"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "momentum_buffer" not in st:
+                        st["momentum_buffer"] = torch.zeros_like(g)
+                    buf = st["momentum_buffer"]
+                    buf.mul_(mom).add_(g)
+                    g_nesterov = g.add(buf, alpha=mom)
+                    u = zeropower_via_newtonschulz5(g_nesterov, steps=5)
+                    scale = max(1.0, u.size(0) / max(1, u.size(1))) ** 0.5
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(u, alpha=-lr * scale)
+            else:
+                b1, b2 = group["betas"]
+                eps = group["eps"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "step" not in st:
+                        st["step"] = 0
+                        st["exp_avg"] = torch.zeros_like(p)
+                        st["exp_avg_sq"] = torch.zeros_like(p)
+                    st["step"] += 1
+                    t = st["step"]
+                    exp_avg = st["exp_avg"]
+                    exp_avg_sq = st["exp_avg_sq"]
+                    exp_avg.mul_(b1).add_(g, alpha=1.0 - b1)
+                    exp_avg_sq.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+                    m_hat = exp_avg / (1.0 - b1**t)
+                    v_hat = exp_avg_sq / (1.0 - b2**t)
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=-lr)
+
+        return loss
+
+
+def build_optimizer(
+    model: torch.nn.Module,
+    optim_name: str = "adamw",
+    lr: float = 3e-3,
+    weight_decay: float = 0.01,
+) -> torch.optim.Optimizer:
+    seen: set[int] = set()
+    muon_params: list[torch.nn.Parameter] = []
+    decay_params: list[torch.nn.Parameter] = []
+    nodecay_params: list[torch.nn.Parameter] = []
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad or p.data_ptr() in seen:
+            continue
+        seen.add(p.data_ptr())
+        is_embed = name.startswith(("wte.", "wpe.", "lm_head."))
+        if optim_name == "muon" and p.ndim == 2 and not is_embed:
+            muon_params.append(p)
+        elif p.ndim >= 2:
+            decay_params.append(p)
+        else:
+            nodecay_params.append(p)
+
+    if optim_name == "muon":
+        return MuonAdamW(
+            muon_params=muon_params,
+            adam_decay_params=decay_params,
+            adam_nodecay_params=nodecay_params,
+            lr=lr,
+            weight_decay=weight_decay,
+        )
+    if optim_name != "adamw":
+        raise ValueError(f"Unknown optimizer {optim_name!r}; choose 'adamw' or 'muon'")
+
+    return torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": weight_decay, "base_mult": 1.0},
+            {"params": nodecay_params, "weight_decay": 0.0, "base_mult": 1.0},
+        ],
+        lr=lr,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+    )
+
+
+def cosine_lr(
+    step: int,
+    total_steps: int,
+    max_lr: float,
+    min_lr_ratio: float = 0.1,
+    warmup_ratio: float = 0.1,
+) -> float:
+    if total_steps <= 1:
+        return max_lr
+    warmup = max(1, int(total_steps * warmup_ratio))
+    if step < warmup:
+        return max_lr * float(step + 1) / float(warmup)
+    progress = float(step - warmup) / float(max(1, total_steps - warmup))
+    progress = min(1.0, max(0.0, progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return max_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
+def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for g in optimizer.param_groups:
+        g["lr"] = lr * float(g.get("base_mult", 1.0))
