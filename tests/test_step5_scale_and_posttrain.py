@@ -348,6 +348,7 @@ def test_grpo_torch_advantages_kl_and_e2e_cli(tmp_path: Path) -> None:
 def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None:
     sys.path.insert(0, str(REPO_ROOT / "colab"))
     try:
+        from finetune_grpo_gguf_colab import resolve_finetune_target
         from pretrain_colab import resolve_attn_for_tier
     finally:
         sys.path.pop(0)
@@ -355,6 +356,17 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
     assert resolve_attn_for_tier("auto", "T4_16GB") == "gqa"
     assert resolve_attn_for_tier("auto", "A100_40GB+") == "hybrid"
     assert resolve_attn_for_tier("hybrid", "T4_16GB") == "hybrid"
+
+    t4_cfg = resolve_finetune_target("auto", 14.56, False)
+    assert t4_cfg["base_model"] == "unsloth/Qwen2.5-3B-Instruct"
+    assert t4_cfg["sft_steps"] == 40
+    assert t4_cfg["grpo_steps"] == 20
+    assert t4_cfg["max_seq_length"] == 1024
+
+    l4_cfg = resolve_finetune_target("auto", 22.5, True)
+    assert l4_cfg["base_model"] == "unsloth/Qwen3.5-4B"
+    assert l4_cfg["sft_steps"] == 80
+    assert l4_cfg["grpo_steps"] == 40
 
     pretrain_py = REPO_ROOT / "colab" / "pretrain_colab.py"
     p_pre = subprocess.run(
@@ -377,6 +389,9 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
     assert plan["attn"] == "gqa"
 
     ft_py = REPO_ROOT / "colab" / "finetune_grpo_gguf_colab.py"
+    ft_src = ft_py.read_text(encoding="utf-8")
+    assert ft_src.index("from unsloth import FastLanguageModel") < ft_src.index("import transformers")
+
     p_ft = subprocess.run(
         [
             sys.executable,
@@ -398,12 +413,16 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
 
     nb_path = REPO_ROOT / "colab" / "MiniBrain_Step5_Colab.ipynb"
     nb_raw = nb_path.read_text(encoding="utf-8")
-    assert "https://x-access-token@github.com/Jinchaejapchae/mini-brain.git" in nb_raw
-    assert "github.com/x-access-token@" not in nb_raw
-    assert "run_live" in nb_raw
-    assert "PYTHONUNBUFFERED" in nb_raw
-    assert "flush=True" in nb_raw
     nb = json.loads(nb_raw)
+    nb_code = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "https://x-access-token@github.com/Jinchaejapchae/mini-brain.git" in nb_code
+    assert "github.com/x-access-token@" not in nb_code
+    assert "run_live" in nb_code
+    assert "PYTHONUNBUFFERED" in nb_code
+    assert "flush=True" in nb_code
+    assert "getincrementaldecoder" in nb_code
+    assert "os.read" in nb_code
+    assert '"--base-model", "auto"' in nb_code
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) == 5
     for idx, cell in enumerate(nb["cells"]):
