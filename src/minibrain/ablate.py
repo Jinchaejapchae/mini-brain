@@ -1,4 +1,4 @@
-"""Fair fixed-seed PyTorch A/B ablation sharing pre-tokenized BPE stream across variants."""
+"""Fair fixed-seed PyTorch A/B ablation suites for Step 2 (Legacy vs Modern) and Step 4 (GQA vs SDA/Hybrid vs MoE)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .train_torch import _prepare_streams, run_training_torch
 
 def run_ablation(
     preset: str = "micro",
+    suite: str = "step2",
     steps: int = 60,
     time_budget: float = 0.0,
     vocab_size: int = 512,
@@ -31,18 +32,31 @@ def run_ablation(
         seed=seed,
         preloaded=None,
     )
-    variants = [
-        ("legacy_gpt", "layer", "learned", "relu", preset_h, "adamw"),
-        ("modern_adamw", "rms", "rope", "swiglu", preset_kv, "adamw"),
-        ("modern_muon", "rms", "rope", "swiglu", preset_kv, "muon"),
-    ]
+
+    if suite == "step2":
+        variants = [
+            ("legacy_gpt", "gqa", "layer", "learned", "relu", preset_h, "adamw"),
+            ("modern_adamw", "gqa", "rms", "rope", "swiglu", preset_kv, "adamw"),
+            ("modern_muon", "gqa", "rms", "rope", "swiglu", preset_kv, "muon"),
+        ]
+    elif suite == "step4":
+        variants = [
+            ("gqa_swiglu", "gqa", "rms", "rope", "swiglu", preset_kv, "adamw"),
+            ("sda_swiglu", "sda", "rms", "rope", "swiglu", preset_kv, "adamw"),
+            ("hybrid_sda_gqa", "hybrid", "rms", "rope", "swiglu", preset_kv, "adamw"),
+            ("gqa_moe", "gqa", "rms", "rope", "moe", preset_kv, "adamw"),
+        ]
+    else:
+        raise ValueError(f"Unknown suite {suite!r}; choose 'step2' or 'step4'")
+
     rows: list[dict] = []
-    for label, norm, pos, mlp, kv_h, opt in variants:
+    for label, attn, norm, pos, mlp, kv_h, opt in variants:
         r = run_training_torch(
             preset=preset,
             norm=norm,
             pos=pos,
             mlp=mlp,
+            attn=attn,
             n_kv_head=kv_h,
             vocab_size=vocab_size,
             optim_name=opt,
@@ -61,6 +75,7 @@ def run_ablation(
                 "steps_run": r["steps_run"],
                 "init_bpb": r["init_val_bpb"],
                 "final_bpb": r["final_val_bpb"],
+                "tok_per_sec": r["tok_per_sec"],
                 "elapsed_sec": r["elapsed_sec"],
             }
         )
@@ -68,7 +83,8 @@ def run_ablation(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run fixed-seed Legacy vs Modern+Muon A/B ablation.")
+    parser = argparse.ArgumentParser(description="Run fixed-seed Step 2 or Step 4 A/B ablation.")
+    parser.add_argument("--suite", default="step2", choices=["step2", "step4"])
     parser.add_argument("--preset", default="micro", choices=sorted(PRESETS))
     parser.add_argument("--steps", type=int, default=60)
     parser.add_argument("--time-budget", type=float, default=0.0)
@@ -83,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rows = run_ablation(
         preset=args.preset,
+        suite=args.suite,
         steps=args.steps,
         time_budget=args.time_budget,
         vocab_size=args.vocab_size,
@@ -95,14 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     base_bpb = rows[0]["final_bpb"]
     mode_lbl = f"time_budget={args.time_budget}s" if args.time_budget > 0 else f"steps={args.steps}"
-    print(f"Ablation ({args.preset}, {mode_lbl}, seed={args.seed})")
-    print("| Variant | Params | Steps | INIT_VAL_BPB | FINAL_VAL_BPB | Delta vs Legacy | Elapsed |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print(f"Ablation [{args.suite}] ({args.preset}, {mode_lbl}, seed={args.seed})")
+    print("| Variant | Params | Steps | INIT_VAL_BPB | FINAL_VAL_BPB | Delta vs Base | TOK/S | Elapsed |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for row in rows:
         delta = row["final_bpb"] - base_bpb
         print(
             f"| {row['variant']} | {row['params']:,} | {row['steps_run']} | {row['init_bpb']:.4f} | "
-            f"{row['final_bpb']:.4f} | {delta:+.4f} | {row['elapsed_sec']:.2f}s |"
+            f"{row['final_bpb']:.4f} | {delta:+.4f} | {row['tok_per_sec']:.0f} | {row['elapsed_sec']:.2f}s |"
         )
     return 0
 

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal
 
 NormKind = Literal["rms", "layer"]
 PosKind = Literal["rope", "learned"]
-MlpKind = Literal["swiglu", "relu"]
+MlpKind = Literal["swiglu", "relu", "moe"]
+AttnKind = Literal["gqa", "sda", "hybrid"]
 
 
 @dataclass
@@ -21,6 +22,11 @@ class ModelConfig:
     norm: NormKind = "rms"
     pos: PosKind = "rope"
     mlp: MlpKind = "swiglu"
+    attn: AttnKind = "gqa"
+    sda_groups: int = 4
+    n_experts: int = 4
+    moe_top_k: int = 2
+    moe_aux_coef: float = 0.01
     dropout: float = 0.0
     tie_weights: bool = True
     rope_theta: float = 10000.0
@@ -35,6 +41,16 @@ class ModelConfig:
         head_dim = self.n_embd // self.n_head
         if self.pos == "rope" and head_dim % 2 != 0:
             raise ValueError(f"RoPE requires even head_dim, got {head_dim}")
+        if self.attn in ("sda", "hybrid"):
+            if self.sda_groups < 1 or head_dim % self.sda_groups != 0:
+                raise ValueError(
+                    f"SDA requires head_dim ({head_dim}) divisible by sda_groups ({self.sda_groups})"
+                )
+        if self.mlp == "moe":
+            if self.n_experts < 2:
+                raise ValueError(f"MoE requires n_experts >= 2, got {self.n_experts}")
+            if not (1 <= self.moe_top_k <= self.n_experts):
+                raise ValueError(f"moe_top_k ({self.moe_top_k}) must be in [1, {self.n_experts}]")
 
     @property
     def head_dim(self) -> int:
@@ -49,12 +65,28 @@ class ModelConfig:
         raw = int(8 * self.n_embd / 3)
         return ((raw + 31) // 32) * 32
 
+    @property
+    def moe_hidden(self) -> int:
+        raw = int(4 * self.n_embd / 3)
+        return max(32, ((raw + 31) // 32) * 32)
+
+    def layer_attn_kind(self, layer_idx: int) -> Literal["gqa", "sda"]:
+        if self.attn == "gqa":
+            return "gqa"
+        if self.attn == "sda":
+            return "sda"
+        if layer_idx == self.n_layer - 1 or (layer_idx + 1) % 4 == 0:
+            return "gqa"
+        return "sda"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
-        return cls(**data)
+        valid = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid}
+        return cls(**filtered)
 
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -95,6 +127,11 @@ def build_config(
     norm: NormKind = "rms",
     pos: PosKind = "rope",
     mlp: MlpKind = "swiglu",
+    attn: AttnKind = "gqa",
+    sda_groups: int = 4,
+    n_experts: int = 4,
+    moe_top_k: int = 2,
+    moe_aux_coef: float = 0.01,
     n_kv_head: int | None = None,
     dropout: float = 0.0,
 ) -> ModelConfig:
@@ -108,6 +145,11 @@ def build_config(
         norm=norm,
         pos=pos,
         mlp=mlp,
+        attn=attn,
+        sda_groups=sda_groups,
+        n_experts=n_experts,
+        moe_top_k=moe_top_k,
+        moe_aux_coef=moe_aux_coef,
         dropout=dropout,
         **kw,
     )

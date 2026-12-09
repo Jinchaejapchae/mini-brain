@@ -29,7 +29,7 @@ def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5) -> torch.Tensor
 
 
 class MuonAdamW(torch.optim.Optimizer):
-    """Hybrid optimizer: Muon for 2D Transformer matrices + AdamW for embeddings & norms."""
+    """Hybrid optimizer: Muon for 2D Transformer matrices + AdamW for embeddings, biases, and norms."""
 
     def __init__(
         self,
@@ -145,9 +145,10 @@ def build_optimizer(
             continue
         seen.add(p.data_ptr())
         is_embed = name.startswith(("wte.", "wpe.", "lm_head."))
-        if optim_name == "muon" and p.ndim == 2 and not is_embed:
+        is_gate_or_bias = name.endswith(("A_log", "dt_bias", ".bias"))
+        if optim_name == "muon" and p.ndim == 2 and not is_embed and not is_gate_or_bias:
             muon_params.append(p)
-        elif p.ndim >= 2:
+        elif p.ndim >= 2 and not is_gate_or_bias:
             decay_params.append(p)
         else:
             nodecay_params.append(p)

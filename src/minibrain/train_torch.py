@@ -137,6 +137,11 @@ def run_training_torch(
     norm: str = "rms",
     pos: str = "rope",
     mlp: str = "swiglu",
+    attn: str = "gqa",
+    sda_groups: int = 4,
+    n_experts: int = 4,
+    moe_top_k: int = 2,
+    moe_aux_coef: float = 0.01,
     n_kv_head: int | None = None,
     vocab_size: int = 512,
     optim_name: str = "adamw",
@@ -188,6 +193,11 @@ def run_training_torch(
             norm=norm,  # type: ignore[arg-type]
             pos=pos,  # type: ignore[arg-type]
             mlp=mlp,  # type: ignore[arg-type]
+            attn=attn,  # type: ignore[arg-type]
+            sda_groups=sda_groups,
+            n_experts=n_experts,
+            moe_top_k=moe_top_k,
+            moe_aux_coef=moe_aux_coef,
             n_kv_head=n_kv_head,
         )
         model = ModernGPT(cfg).to(device)
@@ -273,6 +283,11 @@ def main(argv: list[str] | None = None) -> int:
         norm=args.norm,
         pos=args.pos,
         mlp=args.mlp,
+        attn=args.attn,
+        sda_groups=args.sda_groups,
+        n_experts=args.n_experts,
+        moe_top_k=args.moe_top_k,
+        moe_aux_coef=args.moe_aux_coef,
         n_kv_head=args.n_kv_head,
         vocab_size=args.vocab_size,
         optim_name=args.optim,
@@ -299,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"MiniBrain PyTorch | device={res['device']} | preset={args.preset} | params={res['params']:,} "
-        f"| vocab={res['vocab_size']} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
+        f"| vocab={res['vocab_size']} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
         f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={args.optim} | grad_accum={args.grad_accum}"
     )
     for i, s in enumerate(res["before_samples"], start=1):

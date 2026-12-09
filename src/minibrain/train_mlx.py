@@ -1,4 +1,4 @@
-"""Pure Apple Silicon MLX training CLI (never imports torch) supporting --data-dir, --time-budget, --grad-accum, and --top-k."""
+"""Pure Apple Silicon MLX training CLI supporting GQA, Solar Delta Attention, Hybrid, and Top-K MoE."""
 
 from __future__ import annotations
 
@@ -139,6 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             norm=args.norm,
             pos=args.pos,
             mlp=args.mlp,
+            attn=args.attn,
+            sda_groups=args.sda_groups,
+            n_experts=args.n_experts,
+            moe_top_k=args.moe_top_k,
+            moe_aux_coef=args.moe_aux_coef,
             n_kv_head=args.n_kv_head,
         )
         model = MLXModernGPT(cfg)
@@ -163,8 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     optimizer = optim.AdamW(learning_rate=args.lr, weight_decay=0.01)
 
     def loss_fn(mdl: MLXModernGPT, x: Any, y: Any) -> Any:
-        logits = mdl(x)
-        return nn.losses.cross_entropy(logits, y, reduction="mean")
+        logits, aux = mdl.forward_with_aux(x)
+        ce = nn.losses.cross_entropy(logits, y, reduction="mean")
+        if aux is not None:
+            return ce + mdl.cfg.moe_aux_coef * aux
+        return ce
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
     tokens_seen = 0
@@ -216,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"MiniBrain MLX | device={mx.default_device()} | preset={args.preset} | params={param_count:,} "
-        f"| vocab={tok.vocab_size} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
+        f"| vocab={tok.vocab_size} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
         f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | grad_accum={grad_accum}"
     )
     for i, s in enumerate(before, start=1):
