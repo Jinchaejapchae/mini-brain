@@ -175,6 +175,7 @@ def run_grpo_torch(
     device_str: str = "auto",
     seed: int = 42,
     save_path: Path | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -195,6 +196,14 @@ def run_grpo_torch(
         tok = ByteBPETokenizer.train(corpus, vocab_size=vocab_size)
         cfg = build_config(preset=preset, vocab_size=tok.vocab_size)
         model = ModernGPT(cfg).to(device)
+
+    param_count = model.count_parameters()
+    if verbose:
+        print(
+            f"MiniBrain GRPO | device={device} | params={param_count:,} "
+            f"| steps={steps} | group_size={group_size}",
+            flush=True,
+        )
 
     ref_model = copy.deepcopy(model).to(device).eval()
     for p in ref_model.parameters():
@@ -266,6 +275,11 @@ def run_grpo_torch(
 
         kl_history.append(last_step_kl)
         loss_history.append(last_step_loss)
+        if verbose:
+            print(
+                f"  grpo step {step_idx + 1:4d}/{steps:<4} | reward={mean_reward:.4f} | kl={last_step_kl:.5f} | loss={last_step_loss:.4f}",
+                flush=True,
+            )
 
     elapsed = max(1e-6, time.monotonic() - t0)
     init_mean_reward = reward_history[0] if reward_history else 0.0
@@ -288,7 +302,7 @@ def run_grpo_torch(
         "tokenizer": tok,
         "config": cfg,
         "device": str(device),
-        "params": model.count_parameters(),
+        "params": param_count,
         "steps_run": steps,
         "init_mean_reward": init_mean_reward,
         "final_mean_reward": final_mean_reward,
@@ -338,12 +352,9 @@ def main(argv: list[str] | None = None) -> int:
         device_str=args.device,
         seed=args.seed,
         save_path=args.save,
+        verbose=True,
     )
 
-    print(
-        f"MiniBrain GRPO | device={res['device']} | params={res['params']:,} "
-        f"| steps={res['steps_run']} | last_loss={res['last_loss']:.4f}"
-    )
     print(f"STEPS_RUN={res['steps_run']}")
     print(f"GRPO_INIT_REWARD={res['init_mean_reward']:.4f}")
     print(f"GRPO_FINAL_REWARD={res['final_mean_reward']:.4f}")
