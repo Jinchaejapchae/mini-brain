@@ -22,7 +22,13 @@ def test_mlx_modules_ast_valid_and_cli_contract() -> None:
         ast.parse(src, filename=fname)
 
     model_mlx_src = (PKG_DIR / "model_mlx.py").read_text(encoding="utf-8")
-    for expected in ("MLXSolarDeltaAttention", "MLXMoEFeedForward", "sda_recurrence_mlx", "forward_with_aux"):
+    for expected in (
+        "MLXSolarDeltaAttention",
+        "MLXMoEFeedForward",
+        "sda_recurrence_mlx",
+        "forward_with_aux",
+        "mx.argpartition(-mx.stop_gradient(probs)",
+    ):
         assert expected in model_mlx_src, f"Missing {expected} in model_mlx.py"
 
     train_mlx_src = (PKG_DIR / "train_mlx.py").read_text(encoding="utf-8")
@@ -87,6 +93,7 @@ def test_train_mlx_does_not_import_torch() -> None:
 )
 def test_mlx_live_forward_and_causal_mask(attn: str, mlp: str) -> None:
     import mlx.core as mx
+    import mlx.nn as nn
 
     cfg = ModelConfig(
         vocab_size=300,
@@ -109,3 +116,13 @@ def test_mlx_live_forward_and_causal_mask(attn: str, mlp: str) -> None:
     if mlp == "moe":
         mx.eval(aux1)
         assert float(aux1.item()) > 0.5
+
+    def loss_fn(mdl: MLXModernGPT, x: mx.array, y: mx.array) -> mx.array:
+        logits, aux = mdl.forward_with_aux(x)
+        ce = nn.losses.cross_entropy(logits, y, reduction="mean")
+        return ce + mdl.cfg.moe_aux_coef * aux if aux is not None else ce
+
+    y1 = mx.array([[20, 30, 40, 50, 60, 70]], dtype=mx.int32)
+    loss, grads = nn.value_and_grad(model, loss_fn)(model, x1, y1)
+    mx.eval(loss, grads)
+    assert float(loss.item()) > 0.0
