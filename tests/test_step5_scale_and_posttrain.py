@@ -346,6 +346,16 @@ def test_grpo_torch_advantages_kl_and_e2e_cli(tmp_path: Path) -> None:
 
 
 def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "colab"))
+    try:
+        from pretrain_colab import resolve_attn_for_tier
+    finally:
+        sys.path.pop(0)
+
+    assert resolve_attn_for_tier("auto", "T4_16GB") == "gqa"
+    assert resolve_attn_for_tier("auto", "A100_40GB+") == "hybrid"
+    assert resolve_attn_for_tier("hybrid", "T4_16GB") == "hybrid"
+
     pretrain_py = REPO_ROOT / "colab" / "pretrain_colab.py"
     p_pre = subprocess.run(
         [
@@ -364,6 +374,7 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
     assert _extract_val(p_pre.stdout, "PRETRAIN_DRY_RUN_OK") == "1"
     plan = json.loads(_extract_val(p_pre.stdout, "PRETRAIN_PLAN_JSON"))
     assert "prep_cmd" in plan and "train_cmd" in plan
+    assert plan["attn"] == "gqa"
 
     ft_py = REPO_ROOT / "colab" / "finetune_grpo_gguf_colab.py"
     p_ft = subprocess.run(
@@ -389,6 +400,9 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
     nb_raw = nb_path.read_text(encoding="utf-8")
     assert "https://x-access-token@github.com/Jinchaejapchae/mini-brain.git" in nb_raw
     assert "github.com/x-access-token@" not in nb_raw
+    assert "run_live" in nb_raw
+    assert "PYTHONUNBUFFERED" in nb_raw
+    assert "flush=True" in nb_raw
     nb = json.loads(nb_raw)
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) == 5

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,15 @@ def detect_gpu_profile() -> dict[str, Any]:
     except Exception:
         pass
     return {"has_cuda": False, "gpu_name": "CPU", "vram_gb": 0.0, "bf16_supported": False}
+
+
+def resolve_attn_for_tier(requested_attn: str, tier: str) -> str:
+    """Resolve attention mechanism by GPU tier (T4 defaults to fast CUDA SDPA 'gqa'; L4/A100 use 'hybrid')."""
+    if requested_attn != "auto":
+        return requested_attn
+    if tier in ("A100_40GB+", "L4_24GB"):
+        return "hybrid"
+    return "gqa"
 
 
 def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> dict[str, Any]:
@@ -84,15 +94,17 @@ def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> di
 
 def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, Any]:
     rec = recommend_scale_config(gpu["vram_gb"], requested_preset=args.preset)
+    eff_attn = resolve_attn_for_tier(args.attn, rec["tier"])
     vocab_size = args.vocab_size if args.vocab_size > 0 else rec["vocab_size"]
 
     work_root = args.drive_dir.resolve() if args.drive_dir is not None else (REPO_ROOT / "runs" / "pretrain")
     data_dir = work_root / "data" / f"{args.dataset}_v{vocab_size}"
-    ckpt_name = f"minibrain_{rec['preset']}_{args.attn}_{args.mlp}.pt"
+    ckpt_name = f"minibrain_{rec['preset']}_{eff_attn}_{args.mlp}.pt"
     ckpt_path = work_root / "checkpoints" / ckpt_name
 
     prep_cmd = [
         sys.executable,
+        "-u",
         "-m",
         "minibrain.data_prep",
         "--dataset",
@@ -128,6 +140,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
 
     train_cmd = [
         sys.executable,
+        "-u",
         "-m",
         "minibrain.train_torch",
         "--data-dir",
@@ -135,7 +148,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "--preset",
         str(rec["preset"]),
         "--attn",
-        args.attn,
+        eff_attn,
         "--mlp",
         args.mlp,
         "--optim",
@@ -169,6 +182,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
     return {
         "gpu": gpu,
         "recommended": rec,
+        "attn": eff_attn,
         "vocab_size": vocab_size,
         "data_dir": str(data_dir),
         "checkpoint": str(ckpt_path),
@@ -194,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bpe-sample-bytes", type=int, default=2_097_152)
     parser.add_argument("--vocab-size", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--preset", default="auto", choices=["auto", "micro", "nano", "small", "base"])
-    parser.add_argument("--attn", default="hybrid", choices=["gqa", "sda", "hybrid"])
+    parser.add_argument("--attn", default="auto", choices=["auto", "gqa", "sda", "hybrid"])
     parser.add_argument("--mlp", default="swiglu", choices=["swiglu", "relu", "moe"])
     parser.add_argument("--optim", default="muon", choices=["adamw", "muon"])
     parser.add_argument("--steps", type=int, default=1000)
@@ -212,25 +226,38 @@ def main(argv: list[str] | None = None) -> int:
     gpu = detect_gpu_profile()
     plan = build_commands(args, gpu)
 
-    print(f"GPU_PROFILE={gpu['gpu_name']} ({gpu['vram_gb']} GiB)")
-    print(f"SCALE_PRESET={plan['recommended']['preset']} | TIER={plan['recommended']['tier']} | AMP={plan['recommended']['amp']}")
-    print("PREP_CMD=" + " ".join(plan["prep_cmd"]))
-    print("TRAIN_CMD=" + " ".join(plan["train_cmd"]))
+    print(f"GPU_PROFILE={gpu['gpu_name']} ({gpu['vram_gb']} GiB)", flush=True)
+    print(
+        f"SCALE_PRESET={plan['recommended']['preset']} | ATTN={plan['attn']} "
+        f"| TIER={plan['recommended']['tier']} | AMP={plan['recommended']['amp']}",
+        flush=True,
+    )
+    if args.attn == "auto" and plan["attn"] == "gqa" and plan["recommended"]["tier"] == "T4_16GB":
+        print(
+            "[안내] T4(16GB)에서는 fused CUDA SDPA 속도 최적화를 위해 --attn gqa를 기본 선택합니다 "
+            "(SDA 실험 시 --attn hybrid 지정 가능).",
+            flush=True,
+        )
+    print("PREP_CMD=" + " ".join(plan["prep_cmd"]), flush=True)
+    print("TRAIN_CMD=" + " ".join(plan["train_cmd"]), flush=True)
 
     if args.dry_run:
-        print("PRETRAIN_PLAN_JSON=" + json.dumps(plan, ensure_ascii=False))
-        print("PRETRAIN_DRY_RUN_OK=1")
+        print("PRETRAIN_PLAN_JSON=" + json.dumps(plan, ensure_ascii=False), flush=True)
+        print("PRETRAIN_DRY_RUN_OK=1", flush=True)
         return 0
 
+    child_env = dict(os.environ, PYTHONUNBUFFERED="1")
     data_dir = Path(plan["data_dir"])
     if not ((data_dir / "train.bin").is_file() and (data_dir / "val.bin").is_file()):
-        p_prep = subprocess.run(plan["prep_cmd"], cwd=REPO_ROOT, check=False)
+        sys.stdout.flush()
+        p_prep = subprocess.run(plan["prep_cmd"], cwd=REPO_ROOT, env=child_env, check=False)
         if p_prep.returncode != 0:
             return p_prep.returncode
     else:
-        print(f"[재사용] 기존 바이너리 캐시를 사용합니다: {data_dir}")
+        print(f"[재사용] 기존 바이너리 캐시를 사용합니다: {data_dir}", flush=True)
 
-    p_train = subprocess.run(plan["train_cmd"], cwd=REPO_ROOT, check=False)
+    sys.stdout.flush()
+    p_train = subprocess.run(plan["train_cmd"], cwd=REPO_ROOT, env=child_env, check=False)
     return p_train.returncode
 
 

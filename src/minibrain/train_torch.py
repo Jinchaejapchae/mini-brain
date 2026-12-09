@@ -218,6 +218,7 @@ def run_training_torch(
     eval_every: int = 0,
     resume: bool = False,
     max_val_tokens: int = 0,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -264,6 +265,16 @@ def run_training_torch(
         )
         raw_model = ModernGPT(cfg).to(device)
 
+    amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
+    param_count = raw_model.count_parameters()
+    if verbose:
+        print(
+            f"MiniBrain PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
+            f"| vocab={tok.vocab_size} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
+            f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={optim_name} | grad_accum={grad_accum}",
+            flush=True,
+        )
+
     init_val_loss, init_val_bpb = evaluate_torch(
         raw_model,
         val_stream,
@@ -305,6 +316,7 @@ def run_training_torch(
             print(
                 f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
                 file=sys.stderr,
+                flush=True,
             )
 
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
@@ -320,6 +332,8 @@ def run_training_torch(
     use_budget = time_budget > 0.0 and steps > 0
     step_idx = start_step
     steps_run_session = 0
+    total_lbl = "budget" if use_budget else str(steps)
+    log_every = 10 if (not use_budget and steps > 20) else max(1, steps // 4)
 
     t0 = time.monotonic()
     while True:
@@ -361,11 +375,20 @@ def run_training_torch(
         step_idx += 1
         steps_run_session += 1
 
-        if use_budget:
-            if steps_run_session == 1 or steps_run_session % 20 == 0:
-                step_logs.append((step_idx, accum_loss))
-        elif steps_run_session == 1 or step_idx % max(1, steps // 4) == 0 or step_idx == steps:
+        should_log = (
+            (steps_run_session == 1 or steps_run_session % 20 == 0)
+            if use_budget
+            else (steps_run_session == 1 or step_idx % log_every == 0 or step_idx == steps)
+        )
+        if should_log:
             step_logs.append((step_idx, accum_loss))
+            if verbose:
+                dt = max(1e-6, time.monotonic() - t0)
+                tps = tokens_seen_session / dt
+                print(
+                    f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s",
+                    flush=True,
+                )
 
         if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
             ev_loss, ev_bpb = evaluate_torch(
@@ -377,6 +400,11 @@ def run_training_torch(
                 max_val_tokens=max_val_tokens,
             )
             eval_logs.append((step_idx, ev_loss, ev_bpb))
+            if verbose:
+                print(
+                    f"  eval step {step_idx:4d} | val_loss={ev_loss:.4f} | val_bpb={ev_bpb:.4f}",
+                    flush=True,
+                )
             if ev_bpb < best_val_bpb:
                 best_val_bpb = ev_bpb
                 if best_path is not None:
@@ -393,9 +421,11 @@ def run_training_torch(
                             "optim_name": optim_name,
                         },
                     )
+                    if verbose:
+                        print(f"  [saved] {best_path}", flush=True)
 
         if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
-            save_torch_checkpoint(
+            saved_ckpt = save_torch_checkpoint(
                 save_path,
                 cfg,
                 tok,
@@ -408,6 +438,8 @@ def run_training_torch(
                     "optim_name": optim_name,
                 },
             )
+            if verbose:
+                print(f"  [saved] {saved_ckpt}", flush=True)
 
     elapsed = max(1e-6, time.monotonic() - t0)
     final_val_loss, final_val_bpb = evaluate_torch(
@@ -441,8 +473,8 @@ def run_training_torch(
         "tokenizer": tok,
         "config": cfg,
         "device": str(device),
-        "amp": str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32",
-        "params": raw_model.count_parameters(),
+        "amp": amp_label,
+        "params": param_count,
         "vocab_size": tok.vocab_size,
         "steps_run": steps_run_session,
         "total_steps": step_idx,
@@ -496,6 +528,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_every=args.eval_every,
         resume=args.resume,
         max_val_tokens=args.max_val_tokens,
+        verbose=True,
     )
 
     cfg: ModelConfig = res["config"]
@@ -503,18 +536,8 @@ def main(argv: list[str] | None = None) -> int:
     tok: ByteBPETokenizer = res["tokenizer"]
     device = torch.device(res["device"])
 
-    print(
-        f"MiniBrain PyTorch | device={res['device']} | amp={res['amp']} | preset={args.preset} | params={res['params']:,} "
-        f"| vocab={res['vocab_size']} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
-        f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={args.optim} | grad_accum={args.grad_accum}"
-    )
     for i, s in enumerate(res["before_samples"], start=1):
         print(f"  before {i}: {s}")
-    total_lbl = "budget" if (args.time_budget > 0.0 and args.steps > 0) else str(args.steps)
-    for st, lv in res["step_logs"]:
-        print(f"  step {st:4d}/{total_lbl:<6} | train_loss={lv:.4f}")
-    for st, vl, vb in res["eval_logs"]:
-        print(f"  eval step {st:4d} | val_loss={vl:.4f} | val_bpb={vb:.4f}")
 
     print(f"STEPS_RUN={res['steps_run']}")
     print(f"TOTAL_STEPS={res['total_steps']}")

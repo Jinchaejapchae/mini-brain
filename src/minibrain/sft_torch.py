@@ -193,6 +193,7 @@ def run_sft_torch(
     device_str: str = "auto",
     seed: int = 42,
     save_path: Path | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -230,6 +231,14 @@ def run_sft_torch(
         for r in val_recs
     ]
 
+    param_count = model.count_parameters()
+    if verbose:
+        print(
+            f"MiniBrain SFT | device={device} | params={param_count:,} "
+            f"| train={len(train_ex)} | val={len(val_ex)} | steps={steps}",
+            flush=True,
+        )
+
     init_val_loss = evaluate_sft_torch(
         model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=batch_size
     )
@@ -238,6 +247,7 @@ def run_sft_torch(
 
     model.train()
     step_logs: list[tuple[int, float]] = []
+    log_every = 10 if steps > 20 else max(1, steps // 4)
     t0 = time.monotonic()
     for step_idx in range(steps):
         lr_t = cosine_lr(step_idx, max(1, steps), lr)
@@ -261,8 +271,11 @@ def run_sft_torch(
             optimizer.step()
 
         step_num = step_idx + 1
-        if step_num == 1 or step_num % max(1, steps // 4) == 0 or step_num == steps:
-            step_logs.append((step_num, float(loss.item())))
+        if step_num == 1 or step_num % log_every == 0 or step_num == steps:
+            loss_val = float(loss.item())
+            step_logs.append((step_num, loss_val))
+            if verbose:
+                print(f"  step {step_num:4d}/{steps:<4} | sft_loss={loss_val:.4f}", flush=True)
 
     elapsed = max(1e-6, time.monotonic() - t0)
     final_val_loss = evaluate_sft_torch(
@@ -285,7 +298,7 @@ def run_sft_torch(
         "tokenizer": tok,
         "config": cfg,
         "device": str(device),
-        "params": model.count_parameters(),
+        "params": param_count,
         "train_examples": len(train_ex),
         "valid_examples": len(val_ex),
         "steps_run": steps,
@@ -331,14 +344,9 @@ def main(argv: list[str] | None = None) -> int:
         device_str=args.device,
         seed=args.seed,
         save_path=args.save,
+        verbose=True,
     )
 
-    print(
-        f"MiniBrain SFT | device={res['device']} | params={res['params']:,} "
-        f"| train={res['train_examples']} | val={res['valid_examples']} | steps={res['steps_run']}"
-    )
-    for st, lv in res["step_logs"]:
-        print(f"  step {st:4d}/{res['steps_run']:<4} | sft_loss={lv:.4f}")
     print(f"STEPS_RUN={res['steps_run']}")
     print(f"SFT_INIT_VAL_LOSS={res['init_val_loss']:.4f}")
     print(f"SFT_FINAL_VAL_LOSS={res['final_val_loss']:.4f}")

@@ -49,6 +49,7 @@ def fetch_wikipedia_docs(
     target_articles: int = 60,
     batch_size: int = 20,
     timeout: float = 15.0,
+    verbose: bool = False,
 ) -> list[str]:
     """Fetch plain-text article introductions via MediaWiki API (exintro=1&exlimit=20)."""
     docs: list[str] = []
@@ -80,6 +81,11 @@ def fetch_wikipedia_docs(
                     added_any = True
             if added_any:
                 collected_articles += 1
+        if verbose:
+            print(
+                f"[wiki-{lang}] 수집 진행: {collected_articles}/{target_articles} 문서 ({len(docs)} 문장)",
+                flush=True,
+            )
         if collected_articles >= target_articles:
             break
     return docs
@@ -197,6 +203,7 @@ def prepare_dataset(
     hf_split: str = "train",
     hf_text_field: str = "text",
     hf_max_docs: int = 20000,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     out = out_dir.resolve()
@@ -211,9 +218,9 @@ def prepare_dataset(
     elif dataset == "code":
         docs = load_code_corpus(corpus if corpus is not None else Path.cwd())
     elif dataset == "wiki-ko":
-        docs = fetch_wikipedia_docs(lang="ko", target_articles=wiki_articles)
+        docs = fetch_wikipedia_docs(lang="ko", target_articles=wiki_articles, verbose=verbose)
     elif dataset == "wiki-en":
-        docs = fetch_wikipedia_docs(lang="en", target_articles=wiki_articles)
+        docs = fetch_wikipedia_docs(lang="en", target_articles=wiki_articles, verbose=verbose)
     elif dataset == "hf":
         if not hf_dataset:
             raise ValueError("--hf-dataset is required when --dataset hf")
@@ -232,11 +239,17 @@ def prepare_dataset(
     if len(docs) < 6:
         raise RuntimeError(f"Too few clean documents collected ({len(docs)}) for dataset={dataset!r}")
 
+    if verbose:
+        print(f"[data_prep] 문서 {len(docs)}건 확보 → BPE(vocab={vocab_size}) 학습 시작...", flush=True)
+
     raw_text = "\n".join(docs) + "\n"
     (out / "raw_corpus.txt").write_text(raw_text, encoding="utf-8")
     train_docs, val_docs = split_docs(docs, seed=seed, val_ratio=val_ratio)
     bpe_text = _sample_bpe_text(train_docs, bpe_sample_bytes=bpe_sample_bytes)
     tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size)
+
+    if verbose:
+        print("[data_prep] train/val 토큰 인코딩 중...", flush=True)
     train_ids, train_bytes = encode_stream(train_docs, tok)
     val_ids, val_bytes = encode_stream(val_docs, tok)
 
@@ -309,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         hf_split=args.hf_split,
         hf_text_field=args.hf_text_field,
         hf_max_docs=args.hf_max_docs,
+        verbose=True,
     )
     print(f"DATA_DIR={info['out_dir']}")
     print(f"DATASET={info['dataset']}")
