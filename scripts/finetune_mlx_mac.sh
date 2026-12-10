@@ -40,6 +40,9 @@ PY_BIN="python3"
 if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
   PY_BIN="$REPO_ROOT/.venv/bin/python"
 fi
+if [ -n "${MINIBRAIN_PY_BIN:-}" ]; then
+  PY_BIN="$MINIBRAIN_PY_BIN"
+fi
 
 case "$DATA_DIR" in
   /*) ABS_DATA_DIR="$DATA_DIR" ;;
@@ -77,7 +80,14 @@ if ! "$PY_BIN" -c "import mlx_lm" >/dev/null 2>&1; then
   exit 2
 fi
 
-if [ ! -f "$ABS_DATA_DIR/train.jsonl" ] || [ ! -f "$ABS_DATA_DIR/valid.jsonl" ]; then
+HAS_TRAIN=0; HAS_VALID=0
+[ -f "$ABS_DATA_DIR/train.jsonl" ] && HAS_TRAIN=1
+[ -f "$ABS_DATA_DIR/valid.jsonl" ] && HAS_VALID=1
+if [ "$HAS_TRAIN" -ne "$HAS_VALID" ]; then
+  echo "[오류] $ABS_DATA_DIR 에 train.jsonl/valid.jsonl 중 하나만 있습니다. 기존 파일을 덮어쓰지 않기 위해 중단합니다. 둘 다 두거나 둘 다 지워 주세요." >&2
+  exit 4
+fi
+if [ "$HAS_TRAIN" -eq 0 ]; then
   "$PY_BIN" -m minibrain.posttrain_data --mode reasoning --out "$ABS_DATA_DIR"
 fi
 

@@ -25,7 +25,9 @@ from minibrain.posttrain_data import (
     correctness_reward,
     format_reward,
     score_reasoning_response,
+    write_grpo_jsonl,
     write_posttrain_jsonl,
+    write_sft_jsonl,
 )
 
 
@@ -131,12 +133,40 @@ def resolve_finetune_target(
     }
 
 
+def _count_jsonl_rows(path: Path) -> int:
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
 def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
+    """Fill in missing data pairs only; never overwrite or half-replace any user-supplied file."""
     d = data_dir.resolve()
-    req = ("train.jsonl", "valid.jsonl", "grpo_train.jsonl")
-    if all((d / name).is_file() for name in req):
-        return d
-    write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
+    pairs = {
+        "sft": ("train.jsonl", "valid.jsonl"),
+        "grpo": ("grpo_train.jsonl", "grpo_valid.jsonl"),
+    }
+    present: dict[str, bool] = {}
+    for kind, names in pairs.items():
+        have = [(d / n).is_file() for n in names]
+        if have[0] != have[1]:
+            missing = names[1] if have[0] else names[0]
+            raise FileNotFoundError(
+                f"{d}: {names[0]}/{names[1]} 중 하나만 있습니다 ({missing} 없음). "
+                "기존 파일을 덮어쓰지 않기 위해 중단합니다. 두 파일을 모두 두거나 둘 다 지워 주세요."
+            )
+        present[kind] = have[0]
+    for name in ("train.jsonl", "valid.jsonl", "grpo_train.jsonl"):
+        f = d / name
+        if f.is_file() and _count_jsonl_rows(f) == 0:
+            raise ValueError(f"{f}: 데이터 행이 0개입니다. 비어 있는 파일은 사용할 수 없습니다. 내용을 채우거나 파일을 지워 주세요.")
+    if not present["sft"] and not present["grpo"]:
+        write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
+    elif not present["sft"]:
+        write_sft_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
+    elif not present["grpo"]:
+        write_grpo_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
+    sft_src = "user" if present["sft"] else "synthetic"
+    grpo_src = "user" if present["grpo"] else "synthetic"
+    print(f"POSTTRAIN_DATA={sft_src},{grpo_src}", flush=True)
     return d
 
 
