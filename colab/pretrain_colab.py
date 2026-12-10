@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -259,6 +260,14 @@ def cache_rebuild_reason(data_dir: Path, request: dict[str, Any]) -> str | None:
     elif request["dataset"] in ("local", "code"):
         keys.append("corpus_id")
     for key in keys:
+        if key == "corpus_id" and isinstance(meta.get(key), dict) and "sha256" not in meta[key]:
+            # written by the path+mtime identity (PR #12): not comparable to the content hash -> reuse, but say so
+            print(
+                f"CACHE_WARN corpus_id 에 내용 해시(sha256)가 없는 이전 형식입니다(알 수 없음 → 재사용) / "
+                f"old-format corpus_id without content hash (unknown -> reusing); dir={data_dir}",
+                flush=True,
+            )
+            continue
         if key not in meta or (key in ("wiki_articles", "corpus_id") and meta[key] is None):
             if key in ("wiki_articles", "corpus_id"):  # legacy cache: value unknown, reuse but say so
                 print(
@@ -286,6 +295,29 @@ def clear_cache_files(data_dir: Path) -> None:
             (data_dir / name).unlink()
         except FileNotFoundError:
             pass
+
+
+def best_checkpoint_path(ckpt: Path) -> Path:
+    """Where train_torch writes the best-val checkpoint for `ckpt` (<stem>.best<suffix>)."""
+    return ckpt.with_name(f"{ckpt.stem}.best{ckpt.suffix}")
+
+
+def warn_fresh_overwrites(ckpt: Path) -> list[Path]:
+    """--fresh trains from scratch and saves over existing files: name each one in a WARNING. Never deletes/renames."""
+    existing = [p for p in (ckpt, best_checkpoint_path(ckpt)) if p.is_file()]
+    if not existing:
+        return existing
+    print(
+        "WARNING: --fresh 는 아래 기존 파일을 덮어씁니다 (자동 삭제/이름 변경은 하지 않음) / "
+        "--fresh will OVERWRITE these existing files (nothing is deleted or renamed automatically):",
+        flush=True,
+    )
+    for p in existing:
+        print(f"FRESH_OVERWRITES={p}", flush=True)
+    print("  보관하려면 --fresh 로 실행하기 전에 이름을 바꾸세요 / to keep them, rename them before running with --fresh:", flush=True)
+    for p in existing:
+        print(f"  mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.bak')}", flush=True)
+    return existing
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -329,7 +361,11 @@ def main(argv: list[str] | None = None) -> int:
         "--fresh",
         action="store_true",
         default=False,
-        help="Ignore an existing checkpoint (no --load/--resume) so a cache rebuild can start training over",
+        help=(
+            "Ignore an existing checkpoint (no --load/--resume) so a cache rebuild can start training over. "
+            "WARNING: training then OVERWRITES the existing checkpoint and its .best.pt "
+            "(경고: 기존 체크포인트와 .best.pt 를 덮어씁니다; 보관하려면 먼저 이름을 바꾸세요)"
+        ),
     )
     parser.add_argument("--compile", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=42)
@@ -356,6 +392,9 @@ def main(argv: list[str] | None = None) -> int:
     print("PREP_CMD=" + " ".join(plan["prep_cmd"]), flush=True)
     print("TRAIN_CMD=" + " ".join(plan["train_cmd"]), flush=True)
 
+    if args.fresh:
+        warn_fresh_overwrites(Path(plan["checkpoint"]))
+
     if args.dry_run:
         print("PRETRAIN_PLAN_JSON=" + json.dumps(plan, ensure_ascii=False), flush=True)
         print("PRETRAIN_DRY_RUN_OK=1", flush=True)
@@ -376,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"  토크나이저/데이터가 바뀌면 이어 학습이 깨집니다. 아무것도 삭제하지 않았습니다 / nothing was deleted. 선택지 / options:\n"
                 f"   1) 바뀐 설정을 원래대로 되돌린다 / revert the changed setting\n"
                 f"   2) 체크포인트를 삭제하거나 이름을 바꾼다 / delete or rename the checkpoint\n"
-                f"   3) --resume 을 빼거나 --fresh 를 준다 (처음부터 새로 학습) / drop --resume, or pass --fresh to rebuild and start over",
+                f"   3) --resume 을 빼거나 --fresh 를 준다 (처음부터 새로 학습) / drop --resume, or pass --fresh to rebuild and start over (--fresh 는 기존 체크포인트와 .best.pt 를 덮어씁니다 / --fresh OVERWRITES the existing checkpoint and .best.pt)",
                 file=sys.stderr,
                 flush=True,
             )

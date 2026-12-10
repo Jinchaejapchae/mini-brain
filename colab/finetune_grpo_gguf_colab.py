@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -142,12 +145,18 @@ SYNTHETIC_MARKER = "posttrain_sources.json"
 _PAIR_FILES = {"sft": ("train.jsonl", "valid.jsonl"), "grpo": ("grpo_train.jsonl", "grpo_valid.jsonl")}
 
 
-def _file_sig(path: Path) -> list[int]:
-    st = path.stat()
-    return [int(st.st_size), int(st.st_mtime_ns)]
+def _file_sig(path: Path) -> dict[str, Any]:
+    """Content signature (size + sha256, streamed). Independent of mtime, which Google Drive may truncate."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return {"size": size, "sha256": h.hexdigest()}
 
 
-def _read_synthetic_marker(d: Path) -> dict[str, dict[str, list[int]]]:
+def _read_synthetic_marker(d: Path) -> dict[str, dict[str, Any]]:
     try:
         raw = json.loads((d / SYNTHETIC_MARKER).read_text(encoding="utf-8"))
         syn = raw["synthetic"]
@@ -156,19 +165,49 @@ def _read_synthetic_marker(d: Path) -> dict[str, dict[str, list[int]]]:
         return {}
 
 
-def _write_synthetic_marker(d: Path, marker: dict[str, dict[str, list[int]]]) -> None:
+def _write_synthetic_marker(d: Path, marker: dict[str, dict[str, Any]]) -> None:
+    """Atomic (tmp file in the same dir + os.replace); a read-only dir only produces a WARNING, never a crash."""
     f = d / SYNTHETIC_MARKER
-    if not marker:
-        f.unlink(missing_ok=True)
-        return
-    f.write_text(json.dumps({"synthetic": marker}, indent=2, sort_keys=True), encoding="utf-8")
+    tmp: Path | None = None
+    try:
+        if not marker:
+            f.unlink(missing_ok=True)
+            return
+        fd, tmp_name = tempfile.mkstemp(dir=d, prefix="posttrain_sources.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"synthetic": marker}, indent=2, sort_keys=True))
+        os.replace(tmp, f)
+    except OSError as exc:
+        print(
+            f"WARNING: {f} 를 갱신하지 못했습니다(읽기 전용?) / could not update synthetic-data marker: {exc}",
+            flush=True,
+        )
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _marker_matches(entry: Any, names: tuple[str, ...], cur: dict[str, dict[str, Any]]) -> str:
+    """'match' (sha256 entry equal), 'migrate' (old size+mtime entry whose sizes match), or 'no'."""
+    if not isinstance(entry, dict) or set(entry) != set(names):
+        return "no"
+    vals = [entry[n] for n in names]
+    if all(isinstance(v, dict) and "sha256" in v for v in vals):
+        return "match" if entry == cur else "no"
+    if all(isinstance(v, list) and len(v) == 2 for v in vals):  # old format: [size, mtime_ns]
+        return "migrate" if all(entry[n][0] == cur[n]["size"] for n in names) else "no"
+    return "no"
 
 
 def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
     """Fill in missing data pairs only; never overwrite or half-replace any user-supplied file.
 
-    Synthetic pairs written here are recorded (size+mtime) in posttrain_sources.json, so later runs still report them
+    Synthetic pairs written here are recorded (size+sha256) in posttrain_sources.json, so later runs still report them
     as synthetic; if the user replaces/edits a file the signature differs and the pair counts as user data.
+    Old markers (size+mtime) are migrated to sha256 when the sizes still match, else the pair counts as user data.
     """
     d = data_dir.resolve()
     pairs = _PAIR_FILES
@@ -187,17 +226,23 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
         if f.is_file() and _count_jsonl_rows(f) == 0:
             raise ValueError(f"{f}: 데이터 행이 0개입니다. 비어 있는 파일은 사용할 수 없습니다. 내용을 채우거나 파일을 지워 주세요.")
     marker = _read_synthetic_marker(d)
-    synthetic = {
-        kind: bool(present[kind]) and marker.get(kind) == {n: _file_sig(d / n) for n in pairs[kind]}
-        for kind in pairs
-    }
+    synthetic: dict[str, bool] = {}
+    for kind, names in pairs.items():
+        synthetic[kind] = False
+        if not present[kind]:
+            continue
+        cur = {n: _file_sig(d / n) for n in names}
+        verdict = _marker_matches(marker.get(kind), names, cur)
+        synthetic[kind] = verdict != "no"
+        if verdict == "migrate":
+            print(f"NOTE: {kind} 마커를 sha256 형식으로 갱신합니다 / migrating old mtime-based marker to sha256 ({kind})", flush=True)
     if not present["sft"] and not present["grpo"]:
         write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
     elif not present["sft"]:
         write_sft_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
     elif not present["grpo"]:
         write_grpo_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
-    new_marker: dict[str, dict[str, list[int]]] = {}
+    new_marker: dict[str, dict[str, Any]] = {}
     for kind, names in pairs.items():
         if not present[kind]:
             synthetic[kind] = True  # just generated by this call

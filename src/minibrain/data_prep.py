@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import array
+import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -109,26 +111,43 @@ def _code_corpus_files(src_root: Path, max_files: int = 2000) -> list[Path]:
     return files
 
 
+def _sha256_file(path: Path) -> str:
+    """Streaming sha256 (1 MiB chunks) so large corpora are never loaded into memory."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def corpus_identity(dataset: str, corpus: Path | None) -> dict[str, Any] | None:
-    """Identity of a local/code corpus (resolved path, file count, total size, newest mtime) for cache keying."""
+    """Content identity of a local/code corpus for cache keying.
+
+    sha256 over the sorted (relative path, file sha256) list of the files the loader reads, plus n_files and total_size.
+    Absolute path and mtimes are deliberately excluded: a fresh `git clone` of the same content gives the same identity.
+    """
     if dataset not in ("local", "code"):
         return None
     root = (corpus if corpus is not None else Path.cwd()).resolve()
     if not root.exists():
-        return {"path": str(root), "n_files": 0, "total_size": 0, "newest_mtime_ns": 0}
+        return {"sha256": hashlib.sha256(b"").hexdigest(), "n_files": 0, "total_size": 0}
     if dataset == "code":
         files = _code_corpus_files(root)
     elif root.is_dir():
         files = sorted(list(root.glob("*.txt")) + list(root.glob("*.md")))
     else:
         files = [root]
-    stats = [f.stat() for f in files]
-    return {
-        "path": str(root),
-        "n_files": len(files),
-        "total_size": sum(st.st_size for st in stats),
-        "newest_mtime_ns": max((st.st_mtime_ns for st in stats), default=0),
-    }
+    entries: list[tuple[str, str]] = []
+    total = 0
+    for f in files:
+        rel = f.name if root.is_file() else f.relative_to(root).as_posix()
+        entries.append((rel, _sha256_file(f)))
+        total += f.stat().st_size
+    entries.sort()
+    top = hashlib.sha256()
+    for rel, digest in entries:
+        top.update(os.fsencode(rel) + b"\0" + digest.encode("ascii") + b"\n")
+    return {"sha256": top.hexdigest(), "n_files": len(files), "total_size": total}
 
 
 def load_code_corpus(
