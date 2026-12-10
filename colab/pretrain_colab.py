@@ -288,6 +288,58 @@ def cache_rebuild_reason(data_dir: Path, request: dict[str, Any]) -> str | None:
     return None
 
 
+_OLD_CACHE_REASONS = ("meta_missing_or_unreadable", "bpe_json_missing")
+
+
+def is_old_cache_reason(reason: str) -> bool:
+    """True when the rebuild reason means the cache came from an older code version, not from a changed setting."""
+    return reason in _OLD_CACHE_REASONS or reason.startswith("meta_lacks_field")
+
+
+def resume_refusal_message(reason: str, data_dir: Path, ckpt: Any) -> str:
+    """Bilingual refusal text for 'cache must be rebuilt but the plan would resume a checkpoint' (nothing is deleted)."""
+    head = (
+        f"[오류] 캐시를 다시 만들어야 하지만 기존 체크포인트를 이어 학습(--resume)하려 합니다 / "
+        f"ERROR: the data cache must be rebuilt but the plan would --load/--resume an existing checkpoint.\n"
+        f"  이유 / reason : {reason}\n"
+        f"  캐시 폴더 / cache dir : {data_dir}\n"
+        f"  체크포인트 / checkpoint : {ckpt}\n"
+    )
+    overwrite = (
+        "--fresh 는 기존 체크포인트와 .best.pt 를 덮어씁니다 / "
+        "--fresh OVERWRITES the existing checkpoint and .best.pt"
+    )
+    if is_old_cache_reason(reason):
+        field = reason.split(" ", 1)[1] if reason.startswith("meta_lacks_field ") else None
+        if reason == "meta_missing_or_unreadable":
+            why_ko = "meta.json 이 없거나 읽을 수 없습니다: 이전 버전 코드가 만들었거나 손상된 캐시입니다(예: 쓰기 중단)"
+            why_en = "meta.json is missing or unreadable: the cache was made by an older code version or is damaged (e.g. interrupted write)"
+        else:
+            what_ko = f"'{field}' 항목이 없습니다" if field else "필요한 메타데이터/파일이 없습니다"
+            what_en = f"lacks '{field}'" if field else "lacks required metadata/files"
+            why_ko = f"이 캐시는 이전 버전의 코드로 만들어져 {what_ko}"
+            why_en = f"This cache was made by an older version of the code and {what_en}"
+        return (
+            head
+            + f"  {why_ko}. 설정을 바꾼 것이 아니므로 되돌릴 설정이 없습니다. "
+            f"아무것도 삭제하지 않았습니다 / nothing was deleted.\n"
+            f"  {why_en}; "
+            f"you changed no setting, so there is nothing to revert. 선택지 / options:\n"
+            f"   1) --fresh 를 준다: 캐시를 다시 만들고 처음부터 학습 / pass --fresh to rebuild the cache and start training over "
+            f"({overwrite})\n"
+            f"   2) 체크포인트를 삭제하거나 이름을 바꾼다 / delete or rename the checkpoint\n"
+            f"   3) --resume 을 뺀다 / drop --resume"
+        )
+    return (
+        head
+        + f"  토크나이저/데이터가 바뀌면 이어 학습이 깨집니다. 아무것도 삭제하지 않았습니다 / nothing was deleted. 선택지 / options:\n"
+        f"   1) 바뀐 설정을 원래대로 되돌린다 / revert the changed setting\n"
+        f"   2) 체크포인트를 삭제하거나 이름을 바꾼다 / delete or rename the checkpoint\n"
+        f"   3) --resume 을 빼거나 --fresh 를 준다 (처음부터 새로 학습) / drop --resume, or pass --fresh to rebuild and start over "
+        f"({overwrite})"
+    )
+
+
 def clear_cache_files(data_dir: Path) -> None:
     """Remove only this cache dir's own outputs so an interrupted rebuild is never mistaken for a valid cache."""
     for name in ("meta.json", "train.bin", "val.bin", "bpe.json"):
@@ -405,20 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     reason = cache_rebuild_reason(data_dir, data_request(args, plan["vocab_size"]))
     if reason is not None:
         if reason != "no_cache" and plan["will_resume"]:
-            ckpt = plan["checkpoint"]
-            print(
-                f"[오류] 캐시를 다시 만들어야 하지만 기존 체크포인트를 이어 학습(--resume)하려 합니다 / "
-                f"ERROR: the data cache must be rebuilt but the plan would --load/--resume an existing checkpoint.\n"
-                f"  이유 / reason : {reason}\n"
-                f"  캐시 폴더 / cache dir : {data_dir}\n"
-                f"  체크포인트 / checkpoint : {ckpt}\n"
-                f"  토크나이저/데이터가 바뀌면 이어 학습이 깨집니다. 아무것도 삭제하지 않았습니다 / nothing was deleted. 선택지 / options:\n"
-                f"   1) 바뀐 설정을 원래대로 되돌린다 / revert the changed setting\n"
-                f"   2) 체크포인트를 삭제하거나 이름을 바꾼다 / delete or rename the checkpoint\n"
-                f"   3) --resume 을 빼거나 --fresh 를 준다 (처음부터 새로 학습) / drop --resume, or pass --fresh to rebuild and start over (--fresh 는 기존 체크포인트와 .best.pt 를 덮어씁니다 / --fresh OVERWRITES the existing checkpoint and .best.pt)",
-                file=sys.stderr,
-                flush=True,
-            )
+            print(resume_refusal_message(reason, data_dir, plan["checkpoint"]), file=sys.stderr, flush=True)
             return 2
         if reason != "no_cache":
             print(f"CACHE_REBUILD reason={reason} dir={data_dir}", flush=True)
