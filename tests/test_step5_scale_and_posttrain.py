@@ -98,8 +98,9 @@ def test_train_torch_amp_helper_and_resume_atomic_checkpoints(
 ) -> None:
     assert resolve_amp_dtype("none", torch.device("cpu")) == (None, False)
     assert resolve_amp_dtype("auto", torch.device("cpu")) == (None, False)
-    assert resolve_amp_dtype("bf16", torch.device("cpu")) == (torch.bfloat16, False)
-    assert resolve_amp_dtype("fp16", torch.device("cpu")) == (torch.float16, False)
+    # bf16/fp16 autocast only on CUDA/MPS; on CPU they fall back to fp32 with a NOTE
+    assert resolve_amp_dtype("bf16", torch.device("cpu")) == (None, False)
+    assert resolve_amp_dtype("fp16", torch.device("cpu")) == (None, False)
 
     ckpt = tmp_path / f"{optim_name}_ckpt.pt"
     best_ckpt = tmp_path / f"{optim_name}_ckpt.best.pt"

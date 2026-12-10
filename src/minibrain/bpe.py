@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 from collections import Counter, defaultdict
@@ -9,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 BOS_ID = 256
+ENCODE_CACHE_MAX = 1_000_000  # per-tokenizer chunk cache entries; a 300 MB corpus has far more than 65k distinct chunks
 FIRST_MERGE_ID = 257
+HEAP_REBUILD_SLACK = 100_000  # training heap is rebuilt from live counts when stale entries exceed 2x live + this
 CHUNK_RE = re.compile(r"\S+[ \t]*|[ \t]+|\n+")
 
 
@@ -78,24 +81,30 @@ class ByteBPETokenizer:
                 pair_counts[pair] += w
                 pair_to_seqs[pair].add(idx)
 
+        # Max-heap over (count, pair) via negated keys + lazy invalidation: every count change pushes a fresh entry and
+        # a popped entry counts only if it still equals the live count. Same winner as a full scan: highest count,
+        # ties broken by the larger pair tuple.
+        heap: list[tuple[int, int, int]] = [(-cnt, -pair[0], -pair[1]) for pair, cnt in pair_counts.items() if cnt > 0]
+        heapq.heapify(heap)
+
         merges: list[tuple[int, int, int]] = []
         for step in range(target_merges):
             best_pair: tuple[int, int] | None = None
             best_freq = 0
-            for pair, cnt in list(pair_counts.items()):
-                if cnt <= 0:
-                    del pair_counts[pair]
-                    pair_to_seqs.pop(pair, None)
-                    continue
-                if cnt > best_freq or (cnt == best_freq and (best_pair is None or pair > best_pair)):
-                    best_freq = cnt
-                    best_pair = pair
+            while heap:
+                neg_cnt, neg_a, neg_b = heap[0]
+                cand = (-neg_a, -neg_b)
+                if pair_counts.get(cand, 0) == -neg_cnt:
+                    best_pair, best_freq = cand, -neg_cnt
+                    break
+                heapq.heappop(heap)  # stale: the count changed (or the pair was dropped) after this push
             if best_pair is None or best_freq < min_freq:
                 break
 
             new_id = FIRST_MERGE_ID + step
             merges.append((best_pair[0], best_pair[1], new_id))
 
+            touched: set[tuple[int, int]] = set()
             affected = list(pair_to_seqs.get(best_pair, ()))
             for idx in affected:
                 old_seq = seqs[idx]
@@ -104,6 +113,7 @@ class ByteBPETokenizer:
                     p = (old_seq[i], old_seq[i + 1])
                     pair_counts[p] -= w
                     pair_to_seqs[p].discard(idx)
+                    touched.add(p)
 
                 new_seq = _apply_merge_to_seq(old_seq, best_pair, new_id)
                 seqs[idx] = new_seq
@@ -111,6 +121,18 @@ class ByteBPETokenizer:
                     p = (new_seq[i], new_seq[i + 1])
                     pair_counts[p] += w
                     pair_to_seqs[p].add(idx)
+                    touched.add(p)
+
+            for p in touched:
+                cnt = pair_counts[p]
+                if cnt > 0:
+                    heapq.heappush(heap, (-cnt, -p[0], -p[1]))
+                else:  # dropped pairs leave the tables (their stale heap entries are skipped on pop)
+                    del pair_counts[p]
+                    pair_to_seqs.pop(p, None)
+            if len(heap) > 2 * len(pair_counts) + HEAP_REBUILD_SLACK:  # stale entries dominate: rebuild from the live counts
+                heap = [(-cnt, -pair[0], -pair[1]) for pair, cnt in pair_counts.items() if cnt > 0]
+                heapq.heapify(heap)
 
         return cls(merges)
 
@@ -139,7 +161,7 @@ class ByteBPETokenizer:
             cached = cache.get(cb)
             if cached is None:
                 cached = tuple(self._encode_chunk(cb))
-                if len(cache) < 65536:
+                if len(cache) < ENCODE_CACHE_MAX:
                     cache[cb] = cached
             ids.extend(cached)
         if add_eos:

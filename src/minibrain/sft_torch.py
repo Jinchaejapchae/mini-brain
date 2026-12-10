@@ -13,6 +13,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from . import mem_plan
 from .bpe import ByteBPETokenizer
 from .cli_common import cosine_lr
 from .config import PRESETS, ModelConfig, build_config
@@ -24,12 +25,37 @@ from .posttrain_data import (
     format_chat_prompt,
     generate_reasoning_dataset,
 )
+from .safeio import CheckpointDiskError, exit_for_disk_error
 from .train_torch import (
     generate_samples_torch,
     resolve_amp_dtype,
     resolve_device,
+    save_final_checkpoint,
     save_torch_checkpoint,
 )
+
+EXIT_BAD_DATA = 2  # too few SFT examples (usage-style error)
+
+
+class TooFewExamplesError(ValueError):
+    """The SFT data leaves no training (or validation) example. `.message` is the bilingual user-facing text."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def check_sft_counts(n_train: int, n_val: int, source: str) -> None:
+    if n_train >= 1 and n_val >= 1:
+        return
+    raise TooFewExamplesError(
+        f"[오류] SFT 데이터가 너무 적습니다: {source} 에서 학습 {n_train}건, 검증 {n_val}건을 얻었습니다 "
+        f"(학습·검증 각각 1건 이상, 보통은 3건 이상 필요). 예시를 더 추가하거나 --n-examples 를 늘리세요. "
+        f"검증 파일을 따로 쓰려면 --val-data 를 지정하세요.\n"
+        f"[ERROR] Too few SFT examples: {source} gave {n_train} train and {n_val} validation record(s) "
+        f"(need at least 1 of each, 3+ recommended). Add more examples or raise --n-examples, "
+        f"or pass a separate --val-data file."
+    )
 
 
 def encode_sft_example(
@@ -179,6 +205,49 @@ def evaluate_sft_torch(
     return total_loss / max(1, total_tokens)
 
 
+def _sft_forward_backward(
+    model: ModernGPT,
+    batch: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    scaler: Any,
+    accum: int,
+) -> torch.Tensor:
+    """Forward + backward for one optimizer step. accum == 1 is the plain full-batch path (unchanged). accum > 1 splits the
+    sampled batch into micro-batches whose losses are weighted by their share of the supervised tokens, so the summed
+    gradient equals the full-batch gradient (the loss is a mean over non-masked tokens) while peak memory shrinks."""
+    if accum <= 1:
+        x, y = collate_sft_batch(batch, pad_id=pad_id, device=device)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            _, loss = model(x, y)
+        assert loss is not None
+        if scaler is not None:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
+        return loss
+    micro = -(-len(batch) // accum)
+    n_total = max(1, sum(1 for _, y in batch for t in y if t != -100))
+    total = torch.zeros((), dtype=torch.float32)
+    for i in range(0, len(batch), micro):
+        chunk = batch[i : i + micro]
+        n_chunk = sum(1 for _, y in chunk for t in y if t != -100)
+        if n_chunk == 0:  # nothing supervised here: its loss would be NaN (mean over zero tokens) and its weight is 0 anyway
+            continue
+        x, y = collate_sft_batch(chunk, pad_id=pad_id, device=device)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            _, loss_c = model(x, y)
+        assert loss_c is not None
+        weighted = loss_c * (float(n_chunk) / float(n_total))
+        if scaler is not None:
+            scaler.scale(weighted).backward()
+        else:
+            weighted.backward()
+        total = total + weighted.detach().float().cpu()
+    return total
+
+
 def run_sft_torch(
     load_path: Path | None = None,
     preset: str = "micro",
@@ -195,6 +264,7 @@ def run_sft_torch(
     save_path: Path | None = None,
     verbose: bool = False,
     dropout: float | None = None,
+    skip_memory_check: bool = False,
 ) -> dict[str, Any]:
     if dropout is not None and not (0.0 <= float(dropout) < 1.0):
         raise ValueError(f"--dropout must satisfy 0 <= dropout < 1 (got {dropout})")
@@ -209,15 +279,17 @@ def run_sft_torch(
         n_examples=n_examples,
         seed=seed,
     )
+    check_sft_counts(len(train_recs), len(val_recs), str(sft_data) if sft_data is not None else f"--n-examples {n_examples}")
 
     if load_path is not None:
-        ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        ckpt = torch.load(load_path.resolve(), map_location="cpu", weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
         if dropout is not None:
             cfg.dropout = float(dropout)  # explicit override (incl. 0.0); None inherits the checkpoint's
         model = ModernGPT(cfg).to(device)
         model.load_state_dict(ckpt["weights"])
+        del ckpt  # restored: do not keep a second copy of the weights (and optimizer state) alive
     else:
         sft_corpus = "\n".join(
             format_chat_prompt(r["prompt"], r["system"]) + r["response"] + CHATML_END
@@ -239,6 +311,24 @@ def run_sft_torch(
     ]
 
     param_count = model.count_parameters()
+    eval_bs = batch_size
+    sft_accum = 1
+    if device.type in ("cpu", "mps"):  # pre-flight RAM check before grads / optimizer state / activations exist
+        plan = mem_plan.plan_batch(
+            cfg,
+            param_count,
+            batch_size,
+            1,
+            batch_size,
+            held_bytes=4 * param_count,
+            preset=None if load_path is not None else preset,
+            stage="sft",
+            skip=skip_memory_check,
+        )
+        if plan.changed:
+            print(plan.note, flush=True)
+            sft_accum = plan.grad_accum  # the sampled batch is split into this many equal micro-batches
+            eval_bs = plan.eval_batch
     if verbose:
         print(
             f"MiniBrain SFT | device={device} | params={param_count:,} "
@@ -247,7 +337,7 @@ def run_sft_torch(
         )
 
     init_val_loss = evaluate_sft_torch(
-        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=batch_size
+        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=eval_bs
     )
     optimizer = build_optimizer(model, optim_name="adamw", lr=lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
@@ -256,24 +346,43 @@ def run_sft_torch(
     step_logs: list[tuple[int, float]] = []
     log_every = 10 if steps > 20 else max(1, steps // 4)
     t0 = time.monotonic()
+    oom_retries = 0
     for step_idx in range(steps):
         lr_t = cosine_lr(step_idx, max(1, steps), lr)
         set_optimizer_lr(optimizer, lr_t)
         batch = [train_ex[rng.randrange(len(train_ex))] for _ in range(batch_size)]
-        x, y = collate_sft_batch(batch, pad_id=tok.bos_id, device=device)
-
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            _, loss = model(x, y)
-        assert loss is not None
+        while True:  # normally one pass; repeated with a smaller micro-batch only after a real out-of-memory error
+            oom_exc: BaseException | None = None
+            try:
+                loss = _sft_forward_backward(model, batch, tok.bos_id, device, amp_dtype, scaler, sft_accum)
+            except Exception as exc:  # noqa: BLE001 - only OOM is handled
+                if not mem_plan.is_oom_error(exc):
+                    raise
+                oom_exc = exc
+            if oom_exc is None:
+                break
+            oom_retries += 1
+            if sft_accum >= len(batch) or oom_retries > mem_plan.MAX_OOM_RETRIES:
+                print(mem_plan.oom_giveup_message("sft"), file=sys.stderr, flush=True)
+                raise oom_exc
+            new_accum = min(len(batch), sft_accum * 2)
+            print(
+                mem_plan.oom_retry_message(
+                    "sft", -(-len(batch) // sft_accum), -(-len(batch) // new_accum), sft_accum, new_accum, oom_retries, mem_plan.MAX_OOM_RETRIES
+                ),
+                flush=True,
+            )
+            sft_accum = new_accum
+            oom_exc = None
+            optimizer.zero_grad(set_to_none=True)
+            mem_plan.release_memory()
         if scaler is not None:
-            scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
         else:
-            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
@@ -286,18 +395,13 @@ def run_sft_torch(
 
     elapsed = max(1e-6, time.monotonic() - t0)
     final_val_loss = evaluate_sft_torch(
-        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=batch_size
+        model, val_ex, pad_id=tok.bos_id, device=device, amp_dtype=amp_dtype, batch_size=eval_bs
     )
 
     saved_path: Path | None = None
     if save_path is not None:
-        saved_path = save_torch_checkpoint(
-            save_path,
-            cfg,
-            tok,
-            model,
-            optimizer=optimizer,
-            train_state={"stage": "sft", "steps": steps, "sft_val_loss": final_val_loss},
+        saved_path, _ = save_final_checkpoint(
+            save_path, cfg, tok, model, optimizer, {"stage": "sft", "steps": steps, "sft_val_loss": final_val_loss}
         )
 
     return {
@@ -341,10 +445,22 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Dropout in [0,1). Omitted: inherit the checkpoint's (0.0 for a fresh run); explicit value overrides",
     )
+    parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
+    try:
+        return _main_run(args)
+    except TooFewExamplesError as err:
+        mem_plan.fail_exit(err.message, EXIT_BAD_DATA)
+    except mem_plan.MemoryPlanError as err:
+        mem_plan.fail_exit(err.message, err.exit_code)
+    except CheckpointDiskError as err:
+        exit_for_disk_error(err)
+    return 1  # pragma: no cover
 
+
+def _main_run(args: Any) -> int:
     res = run_sft_torch(
         load_path=args.load,
         preset=args.preset,
@@ -361,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         save_path=args.save,
         verbose=True,
+        skip_memory_check=args.skip_memory_check,
     )
 
     print(f"STEPS_RUN={res['steps_run']}")
