@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -179,27 +180,85 @@ def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def export_gguf_files(gguf_dir: Path, drive_dir: Path | None, pocketpal: bool = True) -> list[Path]:
-    """Collect GGUFs under gguf_dir (recursive), make PocketPal-compatible copies, copy to Drive.
+_INTERMEDIATE_RE = re.compile(r"[.\-_](bf16|f16|f32)$")
 
+
+def clear_stale_gguf(gguf_dir: Path) -> list[Path]:
+    """Delete leftover *.gguf files (only those) from gguf_dir and `<gguf_dir>_gguf`."""
+    gguf_dir = Path(gguf_dir)
+    removed: list[Path] = []
+    for root in (gguf_dir, Path(str(gguf_dir) + "_gguf")):
+        if not root.is_dir():
+            continue
+        for f in sorted(root.rglob("*.gguf")):
+            f.unlink()
+            removed.append(f)
+            print(f"STALE_GGUF_REMOVED={f}", flush=True)
+    return removed
+
+
+def _is_skipped_intermediate(f: Path, quant: str | None) -> bool:
+    if quant is None:
+        return False
+    m = _INTERMEDIATE_RE.search(f.stem.lower())
+    if not m or quant.lower() == m.group(1):
+        return False
+    return not is_mmproj(f)
+
+
+def export_gguf_files(
+    gguf_dir: Path, drive_dir: Path | None, pocketpal: bool = True, quant: str | None = None
+) -> list[Path]:
+    """Collect GGUFs under gguf_dir and its sibling `<gguf_dir>_gguf` (recursive), make
+    PocketPal-compatible copies, copy to Drive.
+
+    Newer Unsloth versions write the GGUFs to `<dir>_gguf`, not `<dir>`; both are searched.
+    Raises FileNotFoundError when no .gguf file exists in any searched root.
     Returns the list of files copied (or that would be copied) to drive_dir.
     """
     gguf_dir = Path(gguf_dir)
+    sibling = Path(str(gguf_dir) + "_gguf")
+    roots = [gguf_dir] + ([sibling] if sibling.is_dir() else [])
     dest = None
     if drive_dir is not None:
         dest = Path(drive_dir).resolve()
         dest.mkdir(parents=True, exist_ok=True)
-    files = [f for f in sorted(gguf_dir.rglob("*.gguf")) if not f.stem.endswith("-pocketpal")]
+    files: list[Path] = []
+    root_of: dict[Path, Path] = {}
+    for root in roots:
+        found = []
+        for f in sorted(root.rglob("*.gguf")):
+            if f.stem.endswith("-pocketpal"):
+                continue
+            if _is_skipped_intermediate(f, quant):
+                print(f"SKIP_INTERMEDIATE={f}", flush=True)
+                continue
+            found.append(f)
+        if found:
+            print(f"GGUF_EXPORT_DIR={root}", flush=True)
+        for f in found:
+            root_of[f] = root
+        files.extend(found)
+    if not files:
+        searched = ", ".join(str(r) for r in (gguf_dir, sibling))
+        msg = f"GGUF 파일을 찾지 못했습니다 / No .gguf files found in: {searched}"
+        print(f"ERROR: {msg}", flush=True)
+        print(f"[오류] {msg}", file=sys.stderr, flush=True)
+        raise FileNotFoundError(msg)
     base_counts: dict[str, int] = {}
     for f in files:
         base_counts[f.name] = base_counts.get(f.name, 0) + 1
     used: set[str] = set()
 
     def dest_name(src: Path, stem_override: str | None = None) -> str:
-        rel = src.relative_to(gguf_dir)
+        root = root_of[src]
+        rel = src.relative_to(root)
+        prefix = rel.parent.parts
+        if root is not gguf_dir:
+            prefix = (root.name, *prefix)
         name = src.name if stem_override is None else stem_override
-        if base_counts.get(src.name, 0) > 1 and rel.parent != Path("."):
-            name = "__".join((*rel.parent.parts, name))
+        if base_counts.get(src.name, 0) > 1 and prefix:
+            name = "__".join((*prefix, name))
         cand, n = name, 1
         while cand in used:  # never produce duplicate destination paths
             cand = f"{Path(name).stem}__{n}.gguf"
@@ -231,6 +290,7 @@ def export_gguf_files(gguf_dir: Path, drive_dir: Path | None, pocketpal: bool = 
                         flush=True,
                     )
                     print(f"POCKETPAL_GGUF={target}", flush=True)
+                    root_of[target] = root_of[gguf_file]
                     to_copy.append((target, dest_name(gguf_file, target.name)))
                 else:
                     compat += 1
@@ -446,10 +506,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[4/4] GGUF({args.quant}) 변환 시작...", flush=True)
     gguf_dir = out_dir / "gguf"
     gguf_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_gguf(gguf_dir)
     model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=args.quant)
-    print(f"GGUF_EXPORT_DIR={gguf_dir}", flush=True)
 
-    export_gguf_files(gguf_dir, args.drive_export_dir, pocketpal=not args.no_pocketpal_compat)
+    export_gguf_files(gguf_dir, args.drive_export_dir, pocketpal=not args.no_pocketpal_compat, quant=args.quant)
 
     return 0
 
