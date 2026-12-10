@@ -14,7 +14,12 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from minibrain.posttrain_data import (  # noqa: E402
+from minibrain.gguf_compat import (  # stdlib only, no torch
+    GGUFError,
+    is_mmproj,
+    unfuse,
+)
+from minibrain.posttrain_data import (
     DEFAULT_SYSTEM_PROMPT,
     concise_korean_reward,
     correctness_reward,
@@ -144,6 +149,74 @@ def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def export_gguf_files(gguf_dir: Path, drive_dir: Path | None, pocketpal: bool = True) -> list[Path]:
+    """Collect GGUFs under gguf_dir (recursive), make PocketPal-compatible copies, copy to Drive.
+
+    Returns the list of files copied (or that would be copied) to drive_dir.
+    """
+    gguf_dir = Path(gguf_dir)
+    dest = None
+    if drive_dir is not None:
+        dest = Path(drive_dir).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+    files = [f for f in sorted(gguf_dir.rglob("*.gguf")) if not f.stem.endswith("-pocketpal")]
+    base_counts: dict[str, int] = {}
+    for f in files:
+        base_counts[f.name] = base_counts.get(f.name, 0) + 1
+    used: set[str] = set()
+
+    def dest_name(src: Path, stem_override: str | None = None) -> str:
+        rel = src.relative_to(gguf_dir)
+        name = src.name if stem_override is None else stem_override
+        if base_counts.get(src.name, 0) > 1 and rel.parent != Path("."):
+            name = "__".join((*rel.parent.parts, name))
+        cand, n = name, 1
+        while cand in used:  # never produce duplicate destination paths
+            cand = f"{Path(name).stem}__{n}.gguf"
+            n += 1
+        used.add(cand)
+        return cand
+
+    copied: list[Path] = []
+    made = compat = skipped = failed = 0
+    for gguf_file in files:
+        to_copy = [(gguf_file, dest_name(gguf_file))]
+        if pocketpal and is_mmproj(gguf_file):
+            skipped += 1
+            print(f"POCKETPAL_SKIP_MMPROJ={gguf_file}", flush=True)
+        elif pocketpal:
+            target = gguf_file.with_name(f"{gguf_file.stem}-pocketpal.gguf")
+            try:
+                stats = unfuse(gguf_file, target)
+            except (GGUFError, OSError) as exc:  # keep the original export usable
+                failed += 1
+                print(f"WARNING: PocketPal 호환 변환 실패 ({gguf_file.name}): {exc}", flush=True)
+                print(f"[경고] PocketPal 호환 변환 실패 ({gguf_file.name}): {exc}", file=sys.stderr, flush=True)
+            else:
+                if stats["written"]:
+                    made += 1
+                    print(
+                        f"POCKETPAL_UNFUSE tensors {stats['tensors_in']}->{stats['tensors_out']} "
+                        f"split_pairs={stats['split_pairs']}",
+                        flush=True,
+                    )
+                    print(f"POCKETPAL_GGUF={target}", flush=True)
+                    to_copy.append((target, dest_name(gguf_file, target.name)))
+                else:
+                    compat += 1
+                    print(f"POCKETPAL_GGUF={gguf_file}  (융합 텐서 없음: 원본이 이미 호환)", flush=True)
+        if dest is not None:
+            for f, name in to_copy:
+                shutil.copy2(f, dest / name)
+                copied.append(dest / name)
+                print(f"DRIVE_COPIED={dest / name}", flush=True)
+    if pocketpal:
+        print(f"POCKETPAL_SUMMARY made={made} already_compatible={compat} skipped_mmproj={skipped} failed={failed}", flush=True)
+        if failed:
+            print(f"WARNING: {failed} GGUF file(s) could not be converted for PocketPal AI; only the originals were exported.", flush=True)
+    return copied
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Unsloth Qwen SFT + GRPO + GGUF export pipeline for Colab GPU.")
     parser.add_argument("--base-model", default="unsloth/Qwen3.5-4B", help="'auto' picks Qwen2.5-3B on T4 and Qwen3.5-4B on L4+")
@@ -163,6 +236,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quant", default="q4_k_m", choices=["q4_k_m", "q5_k_m", "q8_0"])
     parser.add_argument("--drive-export-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-pocketpal-compat",
+        action="store_true",
+        default=False,
+        help="skip the PocketPal AI un-fusing step (attn_qkv_gate / ssm_beta_alpha split)",
+    )
     parser.add_argument("--dry-run", action="store_true", default=False)
     args = parser.parse_args(argv)
 
@@ -340,12 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=args.quant)
     print(f"GGUF_EXPORT_DIR={gguf_dir}", flush=True)
 
-    if args.drive_export_dir is not None:
-        dest = args.drive_export_dir.resolve()
-        dest.mkdir(parents=True, exist_ok=True)
-        for gguf_file in sorted(gguf_dir.glob("*.gguf")):
-            shutil.copy2(gguf_file, dest / gguf_file.name)
-            print(f"DRIVE_COPIED={dest / gguf_file.name}", flush=True)
+    export_gguf_files(gguf_dir, args.drive_export_dir, pocketpal=not args.no_pocketpal_compat)
 
     return 0
 
