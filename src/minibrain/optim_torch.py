@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Iterable
 
 import torch
@@ -129,6 +130,14 @@ class MuonAdamW(torch.optim.Optimizer):
         return loss
 
 
+def can_use_fused_adamw(params: Iterable[torch.nn.Parameter]) -> bool:
+    """True only when every param is on CUDA and this torch's AdamW accepts `fused` (otherwise keep the default path)."""
+    plist = list(params)
+    if not plist or not all(p.is_cuda for p in plist):
+        return False
+    return "fused" in inspect.signature(torch.optim.AdamW.__init__).parameters
+
+
 def build_optimizer(
     model: torch.nn.Module,
     optim_name: str = "adamw",
@@ -164,6 +173,9 @@ def build_optimizer(
     if optim_name != "adamw":
         raise ValueError(f"Unknown optimizer {optim_name!r}; choose 'adamw' or 'muon'")
 
+    extra: dict[str, Any] = {}
+    if can_use_fused_adamw(decay_params + nodecay_params):
+        extra["fused"] = True  # single fused CUDA kernel instead of a per-param loop; same update rule
     return torch.optim.AdamW(
         [
             {"params": decay_params, "weight_decay": weight_decay, "base_mult": 1.0},
@@ -172,6 +184,7 @@ def build_optimizer(
         lr=lr,
         betas=(0.9, 0.95),
         eps=1e-8,
+        **extra,
     )
 
 

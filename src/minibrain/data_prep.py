@@ -12,10 +12,15 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .bpe import ByteBPETokenizer
 from .data import build_default_corpus, encode_stream, load_corpus, split_docs
+
+if TYPE_CHECKING:  # numpy is only needed (and imported lazily) by the torch training path; core data prep stays dependency-free
+    import numpy as np
+
+    TokenStream = list[int] | np.ndarray  # token ids: Python list (legacy/MLX) or numpy uint16/uint32 array
 
 
 def parse_wiki_response(payload: dict[str, Any]) -> list[str]:
@@ -333,11 +338,33 @@ def prepare_dataset(
     return {"out_dir": out, **meta}
 
 
-def load_cached_dataset(data_dir: Path) -> tuple[ByteBPETokenizer, list[int], list[int], dict[str, Any]]:
+def read_u32_array(path: Path, vocab_size: int | None = None) -> np.ndarray:
+    """Read a little-endian u32 token file as a numpy array (uint16 when every id fits, else uint32).
+
+    ~4x smaller than the Python list from `_read_u32` (75M tokens: ~2.7 GB -> ~150 MB as uint16).
+    """
+    import numpy as np
+
+    arr = np.fromfile(path, dtype="<u4")
+    if arr.size == 0:
+        return arr.astype(np.uint16 if (vocab_size or 0) <= 0xFFFF else np.uint32)
+    if (vocab_size is None or vocab_size <= 0xFFFF) and int(arr.max()) <= 0xFFFF:
+        return arr.astype(np.uint16)
+    return arr.astype(np.uint32)
+
+
+def load_cached_dataset(
+    data_dir: Path, as_numpy: bool = False
+) -> tuple[ByteBPETokenizer, TokenStream, TokenStream, dict[str, Any]]:
+    """Load tokenizer + train/val streams. `as_numpy=True` returns numpy arrays instead of Python lists."""
     d = data_dir.resolve()
     tok = ByteBPETokenizer.load(d / "bpe.json")
-    train_ids = _read_u32(d / "train.bin")
-    val_ids = _read_u32(d / "val.bin")
+    if as_numpy:
+        train_ids: TokenStream = read_u32_array(d / "train.bin", tok.vocab_size)
+        val_ids: TokenStream = read_u32_array(d / "val.bin", tok.vocab_size)
+    else:
+        train_ids = _read_u32(d / "train.bin")
+        val_ids = _read_u32(d / "val.bin")
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     return tok, train_ids, val_ids, meta
 

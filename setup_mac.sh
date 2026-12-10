@@ -8,7 +8,7 @@ VENV_DIR="$SCRIPT_DIR/.venv"
 if command -v uv >/dev/null 2>&1; then
   uv venv "$VENV_DIR" --python python3 --seed
   UV_PY="$VENV_DIR/bin/python"
-  uv pip install --python "$UV_PY" torch pytest
+  uv pip install --python "$UV_PY" torch numpy pytest
   if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     uv pip install --python "$UV_PY" mlx
   fi
@@ -16,7 +16,7 @@ if command -v uv >/dev/null 2>&1; then
 else
   python3 -m venv "$VENV_DIR"
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  "$VENV_DIR/bin/python" -m pip install torch pytest
+  "$VENV_DIR/bin/python" -m pip install torch numpy pytest
   if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     "$VENV_DIR/bin/python" -m pip install mlx
   fi
