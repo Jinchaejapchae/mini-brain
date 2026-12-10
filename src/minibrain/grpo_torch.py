@@ -186,6 +186,11 @@ def run_grpo_torch(
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
+        if cfg.dropout > 0.0:
+            # logp_old/logp_ref are computed without grad, logp_new with model.train(): dropout noise would make
+            # ratio != 1 even on the first update, so RL always runs with dropout off.
+            print(f"GRPO_DROPOUT_DISABLED={cfg.dropout}", flush=True)
+            cfg.dropout = 0.0
         model = ModernGPT(cfg).to(device)
         model.load_state_dict(ckpt["weights"])
     else:
