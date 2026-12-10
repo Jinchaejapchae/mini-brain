@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -86,10 +87,11 @@ def test_local_corpus_identity_in_key(tmp_path: Path, capsys) -> None:  # type: 
     assert pc.cache_rebuild_reason(tmp_path / "c", pc.data_request(ns, 300)) is None
     (corpus / "b.md").write_text("새 파일\n", encoding="utf-8")  # corpus grew
     assert "corpus_id" in pc.cache_rebuild_reason(tmp_path / "c", pc.data_request(ns, 300))
-    other = tmp_path / "other"  # same content, different resolved path
+    (corpus / "b.md").unlink()
+    other = tmp_path / "other"  # same content, different resolved path: identical identity, cache reused
     other.mkdir()
     (other / "a.txt").write_text((corpus / "a.txt").read_text(encoding="utf-8"), encoding="utf-8")
-    assert "corpus_id" in pc.cache_rebuild_reason(tmp_path / "c", pc.data_request(_ns(dataset="local", corpus=other), 300))
+    assert pc.cache_rebuild_reason(tmp_path / "c", pc.data_request(_ns(dataset="local", corpus=other), 300)) is None
     legacy = {k: v for k, v in meta.items() if k != "corpus_id"}
     _fake_cache(tmp_path / "l", **legacy)
     capsys.readouterr()
@@ -97,11 +99,56 @@ def test_local_corpus_identity_in_key(tmp_path: Path, capsys) -> None:  # type: 
     assert "CACHE_WARN" in capsys.readouterr().out
 
 
+def _write_corpus(root: Path) -> None:
+    (root / "sub").mkdir(parents=True)
+    (root / "a.txt").write_text("alpha line\n" * 50, encoding="utf-8")
+    (root / "b.md").write_text("beta line\n" * 50, encoding="utf-8")
+
+
+@pytest.mark.parametrize("dataset", ["local", "code"])
+def test_corpus_identity_is_content_only(tmp_path: Path, dataset: str) -> None:
+    one, two = tmp_path / "one", tmp_path / "two"
+    for root in (one, two):
+        _write_corpus(root)
+        (root / "sub" / "c.py").write_text("x = 1\n", encoding="utf-8")
+    os.utime(one / "b.md", ns=(1_000_000_000, 1_000_000_000))  # different mtimes, different absolute path
+    os.utime(two / "b.md", ns=(9_000_000_000, 9_000_000_000))
+    ida = data_prep.corpus_identity(dataset, one)
+    assert ida == data_prep.corpus_identity(dataset, two)
+    assert "sha256" in ida and ida["n_files"] >= 2
+    (two / "b.md").write_bytes((two / "b.md").read_bytes().replace(b"beta", b"betb", 1))  # one byte, same size
+    assert data_prep.corpus_identity(dataset, two)["sha256"] != ida["sha256"]
+    assert data_prep.corpus_identity(dataset, two)["total_size"] == ida["total_size"]
+
+
+def test_corpus_identity_non_utf8_filename(tmp_path: Path) -> None:
+    _write_corpus(tmp_path / "c")
+    try:
+        bad = Path(os.fsdecode(os.fsencode(tmp_path / "c") + b"/\xff.md"))
+        bad.write_text("odd name\n", encoding="utf-8")
+    except (OSError, UnicodeError):
+        pytest.skip("filesystem does not allow non-UTF-8 file names")
+    ident = data_prep.corpus_identity("local", tmp_path / "c")
+    assert ident["n_files"] == 3 and len(ident["sha256"]) == 64
+
+
+def test_pr12_format_corpus_id_warns_and_reuses(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    pc = _mod("pretrain_colab")
+    corpus = tmp_path / "notes"
+    _write_corpus(corpus)
+    old_id = {"path": str(corpus.resolve()), "n_files": 2, "total_size": 1, "newest_mtime_ns": 5}
+    _fake_cache(tmp_path / "c", dataset="local", vocab_size=300, vocab_size_requested=300, bpe_sample_bytes=2097152,
+                seed=42, corpus_id=old_id)
+    capsys.readouterr()
+    assert pc.cache_rebuild_reason(tmp_path / "c", pc.data_request(_ns(dataset="local", corpus=corpus), 300)) is None
+    assert "CACHE_WARN" in capsys.readouterr().out
+
+
 def test_code_corpus_identity_tracks_edits(tmp_path: Path) -> None:
     (tmp_path / "x.py").write_text("print(1)\n", encoding="utf-8")
     (tmp_path / "ignored.txt").write_text("not a code suffix", encoding="utf-8")
     a = data_prep.corpus_identity("code", tmp_path)
-    assert a["n_files"] == 1 and a["total_size"] == 9 and a["path"] == str(tmp_path.resolve())
+    assert a["n_files"] == 1 and a["total_size"] == 9 and "path" not in a and "newest_mtime_ns" not in a
     assert data_prep.corpus_identity("code", tmp_path) == a
     (tmp_path / "x.py").write_text("print(22)\n", encoding="utf-8")
     assert data_prep.corpus_identity("code", tmp_path) != a
@@ -267,3 +314,112 @@ def test_sft_dropout_override_and_inherit(tmp_path: Path) -> None:
         sft_torch.run_sft_torch(**kw, dropout=1.0)
     with pytest.raises(SystemExit):
         sft_torch.main(["--dropout", "1.5"])
+
+
+# 5. content-hash synthetic marker -------------------------------------------------------------------------------------
+def _truncate_mtimes_to_ms(d: Path) -> None:
+    for f in d.glob("*.jsonl"):
+        ns = f.stat().st_mtime_ns // 1_000_000 * 1_000_000 + 1_000_000  # ms precision, and different from the original
+        os.utime(f, ns=(ns, ns))
+
+
+def test_marker_survives_mtime_truncation(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    mod = _mod("finetune_grpo_gguf_colab")
+    _user_sft(tmp_path)
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    assert "POSTTRAIN_DATA=user,synthetic" in capsys.readouterr().out
+    _truncate_mtimes_to_ms(tmp_path)  # what a later Google Drive session may do
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    assert "POSTTRAIN_DATA=user,synthetic" in capsys.readouterr().out
+    assert (tmp_path / mod.SYNTHETIC_MARKER).is_file()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_same_size_edit_counts_as_user(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    mod = _mod("finetune_grpo_gguf_colab")
+    _user_sft(tmp_path)
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    capsys.readouterr()
+    g = tmp_path / "grpo_train.jsonl"
+    raw = g.read_bytes()
+    g.write_bytes(raw[:-2] + (b"X" if raw[-2:-1] != b"X" else b"Y") + raw[-1:])  # same size, one byte different
+    assert g.stat().st_size == len(raw)
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    assert "POSTTRAIN_DATA=user,user" in capsys.readouterr().out
+    assert not (tmp_path / mod.SYNTHETIC_MARKER).exists()
+
+
+def test_old_mtime_marker_migrates(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    mod = _mod("finetune_grpo_gguf_colab")
+    _user_sft(tmp_path)
+    write_grpo_jsonl(tmp_path, n_examples=12, seed=1)
+    names = ("grpo_train.jsonl", "grpo_valid.jsonl")
+    old = {"synthetic": {"grpo": {n: [(tmp_path / n).stat().st_size, 123456789] for n in names}}}
+    mf = tmp_path / mod.SYNTHETIC_MARKER
+    mf.write_text(json.dumps(old), encoding="utf-8")
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    out = capsys.readouterr().out
+    assert "POSTTRAIN_DATA=user,synthetic" in out and "migrating" in out
+    new = json.loads(mf.read_text(encoding="utf-8"))["synthetic"]["grpo"]
+    assert all("sha256" in v for v in new.values())
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    assert "POSTTRAIN_DATA=user,synthetic" in capsys.readouterr().out
+    # old-format entry whose size no longer matches -> user data
+    (tmp_path / "grpo_train.jsonl").write_text((tmp_path / "grpo_train.jsonl").read_text(encoding="utf-8") + "\n\n",
+                                               encoding="utf-8")
+    mf.write_text(json.dumps(old), encoding="utf-8")
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    assert "POSTTRAIN_DATA=user,user" in capsys.readouterr().out
+
+
+def test_unwritable_marker_dir_does_not_crash(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    mod = _mod("finetune_grpo_gguf_colab")
+    _user_sft(tmp_path)
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    capsys.readouterr()
+
+    def deny(*a, **k):  # type: ignore[no-untyped-def]
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(mod.os, "replace", deny)
+    monkeypatch.setattr(Path, "unlink", deny)
+    g = tmp_path / "grpo_train.jsonl"
+    g.write_text(g.read_text(encoding="utf-8") + "\n", encoding="utf-8")  # user edit -> marker must be dropped (unlink)
+    mod._ensure_posttrain_data(tmp_path, 12, 1)
+    out = capsys.readouterr().out
+    assert "POSTTRAIN_DATA=user,user" in out and "WARNING" in out
+    # no marker yet + generation of a missing pair -> marker write goes through os.replace
+    d2 = tmp_path / "d2"
+    _user_sft(d2)
+    mod._ensure_posttrain_data(d2, 12, 1)
+    out = capsys.readouterr().out
+    assert "POSTTRAIN_DATA=user,synthetic" in out and "WARNING" in out
+
+
+# 6. --fresh overwrite warning ----------------------------------------------------------------------------------------
+def test_fresh_warns_about_overwritten_files(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    pc, _data_dir, ckpt, _calls, argv = _main_setup(tmp_path, monkeypatch)
+    best = ckpt.with_name(f"{ckpt.stem}.best{ckpt.suffix}")
+    best.write_bytes(b"best")
+    assert pc.main([*argv, "--dry-run", "--fresh"]) == 0
+    out = capsys.readouterr().out
+    assert f"FRESH_OVERWRITES={ckpt}" in out and f"FRESH_OVERWRITES={best}" in out and "WARNING" in out
+    assert "OVERWRITE" in out and "덮어씁니다" in out and "Ctrl+C" not in out
+    assert out.count("  mv ") == 2 and f"mv {ckpt} {ckpt}.bak" in out and f"mv {best} {best}.bak" in out
+    assert ckpt.read_bytes() == b"ckpt" and best.read_bytes() == b"best"  # nothing deleted or renamed
+    assert pc.main([*argv, "--dry-run"]) == 0  # without --fresh: no warning
+    assert "FRESH_OVERWRITES" not in capsys.readouterr().out
+    ckpt.unlink()
+    best.unlink()
+    assert pc.main([*argv, "--dry-run", "--fresh"]) == 0  # --fresh but nothing exists: silent
+    out = capsys.readouterr().out
+    assert "FRESH_OVERWRITES" not in out and "WARNING" not in out
+
+
+def test_refusal_and_help_mention_overwrite(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    pc, _data_dir, _ckpt, _calls, argv = _main_setup(tmp_path, monkeypatch)
+    assert pc.main([*argv, "--resume"]) != 0
+    assert "OVERWRITES" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        pc.main(["--help"])
+    assert "OVERWRITES" in capsys.readouterr().out.replace("\n", " ").replace("  ", " ")
