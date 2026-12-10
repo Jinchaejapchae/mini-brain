@@ -92,6 +92,18 @@ def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> di
     return cfg
 
 
+LEGACY_DATASET = "wiki-ko"
+LEGACY_VOCAB = 2048
+
+
+def checkpoint_name(preset: str, attn: str, mlp: str, dataset: str, vocab_size: int) -> str:
+    """Legacy name for the wiki-ko/v2048 run; otherwise embed dataset+vocab so --resume never loads a mismatched ckpt."""
+    base = f"minibrain_{preset}_{attn}_{mlp}"
+    if dataset == LEGACY_DATASET and vocab_size == LEGACY_VOCAB:
+        return f"{base}.pt"
+    return f"{base}_{dataset}_v{vocab_size}.pt"
+
+
 def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, Any]:
     rec = recommend_scale_config(gpu["vram_gb"], requested_preset=args.preset)
     eff_attn = resolve_attn_for_tier(args.attn, rec["tier"])
@@ -99,7 +111,9 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
 
     work_root = args.drive_dir.resolve() if args.drive_dir is not None else (REPO_ROOT / "runs" / "pretrain")
     data_dir = work_root / "data" / f"{args.dataset}_v{vocab_size}"
-    ckpt_name = f"minibrain_{rec['preset']}_{eff_attn}_{args.mlp}.pt"
+    batch_size = args.batch_size if args.batch_size > 0 else rec["batch_size"]
+    grad_accum = args.grad_accum if args.grad_accum > 0 else rec["grad_accum"]
+    ckpt_name = checkpoint_name(rec["preset"], eff_attn, args.mlp, args.dataset, vocab_size)
     ckpt_path = work_root / "checkpoints" / ckpt_name
 
     prep_cmd = [
@@ -156,9 +170,9 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "--steps",
         str(args.steps),
         "--batch-size",
-        str(rec["batch_size"]),
+        str(batch_size),
         "--grad-accum",
-        str(rec["grad_accum"]),
+        str(grad_accum),
         "--lr",
         str(args.lr),
         "--amp",
@@ -174,6 +188,12 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "--seed",
         str(args.seed),
     ]
+    if args.time_budget > 0:
+        train_cmd.extend(["--time-budget", str(args.time_budget)])
+    if args.dropout != 0.0:
+        train_cmd.extend(["--dropout", str(args.dropout)])
+    if args.weight_decay != 0.01:
+        train_cmd.extend(["--weight-decay", str(args.weight_decay)])
     if rec["use_compile"] or args.compile:
         train_cmd.append("--compile")
     if args.resume and ckpt_path.is_file():
@@ -212,6 +232,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mlp", default="swiglu", choices=["swiglu", "relu", "moe"])
     parser.add_argument("--optim", default="muon", choices=["adamw", "muon"])
     parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--time-budget", type=int, default=0, help="Wall-clock seconds for training (0 = use --steps)")
+    parser.add_argument("--dropout", type=float, default=0.0)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--batch-size", type=int, default=0, help="0 = GPU tier default")
+    parser.add_argument("--grad-accum", type=int, default=0, help="0 = GPU tier default")
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=100)

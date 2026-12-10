@@ -218,6 +218,8 @@ def run_training_torch(
     eval_every: int = 0,
     resume: bool = False,
     max_val_tokens: int = 0,
+    dropout: float = 0.0,
+    weight_decay: float = 0.01,
     verbose: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
@@ -231,6 +233,8 @@ def run_training_torch(
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
+        if dropout > 0.0:
+            cfg.dropout = float(dropout)  # explicit override; otherwise keep the checkpoint's (old ckpts: 0.0)
         raw_model = ModernGPT(cfg).to(device)
         raw_model.load_state_dict(ckpt["weights"])
         if preloaded is not None:
@@ -262,6 +266,7 @@ def run_training_torch(
             moe_top_k=moe_top_k,
             moe_aux_coef=moe_aux_coef,
             n_kv_head=n_kv_head,
+            dropout=dropout,
         )
         raw_model = ModernGPT(cfg).to(device)
 
@@ -271,7 +276,8 @@ def run_training_torch(
         print(
             f"MiniBrain PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
             f"| vocab={tok.vocab_size} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
-            f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={optim_name} | grad_accum={grad_accum}",
+            f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={optim_name} | grad_accum={grad_accum} "
+            f"| dropout={cfg.dropout} | weight_decay={weight_decay}",
             flush=True,
         )
 
@@ -294,7 +300,7 @@ def run_training_torch(
         top_k=top_k,
     )
 
-    optimizer = build_optimizer(raw_model, optim_name=optim_name, lr=lr, weight_decay=0.01)
+    optimizer = build_optimizer(raw_model, optim_name=optim_name, lr=lr, weight_decay=weight_decay)
 
     start_step = 0
     tokens_seen_total = 0
@@ -493,7 +499,10 @@ def run_training_torch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser("MiniBrain PyTorch training CLI").parse_args(argv)
+    parser = build_arg_parser("MiniBrain PyTorch training CLI")
+    parser.add_argument("--dropout", type=float, default=0.0, help="Model dropout (0.0=off; on --load, >0 overrides)")
+    parser.add_argument("--weight-decay", type=float, default=0.01, help="Optimizer weight decay")
+    args = parser.parse_args(argv)
     res = run_training_torch(
         preset=args.preset,
         norm=args.norm,
@@ -528,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
         eval_every=args.eval_every,
         resume=args.resume,
         max_val_tokens=args.max_val_tokens,
+        dropout=args.dropout,
+        weight_decay=args.weight_decay,
         verbose=True,
     )
 
