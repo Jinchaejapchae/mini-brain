@@ -22,6 +22,40 @@ from .model_torch import ModernGPT
 from .optim_torch import build_optimizer, set_optimizer_lr
 
 
+def _clock() -> float:
+    return time.monotonic()
+
+
+def validate_dropout(dropout: float | None) -> None:
+    if dropout is not None and not (0.0 <= float(dropout) < 1.0):
+        raise ValueError(f"--dropout must satisfy 0 <= dropout < 1 (got {dropout})")
+
+
+def assert_same_tokenizer(ckpt_tok: dict[str, Any], data_tok: ByteBPETokenizer, source: str) -> None:
+    """Raise if the dataset tokenizer differs from the checkpoint's (token ids would be meaningless)."""
+    a = [tuple(int(v) for v in m) for m in ckpt_tok["merges"]]
+    b = [tuple(int(v) for v in m) for m in data_tok.to_dict()["merges"]]
+    if a != b:
+        raise ValueError(
+            f"Tokenizer mismatch: the checkpoint tokenizer ({len(a)} merges) differs from the "
+            f"tokenizer of {source} ({len(b)} merges, vocab={data_tok.vocab_size}). Use the data dir the checkpoint was "
+            "trained on, or start a fresh run without --load."
+        )
+
+
+def _wrap_compile(raw_model: ModernGPT, device: torch.device, use_compile: bool) -> tuple[torch.nn.Module, bool]:
+    if not use_compile:
+        return raw_model, False
+    if device.type == "cuda":
+        return torch.compile(raw_model), True  # type: ignore[return-value]
+    print(
+        f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return raw_model, False
+
+
 def resolve_device(requested: str = "auto") -> torch.device:
     if requested != "auto":
         return torch.device(requested)
@@ -218,10 +252,11 @@ def run_training_torch(
     eval_every: int = 0,
     resume: bool = False,
     max_val_tokens: int = 0,
-    dropout: float = 0.0,
+    dropout: float | None = None,
     weight_decay: float = 0.01,
     verbose: bool = False,
 ) -> dict[str, Any]:
+    validate_dropout(dropout)
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
@@ -231,16 +266,23 @@ def run_training_torch(
     ckpt: dict[str, Any] | None = None
     if load_path is not None:
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        if resume and ckpt.get("optimizer") is None:
+            raise ValueError(
+                f"--resume needs optimizer state, but {load_path} has none (a .best.pt keeps weights only). "
+                "Resume from the periodic checkpoint (.pt) instead, or drop --resume to start a new run from these weights."
+            )
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
-        if dropout > 0.0:
-            cfg.dropout = float(dropout)  # explicit override; otherwise keep the checkpoint's (old ckpts: 0.0)
+        if dropout is not None:
+            cfg.dropout = float(dropout)  # explicit override (incl. 0.0); None keeps the checkpoint's (old ckpts: 0.0)
         raw_model = ModernGPT(cfg).to(device)
         raw_model.load_state_dict(ckpt["weights"])
         if preloaded is not None:
-            _, train_stream, val_stream = preloaded
+            data_tok, train_stream, val_stream = preloaded
+            assert_same_tokenizer(ckpt["tokenizer"], data_tok, "the preloaded data")
         elif data_dir is not None:
-            _, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+            data_tok, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+            assert_same_tokenizer(ckpt["tokenizer"], data_tok, f"--data-dir {data_dir}")
         else:
             docs = load_corpus(corpus_path)
             train_docs, val_docs = split_docs(docs, seed=seed)
@@ -266,7 +308,7 @@ def run_training_torch(
             moe_top_k=moe_top_k,
             moe_aux_coef=moe_aux_coef,
             n_kv_head=n_kv_head,
-            dropout=dropout,
+            dropout=0.0 if dropout is None else float(dropout),
         )
         raw_model = ModernGPT(cfg).to(device)
 
@@ -304,26 +346,24 @@ def run_training_torch(
 
     start_step = 0
     tokens_seen_total = 0
+    elapsed_offset = 0.0
     best_val_bpb = init_val_bpb
     if ckpt is not None and resume:
         train_state = ckpt.get("train_state") or {}
         start_step = int(train_state.get("step_idx", 0))
         tokens_seen_total = int(train_state.get("tokens_seen", 0))
         best_val_bpb = float(train_state.get("best_val_bpb", init_val_bpb))
+        elapsed_offset = max(0.0, float(train_state.get("elapsed_train_sec", 0.0)))
         ckpt_opt = ckpt.get("optimizer")
         if ckpt_opt is not None and train_state.get("optim_name", optim_name) == optim_name:
+            fresh_wd = [float(g["weight_decay"]) for g in optimizer.param_groups]
             optimizer.load_state_dict(ckpt_opt)
+            # load_state_dict restores the saved weight_decay; re-apply the requested one (no-decay groups stay 0).
+            if len(fresh_wd) == len(optimizer.param_groups):
+                for g, wd in zip(optimizer.param_groups, fresh_wd):
+                    g["weight_decay"] = wd
 
-    train_model: torch.nn.Module = raw_model
-    if use_compile:
-        if device.type == "cuda":
-            train_model = torch.compile(raw_model)  # type: ignore[assignment]
-        else:
-            print(
-                f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
-                file=sys.stderr,
-                flush=True,
-            )
+    train_model, compiled = _wrap_compile(raw_model, device, use_compile)
 
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
     best_path: Path | None = None
@@ -336,15 +376,41 @@ def run_training_torch(
     step_logs: list[tuple[int, float]] = []
     eval_logs: list[tuple[int, float, float]] = []
     use_budget = time_budget > 0.0 and steps > 0
+    resume_budget_exhausted = bool(use_budget and ckpt is not None and resume and elapsed_offset >= time_budget)
+    if resume_budget_exhausted:
+        print(
+            f"RESUME_BUDGET_EXHAUSTED=1 (stored elapsed {elapsed_offset:.1f}s >= --time-budget {time_budget:g}s; "
+            "skipping training, running final eval/save only). "
+            f"[안내] 이어서 학습하려면 --time-budget을 늘리세요. 처음부터 다시 하려면 체크포인트({load_path})를 삭제하거나 --resume을 빼세요. "
+            f"/ Hint: raise --time-budget to continue training, or delete the checkpoint ({load_path}) / drop --resume to start fresh.",
+            flush=True,
+        )
+    excluded = 0.0  # eval/save/compile-warmup wall time that must not consume the schedule's budget
+    compile_warmup_sec = 0.0
+
+    def sched_elapsed() -> float:
+        return elapsed_offset + max(0.0, _clock() - t0 - excluded)
+
+    def train_state(elapsed: float | None = None) -> dict[str, Any]:
+        return {
+            "step_idx": step_idx,
+            "tokens_seen": tokens_seen_total + tokens_seen_session,
+            "best_val_bpb": best_val_bpb,
+            "optim_name": optim_name,
+            "elapsed_train_sec": sched_elapsed() if elapsed is None else elapsed,
+            "time_budget": float(time_budget) if use_budget else 0.0,
+        }
     step_idx = start_step
     steps_run_session = 0
     total_lbl = "budget" if use_budget else str(steps)
     log_every = 10 if (not use_budget and steps > 20) else max(1, steps // 4)
 
-    t0 = time.monotonic()
+    t0 = _clock()
     while True:
+        if resume_budget_exhausted:
+            break
         if use_budget:
-            elapsed_now = time.monotonic() - t0
+            elapsed_now = sched_elapsed()
             if steps_run_session > 0 and elapsed_now >= time_budget:
                 break
             lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
@@ -353,6 +419,7 @@ def run_training_torch(
                 break
             lr_t = cosine_lr(step_idx, max(1, steps), lr)
 
+        step_t0 = _clock()
         set_optimizer_lr(optimizer, lr_t)
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
@@ -380,6 +447,10 @@ def run_training_torch(
 
         step_idx += 1
         steps_run_session += 1
+        if compiled and steps_run_session == 1:
+            compile_warmup_sec = _clock() - step_t0
+            excluded += compile_warmup_sec
+            print(f"COMPILE_WARMUP_SEC={compile_warmup_sec:.2f}", flush=True)
 
         should_log = (
             (steps_run_session == 1 or steps_run_session % 20 == 0)
@@ -389,7 +460,7 @@ def run_training_torch(
         if should_log:
             step_logs.append((step_idx, accum_loss))
             if verbose:
-                dt = max(1e-6, time.monotonic() - t0)
+                dt = max(1e-6, _clock() - t0)
                 tps = tokens_seen_session / dt
                 print(
                     f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s",
@@ -397,6 +468,7 @@ def run_training_torch(
                 )
 
         if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
+            io_t0 = _clock()
             ev_loss, ev_bpb = evaluate_torch(
                 raw_model,
                 val_stream,
@@ -411,43 +483,29 @@ def run_training_torch(
                     f"  eval step {step_idx:4d} | val_loss={ev_loss:.4f} | val_bpb={ev_bpb:.4f}",
                     flush=True,
                 )
+            excluded += _clock() - io_t0  # eval time never counts toward the schedule
+            io_t0 = _clock()
             if ev_bpb < best_val_bpb:
                 best_val_bpb = ev_bpb
                 if best_path is not None:
-                    save_torch_checkpoint(
-                        best_path,
-                        cfg,
-                        tok,
-                        raw_model,
-                        optimizer=optimizer,
-                        train_state={
-                            "step_idx": step_idx,
-                            "tokens_seen": tokens_seen_total + tokens_seen_session,
-                            "best_val_bpb": best_val_bpb,
-                            "optim_name": optim_name,
-                        },
-                    )
+                    # weights+config+tokenizer+train_state only: no optimizer state (keeps Drive writes small)
+                    save_torch_checkpoint(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state())
                     if verbose:
                         print(f"  [saved] {best_path}", flush=True)
+            excluded += _clock() - io_t0
 
         if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
+            io_t0 = _clock()
+            state_now = train_state()  # snapshot before the save itself is timed
             saved_ckpt = save_torch_checkpoint(
-                save_path,
-                cfg,
-                tok,
-                raw_model,
-                optimizer=optimizer,
-                train_state={
-                    "step_idx": step_idx,
-                    "tokens_seen": tokens_seen_total + tokens_seen_session,
-                    "best_val_bpb": best_val_bpb,
-                    "optim_name": optim_name,
-                },
+                save_path, cfg, tok, raw_model, optimizer=optimizer, train_state=state_now
             )
             if verbose:
                 print(f"  [saved] {saved_ckpt}", flush=True)
+            excluded += _clock() - io_t0
 
-    elapsed = max(1e-6, time.monotonic() - t0)
+    elapsed = max(1e-6, _clock() - t0)
+    train_elapsed_sec = sched_elapsed()
     final_val_loss, final_val_bpb = evaluate_torch(
         raw_model,
         val_stream,
@@ -459,17 +517,7 @@ def run_training_torch(
     best_val_bpb = min(best_val_bpb, final_val_bpb)
     if eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
         save_torch_checkpoint(
-            best_path,
-            cfg,
-            tok,
-            raw_model,
-            optimizer=optimizer,
-            train_state={
-                "step_idx": step_idx,
-                "tokens_seen": tokens_seen_total + tokens_seen_session,
-                "best_val_bpb": best_val_bpb,
-                "optim_name": optim_name,
-            },
+            best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state(train_elapsed_sec)
         )
 
     return {
@@ -491,6 +539,10 @@ def run_training_torch(
         "final_val_bpb": final_val_bpb,
         "best_val_bpb": best_val_bpb,
         "elapsed_sec": elapsed,
+        "train_elapsed_sec": train_elapsed_sec,
+        "time_budget": float(time_budget) if use_budget else 0.0,
+        "resume_budget_exhausted": resume_budget_exhausted,
+        "compile_warmup_sec": compile_warmup_sec,
         "tok_per_sec": tokens_seen_session / elapsed,
         "step_logs": step_logs,
         "eval_logs": eval_logs,
@@ -500,9 +552,16 @@ def run_training_torch(
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser("MiniBrain PyTorch training CLI")
-    parser.add_argument("--dropout", type=float, default=0.0, help="Model dropout (0.0=off; on --load, >0 overrides)")
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=None,
+        help="Model dropout in [0,1). Omitted: keep the checkpoint's on --load (0.0 for a fresh run); explicit value (incl. 0.0) overrides",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.01, help="Optimizer weight decay")
     args = parser.parse_args(argv)
+    if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
+        parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
     res = run_training_torch(
         preset=args.preset,
         norm=args.norm,
@@ -559,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"BEST_VAL_BPB={res['best_val_bpb']:.4f}")
     print(f"TOK_PER_SEC={res['tok_per_sec']:.1f}")
     print(f"ELAPSED_SEC={res['elapsed_sec']:.2f}")
+    print(f"TRAIN_ELAPSED_SEC={res['train_elapsed_sec']:.2f}")
 
     if args.samples > 0:
         torch.manual_seed(args.seed + 100)
@@ -587,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
                 "tokens_seen": res["tokens_seen"],
                 "best_val_bpb": res["best_val_bpb"],
                 "optim_name": args.optim,
+                "elapsed_train_sec": res["train_elapsed_sec"],
+                "time_budget": res["time_budget"],
             },
         )
         print(f"CHECKPOINT_SAVED={out_path}")
