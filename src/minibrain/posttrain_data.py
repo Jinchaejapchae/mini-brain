@@ -267,6 +267,61 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
 
 
+_GRPO_KEYS = ("id", "task_type", "system", "prompt", "answer", "response")
+
+
+def _write_grpo_files(out: Path, train_recs: list[dict[str, Any]], val_recs: list[dict[str, Any]]) -> None:
+    _write_jsonl(out / "grpo_train.jsonl", [{k: r[k] for k in _GRPO_KEYS} for r in train_recs])
+    _write_jsonl(out / "grpo_valid.jsonl", [{k: r[k] for k in _GRPO_KEYS} for r in val_recs])
+
+
+def _write_sft_files(out: Path, train_recs: list[dict[str, Any]], val_recs: list[dict[str, Any]]) -> None:
+    _write_jsonl(out / "train.jsonl", [{"messages": r["messages"]} for r in train_recs])
+    _write_jsonl(out / "valid.jsonl", [{"messages": r["messages"]} for r in val_recs])
+
+
+def write_grpo_jsonl(
+    out_dir: Path,
+    n_examples: int = 240,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Write only the synthetic GRPO files (grpo_train.jsonl/grpo_valid.jsonl); never touches train/valid."""
+    out = out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
+    _write_grpo_files(out, train_recs, val_recs)
+    return {
+        "out_dir": out,
+        "mode": "grpo-only",
+        "total_examples": len(records),
+        "train_examples": len(train_recs),
+        "valid_examples": len(val_recs),
+    }
+
+
+def write_sft_jsonl(
+    out_dir: Path,
+    n_examples: int = 240,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Write only the synthetic SFT files (train.jsonl/valid.jsonl); never touches GRPO files."""
+    out = out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
+    _write_sft_files(out, train_recs, val_recs)
+    return {
+        "out_dir": out,
+        "mode": "sft-only",
+        "total_examples": len(records),
+        "train_examples": len(train_recs),
+        "valid_examples": len(val_recs),
+    }
+
+
 def write_posttrain_jsonl(
     out_dir: Path,
     n_examples: int = 240,
@@ -279,12 +334,8 @@ def write_posttrain_jsonl(
     records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
     train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
 
-    _write_jsonl(out / "train.jsonl", [{"messages": r["messages"]} for r in train_recs])
-    _write_jsonl(out / "valid.jsonl", [{"messages": r["messages"]} for r in val_recs])
-
-    grpo_keys = ("id", "task_type", "system", "prompt", "answer", "response")
-    _write_jsonl(out / "grpo_train.jsonl", [{k: r[k] for k in grpo_keys} for r in train_recs])
-    _write_jsonl(out / "grpo_valid.jsonl", [{k: r[k] for k in grpo_keys} for r in val_recs])
+    _write_sft_files(out, train_recs, val_recs)
+    _write_grpo_files(out, train_recs, val_recs)
 
     return {
         "out_dir": out,
@@ -296,29 +347,48 @@ def write_posttrain_jsonl(
 
 
 def export_local_md_sft(
-    source_dir: Path,
+    source_dir: Path | list[Path] | tuple[Path, ...],
     out_dir: Path,
     max_examples: int = 500,
     val_ratio: float = 0.15,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Export local Markdown notes into ChatML JSONL while skipping any sections matching secrets."""
-    src = source_dir.resolve()
+    if isinstance(source_dir, (str, Path)):
+        srcs = [Path(source_dir).resolve()]
+    else:
+        srcs = [Path(d).resolve() for d in source_dir]
+    if not srcs:
+        raise ValueError("at least one source directory is required")
+    for d in srcs:
+        if not d.is_dir():
+            raise ValueError(f"source directory does not exist or is not a directory: {d}")
+    srcs = list(dict.fromkeys(srcs))
+    src = srcs[0] if len(srcs) == 1 else ", ".join(str(d) for d in srcs)
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".obsidian"}
 
-    md_files = sorted(
-        p
-        for p in src.rglob("*.md")
-        if p.is_file() and not any(part in skip_dirs or part.startswith(".") for part in p.relative_to(src).parts[:-1])
-    )
+    md_files: list[tuple[Path, Path]] = []  # (file, owning source dir)
+    seen_files: set[Path] = set()
+    for root in srcs:
+        for p in sorted(root.rglob("*.md")):
+            if not p.is_file():
+                continue
+            real = p.resolve()
+            if real in seen_files:
+                continue
+            if any(part in skip_dirs or part.startswith(".") for part in p.relative_to(root).parts[:-1]):
+                continue
+            seen_files.add(real)
+            md_files.append((p, root))
+    source_counts: dict[str, int] = {str(d): 0 for d in srcs}
 
     skipped_secret_sections = 0
     examples: list[dict[str, Any]] = []
     heading_re = re.compile(r"^##\s+(.+)$")
 
-    for md_path in md_files:
+    for md_path, md_root in md_files:
         if len(examples) >= max_examples:
             break
         raw_text = md_path.read_text(encoding="utf-8", errors="ignore")
@@ -360,6 +430,7 @@ def export_local_md_sft(
                 f"<answer>{summary}</answer>"
             )
             examples.append(format_chat_example(user_q, resp, DEFAULT_SYSTEM_PROMPT))
+            source_counts[str(md_root)] += 1
 
     if not examples:
         raise RuntimeError(f"No clean Markdown sections collected under {src}")
@@ -375,6 +446,9 @@ def export_local_md_sft(
         "train_examples": len(train_recs),
         "valid_examples": len(val_recs),
         "skipped_secret_sections": skipped_secret_sections,
+        "source_counts": source_counts,
+        "max_examples_hit": len(examples) >= max_examples,
+        "empty_sources": [d for d, n in source_counts.items() if n == 0],
     }
 
 
@@ -383,7 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output JSONL directory")
     parser.add_argument("--mode", default="reasoning", choices=["reasoning", "local-md"])
     parser.add_argument("--n-examples", type=int, default=240)
-    parser.add_argument("--source-dir", type=Path, default=None, help="Markdown directory when --mode local-md")
+    parser.add_argument(
+        "--source-dir",
+        type=Path,
+        action="append",
+        default=None,
+        help="Markdown directory when --mode local-md (repeat to combine several folders)",
+    )
     parser.add_argument("--max-examples", type=int, default=500)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
@@ -392,13 +472,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "local-md":
         if args.source_dir is None:
             parser.error("--source-dir is required when --mode local-md")
-        info = export_local_md_sft(
-            source_dir=args.source_dir,
-            out_dir=args.out,
-            max_examples=args.max_examples,
-            val_ratio=args.val_ratio,
-            seed=args.seed,
-        )
+        try:
+            info = export_local_md_sft(
+                source_dir=args.source_dir,
+                out_dir=args.out,
+                max_examples=args.max_examples,
+                val_ratio=args.val_ratio,
+                seed=args.seed,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         info = write_posttrain_jsonl(
             out_dir=args.out,
@@ -413,6 +496,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"VALID_EXAMPLES={info['valid_examples']}")
     if "skipped_secret_sections" in info:
         print(f"SKIPPED_SECRET_SECTIONS={info['skipped_secret_sections']}")
+    if "source_counts" in info:
+        print("SOURCE_COUNTS=" + ",".join(f"{d}:{n}" for d, n in info["source_counts"].items()))
+        if info["max_examples_hit"] and info["empty_sources"]:
+            print(
+                f"WARNING: --max-examples={args.max_examples} reached; no examples taken from: "
+                + ", ".join(info["empty_sources"]),
+                file=sys.stderr,
+            )
     return 0
 
 
