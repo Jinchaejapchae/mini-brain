@@ -232,14 +232,15 @@ def _fake_cache(d: Path, **meta) -> None:
 
 
 _HF_META = dict(dataset="hf", vocab_size=8192, vocab_size_requested=8192, bpe_sample_bytes=8388608, seed=42,
-                hf_dataset="wikimedia/wikipedia", hf_config="20231101.ko", hf_max_docs=50000)
+                hf_dataset="wikimedia/wikipedia", hf_config="20231101.ko", hf_max_docs=50000,
+                hf_split="train", hf_text_field="text")
 _ARGS = ["--dataset", "hf", "--hf-dataset", "wikimedia/wikipedia", "--hf-config", "20231101.ko",
          "--hf-max-docs", "50000", "--vocab-size", "8192", "--bpe-sample-bytes", "8388608"]
 
 
 def _args(pc, *extra):  # type: ignore[no-untyped-def]
     d = dict(dataset="hf", hf_dataset="wikimedia/wikipedia", hf_config="20231101.ko", hf_max_docs=50000,
-             bpe_sample_bytes=8388608, seed=42)
+             hf_split="train", hf_text_field="text", wiki_articles=600, corpus=None, bpe_sample_bytes=8388608, seed=42)
     it = iter(extra)
     for k in it:
         d[k] = next(it)

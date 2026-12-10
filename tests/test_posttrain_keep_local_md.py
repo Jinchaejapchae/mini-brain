@@ -50,8 +50,8 @@ def test_local_md_sft_kept_and_grpo_added(tmp_path: Path, capsys: pytest.Capture
     assert {n: _sha(data / n) for n in before} == before
     assert (data / "grpo_train.jsonl").is_file() and (data / "grpo_valid.jsonl").is_file()
 
-    mod._ensure_posttrain_data(data, 24, 42)
-    assert "POSTTRAIN_DATA=user,user" in capsys.readouterr().out
+    mod._ensure_posttrain_data(data, 24, 42)  # generated GRPO files are remembered via the marker
+    assert "POSTTRAIN_DATA=user,synthetic" in capsys.readouterr().out
 
 
 def test_full_synthetic_path_unchanged(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

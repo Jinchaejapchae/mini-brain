@@ -194,7 +194,10 @@ def run_sft_torch(
     seed: int = 42,
     save_path: Path | None = None,
     verbose: bool = False,
+    dropout: float | None = None,
 ) -> dict[str, Any]:
+    if dropout is not None and not (0.0 <= float(dropout) < 1.0):
+        raise ValueError(f"--dropout must satisfy 0 <= dropout < 1 (got {dropout})")
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
@@ -211,6 +214,8 @@ def run_sft_torch(
         ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
+        if dropout is not None:
+            cfg.dropout = float(dropout)  # explicit override (incl. 0.0); None inherits the checkpoint's
         model = ModernGPT(cfg).to(device)
         model.load_state_dict(ckpt["weights"])
     else:
@@ -220,6 +225,8 @@ def run_sft_torch(
         )
         tok = ByteBPETokenizer.train(sft_corpus, vocab_size=vocab_size)
         cfg = build_config(preset=preset, vocab_size=tok.vocab_size)
+        if dropout is not None:
+            cfg.dropout = float(dropout)
         model = ModernGPT(cfg).to(device)
 
     train_ex = [
@@ -328,7 +335,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save", type=Path, default=None)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=None,
+        help="Dropout in [0,1). Omitted: inherit the checkpoint's (0.0 for a fresh run); explicit value overrides",
+    )
     args = parser.parse_args(argv)
+    if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
+        parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
 
     res = run_sft_torch(
         load_path=args.load,
@@ -342,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         amp=args.amp,
         device_str=args.device,
+        dropout=args.dropout,
         seed=args.seed,
         save_path=args.save,
         verbose=True,

@@ -95,6 +95,42 @@ CODE_SUFFIXES = {".py", ".md", ".ts", ".tsx", ".js", ".sh", ".rs", ".go"}
 SKIP_CODE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", ".next"}
 
 
+def _code_corpus_files(src_root: Path, max_files: int = 2000) -> list[Path]:
+    files: list[Path] = []
+    for path in sorted(src_root.rglob("*")):
+        if len(files) >= max_files:
+            break
+        if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
+            continue
+        rel_parts = path.relative_to(src_root).parts[:-1]
+        if any(part in SKIP_CODE_DIRS or part.startswith(".") for part in rel_parts):
+            continue
+        files.append(path)
+    return files
+
+
+def corpus_identity(dataset: str, corpus: Path | None) -> dict[str, Any] | None:
+    """Identity of a local/code corpus (resolved path, file count, total size, newest mtime) for cache keying."""
+    if dataset not in ("local", "code"):
+        return None
+    root = (corpus if corpus is not None else Path.cwd()).resolve()
+    if not root.exists():
+        return {"path": str(root), "n_files": 0, "total_size": 0, "newest_mtime_ns": 0}
+    if dataset == "code":
+        files = _code_corpus_files(root)
+    elif root.is_dir():
+        files = sorted(list(root.glob("*.txt")) + list(root.glob("*.md")))
+    else:
+        files = [root]
+    stats = [f.stat() for f in files]
+    return {
+        "path": str(root),
+        "n_files": len(files),
+        "total_size": sum(st.st_size for st in stats),
+        "newest_mtime_ns": max((st.st_mtime_ns for st in stats), default=0),
+    }
+
+
 def load_code_corpus(
     root: Path,
     max_files: int = 2000,
@@ -105,16 +141,7 @@ def load_code_corpus(
     if not src_root.exists():
         raise FileNotFoundError(f"Code corpus directory not found: {src_root}")
     docs: list[str] = []
-    file_count = 0
-    for path in sorted(src_root.rglob("*")):
-        if file_count >= max_files:
-            break
-        if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
-            continue
-        rel_parts = path.relative_to(src_root).parts[:-1]
-        if any(part in SKIP_CODE_DIRS or part.startswith(".") for part in rel_parts):
-            continue
-        file_count += 1
+    for path in _code_corpus_files(src_root, max_files):
         raw = path.read_bytes()[:max_bytes_per_file].decode("utf-8", errors="ignore")
         for ln in raw.splitlines():
             clean = ln.strip()
@@ -209,6 +236,7 @@ def prepare_dataset(
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    corpus_id = corpus_identity(dataset, corpus)  # snapshot before reading, so a concurrent edit invalidates the cache
     if dataset == "starter":
         docs = build_default_corpus()
     elif dataset == "local":
@@ -269,6 +297,10 @@ def prepare_dataset(
         "hf_dataset": hf_dataset if dataset == "hf" else None,
         "hf_config": hf_config if dataset == "hf" else None,
         "hf_max_docs": hf_max_docs if dataset == "hf" else None,
+        "hf_split": hf_split if dataset == "hf" else None,
+        "hf_text_field": hf_text_field if dataset == "hf" else None,
+        "wiki_articles": wiki_articles if dataset in ("wiki-ko", "wiki-en") else None,
+        "corpus_id": corpus_id,
         "val_ratio": val_ratio,
         "train_docs": len(train_docs),
         "val_docs": len(val_docs),

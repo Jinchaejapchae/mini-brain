@@ -15,6 +15,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from minibrain.data_prep import corpus_identity  # noqa: E402
+
 
 def detect_gpu_profile() -> dict[str, Any]:
     """Detect NVIDIA CUDA GPU name and VRAM in GiB cleanly without crashing on CPU."""
@@ -196,7 +198,8 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         train_cmd.extend(["--weight-decay", str(args.weight_decay)])
     if rec["use_compile"] or args.compile:
         train_cmd.append("--compile")
-    if args.resume and ckpt_path.is_file():
+    will_resume = bool(args.resume) and not getattr(args, "fresh", False) and ckpt_path.is_file()
+    if will_resume:
         train_cmd.extend(["--load", str(ckpt_path), "--resume"])
 
     return {
@@ -206,6 +209,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "vocab_size": vocab_size,
         "data_dir": str(data_dir),
         "checkpoint": str(ckpt_path),
+        "will_resume": will_resume,
         "prep_cmd": prep_cmd,
         "train_cmd": train_cmd,
     }
@@ -223,6 +227,15 @@ def data_request(args: argparse.Namespace, vocab_size: int) -> dict[str, Any]:
         req["hf_dataset"] = args.hf_dataset or "wikimedia/wikipedia"
         req["hf_config"] = args.hf_config or None
         req["hf_max_docs"] = int(args.hf_max_docs)
+        req["hf_split"] = args.hf_split
+        req["hf_text_field"] = args.hf_text_field
+    elif args.dataset in ("wiki-ko", "wiki-en"):
+        req["wiki_articles"] = int(args.wiki_articles)
+    elif args.dataset in ("local", "code"):
+        corpus = args.corpus
+        if corpus is None and args.dataset == "code":
+            corpus = REPO_ROOT  # data_prep runs with cwd=REPO_ROOT, so that is its default code root
+        req["corpus_id"] = corpus_identity(args.dataset, corpus)
     return req
 
 
@@ -240,9 +253,20 @@ def cache_rebuild_reason(data_dir: Path, request: dict[str, Any]) -> str | None:
         return "bpe_json_missing"
     keys = ["dataset", "vocab_size_requested", "bpe_sample_bytes", "seed"]
     if request["dataset"] == "hf":
-        keys += ["hf_dataset", "hf_config", "hf_max_docs"]
+        keys += ["hf_dataset", "hf_config", "hf_max_docs", "hf_split", "hf_text_field"]
+    elif request["dataset"] in ("wiki-ko", "wiki-en"):
+        keys.append("wiki_articles")
+    elif request["dataset"] in ("local", "code"):
+        keys.append("corpus_id")
     for key in keys:
-        if key not in meta:
+        if key not in meta or (key in ("wiki_articles", "corpus_id") and meta[key] is None):
+            if key in ("wiki_articles", "corpus_id"):  # legacy cache: value unknown, reuse but say so
+                print(
+                    f"CACHE_WARN {key} 정보가 없는 레거시 캐시입니다(알 수 없음 → 재사용) / "
+                    f"legacy cache lacks {key} (unknown -> reusing); dir={data_dir}",
+                    flush=True,
+                )
+                continue
             if key == "vocab_size_requested":  # legacy cache: fall back to the realised vocab size in meta
                 if "vocab_size" in meta and int(meta["vocab_size"]) > int(request[key]):
                     return f"vocab_size meta={meta['vocab_size']} requested={request[key]}"
@@ -301,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-val-tokens", type=int, default=8192)
     parser.add_argument("--drive-dir", type=Path, default=None, help="Optional Google Drive persistence directory")
     parser.add_argument("--resume", action="store_true", default=False)
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        default=False,
+        help="Ignore an existing checkpoint (no --load/--resume) so a cache rebuild can start training over",
+    )
     parser.add_argument("--compile", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", default=False)
@@ -335,6 +365,22 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path(plan["data_dir"])
     reason = cache_rebuild_reason(data_dir, data_request(args, plan["vocab_size"]))
     if reason is not None:
+        if reason != "no_cache" and plan["will_resume"]:
+            ckpt = plan["checkpoint"]
+            print(
+                f"[오류] 캐시를 다시 만들어야 하지만 기존 체크포인트를 이어 학습(--resume)하려 합니다 / "
+                f"ERROR: the data cache must be rebuilt but the plan would --load/--resume an existing checkpoint.\n"
+                f"  이유 / reason : {reason}\n"
+                f"  캐시 폴더 / cache dir : {data_dir}\n"
+                f"  체크포인트 / checkpoint : {ckpt}\n"
+                f"  토크나이저/데이터가 바뀌면 이어 학습이 깨집니다. 아무것도 삭제하지 않았습니다 / nothing was deleted. 선택지 / options:\n"
+                f"   1) 바뀐 설정을 원래대로 되돌린다 / revert the changed setting\n"
+                f"   2) 체크포인트를 삭제하거나 이름을 바꾼다 / delete or rename the checkpoint\n"
+                f"   3) --resume 을 빼거나 --fresh 를 준다 (처음부터 새로 학습) / drop --resume, or pass --fresh to rebuild and start over",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
         if reason != "no_cache":
             print(f"CACHE_REBUILD reason={reason} dir={data_dir}", flush=True)
             clear_cache_files(data_dir)
