@@ -136,6 +136,7 @@ def load_grpo_records(
             raise RuntimeError(f"No valid prompt/answer records found in {grpo_data}")
         return out
 
+    # stays easy on purpose: hard tasks are far beyond a ~25M model (zero-std will be high either way)
     raw = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
     return [
         {
@@ -219,6 +220,7 @@ def run_grpo_torch(
     reward_history: list[float] = []
     kl_history: list[float] = []
     loss_history: list[float] = []
+    zero_std_groups = 0
     t0 = time.monotonic()
 
     for step_idx in range(steps):
@@ -244,8 +246,11 @@ def run_grpo_torch(
 
         mean_reward = sum(rewards) / float(len(rewards))
         reward_history.append(mean_reward)
+        adv_list = compute_group_advantages(rewards)
+        if not any(adv_list):  # all rewards equal -> zero advantage -> no learning signal
+            zero_std_groups += 1
         adv = torch.tensor(
-            compute_group_advantages(rewards),
+            adv_list,
             dtype=torch.float32,
             device=device,
         ).unsqueeze(1)
@@ -290,6 +295,8 @@ def run_grpo_torch(
     init_mean_reward = reward_history[0] if reward_history else 0.0
     final_mean_reward = reward_history[-1] if reward_history else 0.0
     mean_kl = sum(kl_history) / float(max(1, len(kl_history)))
+    zero_std_frac = zero_std_groups / float(steps) if steps > 0 else 0.0
+    print(f"GRPO_ZERO_STD_FRAC={zero_std_frac:.4f}", flush=True)
 
     saved_path: Path | None = None
     if save_path is not None:
@@ -312,6 +319,8 @@ def run_grpo_torch(
         "init_mean_reward": init_mean_reward,
         "final_mean_reward": final_mean_reward,
         "mean_kl": mean_kl,
+        "zero_std_groups": zero_std_groups,
+        "zero_std_frac": zero_std_frac,
         "last_loss": loss_history[-1] if loss_history else 0.0,
         "elapsed_sec": elapsed,
         "saved_path": saved_path,

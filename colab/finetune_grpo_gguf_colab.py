@@ -25,6 +25,7 @@ from minibrain.gguf_compat import (  # stdlib only, no torch
 )
 from minibrain.posttrain_data import (
     DEFAULT_SYSTEM_PROMPT,
+    GRPO_GENERATOR_VERSION,
     concise_korean_reward,
     correctness_reward,
     format_reward,
@@ -165,7 +166,19 @@ def _read_synthetic_marker(d: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def _write_synthetic_marker(d: Path, marker: dict[str, dict[str, Any]]) -> None:
+def _read_grpo_generator(d: Path) -> str | None:
+    """Generator version recorded for the synthetic GRPO files (None = legacy marker without a version)."""
+    try:
+        raw = json.loads((d / SYNTHETIC_MARKER).read_text(encoding="utf-8"))
+        gen = raw["grpo_generator"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return gen if isinstance(gen, str) and gen else None
+
+
+def _write_synthetic_marker(
+    d: Path, marker: dict[str, dict[str, Any]], grpo_generator: str | None = None
+) -> None:
     """Atomic (tmp file in the same dir + os.replace); a read-only dir only produces a WARNING, never a crash."""
     f = d / SYNTHETIC_MARKER
     tmp: Path | None = None
@@ -176,7 +189,10 @@ def _write_synthetic_marker(d: Path, marker: dict[str, dict[str, Any]]) -> None:
         fd, tmp_name = tempfile.mkstemp(dir=d, prefix="posttrain_sources.", suffix=".tmp")
         tmp = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"synthetic": marker}, indent=2, sort_keys=True))
+            doc: dict[str, Any] = {"synthetic": marker}
+            if grpo_generator is not None and "grpo" in marker:
+                doc["grpo_generator"] = grpo_generator
+            fh.write(json.dumps(doc, indent=2, sort_keys=True))
         os.replace(tmp, f)
     except OSError as exc:
         print(
@@ -202,8 +218,85 @@ def _marker_matches(entry: Any, names: tuple[str, ...], cur: dict[str, dict[str,
     return "no"
 
 
+_KNOWN_OLDER_GRPO_GENERATORS: frozenset[str] = frozenset()  # besides "missing" (legacy); add names when v2 ships
+
+
+def _regenerate_synthetic_grpo(d: Path, n_examples: int, seed: int) -> bool:
+    """Replace the synthetic GRPO pair with the current generator's output, all or nothing (best effort).
+
+    Old files are first moved to backups in the same dir; if anything fails both are restored and False is returned
+    (the old pair is then still in place). Backups and temp files are removed on every path.
+    """
+    tmp_dir: Path | None = None
+    backups: dict[str, Path] = {}
+    ok = False
+    try:
+        tmp_dir = Path(tempfile.mkdtemp(dir=d, prefix=".grpo_regen."))
+        write_grpo_jsonl(out_dir=tmp_dir, n_examples=n_examples, seed=seed)
+        for name in _PAIR_FILES["grpo"]:
+            bak = d / f"{name}.regen-bak"
+            os.replace(d / name, bak)
+            backups[name] = bak
+        for name in _PAIR_FILES["grpo"]:
+            os.replace(tmp_dir / name, d / name)
+        ok = True
+        return True
+    except OSError as exc:
+        for name, bak in backups.items():
+            try:
+                os.replace(bak, d / name)
+            except OSError:
+                pass
+        print(
+            f"WARNING: GRPO 데이터를 새로 만들지 못했습니다(읽기 전용?) / could not regenerate synthetic GRPO data: {exc}",
+            flush=True,
+        )
+        return False
+    finally:
+        if ok:
+            for bak in backups.values():
+                bak.unlink(missing_ok=True)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _same_bytes(d: Path, ref: Path, names: list[str]) -> bool:
+    for n in names:  # cheap size filter first, then content hash
+        if (d / n).stat().st_size != (ref / n).stat().st_size:
+            return False
+    return all(_file_sig(d / n) == _file_sig(ref / n) for n in names)
+
+
+def _grpo_origin(d: Path, n_examples: int, seed: int, allow_current: bool) -> str | None:
+    """'legacy-easy' if d's GRPO files equal, byte for byte, the pre-marker easy generator output (exactly `seed`);
+    'current' (only when allow_current) if they equal today's generator output; else None (treat as user data)."""
+    names = [n for n in _PAIR_FILES["grpo"] if (d / n).is_file()]
+    if not names:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="grpo_legacy_") as tmp:
+            ref = Path(tmp)
+            write_grpo_jsonl(out_dir=ref, n_examples=n_examples, seed=seed, difficulty="easy", seed_offset=0)
+            if _same_bytes(d, ref, names):
+                return "legacy-easy"
+        if allow_current:
+            with tempfile.TemporaryDirectory(prefix="grpo_current_") as tmp:
+                ref = Path(tmp)
+                write_grpo_jsonl(out_dir=ref, n_examples=n_examples, seed=seed)
+                if _same_bytes(d, ref, names):
+                    return "current"
+    except OSError:
+        pass
+    return None
+
+
 def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
     """Fill in missing data pairs only; never overwrite or half-replace any user-supplied file.
+
+    Exception: synthetic GRPO files (size+sha256 equal to the marker, i.e. untouched) written by an older generator
+    (marker lacks `grpo_generator` or differs from GRPO_GENERATOR_VERSION) are regenerated with the current hard
+    generator, because easy problems give zero reward variance and GRPO then learns nothing. SFT files and anything
+    the user edited or supplied are never regenerated.
 
     Synthetic pairs written here are recorded (size+sha256) in posttrain_sources.json, so later runs still report them
     as synthetic; if the user replaces/edits a file the signature differs and the pair counts as user data.
@@ -226,16 +319,43 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
         if f.is_file() and _count_jsonl_rows(f) == 0:
             raise ValueError(f"{f}: 데이터 행이 0개입니다. 비어 있는 파일은 사용할 수 없습니다. 내용을 채우거나 파일을 지워 주세요.")
     marker = _read_synthetic_marker(d)
+    old_gen = _read_grpo_generator(d)
     synthetic: dict[str, bool] = {}
+    verdicts: dict[str, str] = {}
     for kind, names in pairs.items():
         synthetic[kind] = False
         if not present[kind]:
             continue
         cur = {n: _file_sig(d / n) for n in names}
         verdict = _marker_matches(marker.get(kind), names, cur)
+        verdicts[kind] = verdict
         synthetic[kind] = verdict != "no"
         if verdict == "migrate":
             print(f"NOTE: {kind} 마커를 sha256 형식으로 갱신합니다 / migrating old mtime-based marker to sha256 ({kind})", flush=True)
+    unmarked_legacy = False
+    verdict = verdicts.get("grpo")
+    origin: str | None = None
+    if present["grpo"] and (verdict == "migrate" or (verdict == "no" and marker.get("grpo") is None)):
+        # no sha256 proof from the marker: synthetic only if the bytes equal one of our own generators' output
+        origin = _grpo_origin(d, n_examples, seed, allow_current=verdict == "migrate")
+        synthetic["grpo"] = origin is not None
+        unmarked_legacy = origin == "legacy-easy" and verdict == "no"
+    grpo_gen: str | None = old_gen if synthetic["grpo"] else None
+    if origin == "current":
+        grpo_gen = GRPO_GENERATOR_VERSION  # already today's hard data written by this code; just record the version
+    proven = verdict == "match" or origin == "legacy-easy"
+    can_regen = old_gen is None or old_gen in _KNOWN_OLDER_GRPO_GENERATORS
+    if present["grpo"] and proven and old_gen != GRPO_GENERATOR_VERSION:
+        if not can_regen:
+            print(
+                f"NOTE: 알 수 없는 grpo_generator={old_gen!r} (더 새로운 버전?) — GRPO 파일을 그대로 둡니다 / "
+                "unknown (newer?) generator version; keeping existing GRPO files",
+                flush=True,
+            )
+        elif _regenerate_synthetic_grpo(d, n_examples, seed):
+            old_label = "legacy-unmarked-easy" if unmarked_legacy else (old_gen or "legacy")
+            print(f"GRPO_DATA_REGENERATED={GRPO_GENERATOR_VERSION} (old={old_label})", flush=True)
+            grpo_gen = GRPO_GENERATOR_VERSION
     if not present["sft"] and not present["grpo"]:
         write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
     elif not present["sft"]:
@@ -246,14 +366,107 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
     for kind, names in pairs.items():
         if not present[kind]:
             synthetic[kind] = True  # just generated by this call
+            if kind == "grpo":
+                grpo_gen = GRPO_GENERATOR_VERSION
         if synthetic[kind]:
             new_marker[kind] = {n: _file_sig(d / n) for n in names}
-    if new_marker != marker:
-        _write_synthetic_marker(d, new_marker)
+    if new_marker != marker or grpo_gen != old_gen:
+        _write_synthetic_marker(d, new_marker, grpo_gen)
     sft_src = "synthetic" if synthetic["sft"] else "user"
     grpo_src = "synthetic" if synthetic["grpo"] else "user"
     print(f"POSTTRAIN_DATA={sft_src},{grpo_src}", flush=True)
     return d
+
+
+ZERO_STD_THRESHOLD = 0.99
+
+
+class ZeroStdMonitor:
+    """Counts consecutive GRPO log lines where every group's completions got the same reward (no learning signal).
+
+    Pure Python (no transformers): `update(logs)` reads `frac_reward_zero_std` (fallback: `reward_std` == 0) and returns
+    True once `patience` consecutive such logs have been seen. patience <= 0 never stops but still counts.
+    """
+
+    def __init__(self, patience: int = 10, threshold: float = ZERO_STD_THRESHOLD) -> None:
+        self.patience = patience
+        self.threshold = threshold
+        self.n_logged = 0
+        self.n_zero = 0
+        self.consecutive = 0
+        self.stopped = False
+
+    @staticmethod
+    def _num(value: Any) -> float | None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def is_zero_std(self, logs: dict[str, Any]) -> bool | None:
+        """True/False for a GRPO reward log line, None when the line carries no reward-spread information."""
+        frac = self._num(logs.get("frac_reward_zero_std"))
+        if frac is not None:
+            return frac >= self.threshold
+        std = self._num(logs.get("reward_std"))
+        if std is not None:
+            return std == 0.0
+        return None
+
+    def update(self, logs: dict[str, Any] | None) -> bool:
+        """Feed one log dict; True when training should stop now (only returned once)."""
+        if not logs:
+            return False
+        flag = self.is_zero_std(logs)
+        if flag is None:
+            return False
+        self.n_logged += 1
+        if flag:
+            self.n_zero += 1
+            self.consecutive += 1
+        else:
+            self.consecutive = 0
+        if self.patience > 0 and self.consecutive >= self.patience and not self.stopped:
+            self.stopped = True
+            return True
+        return False
+
+    @property
+    def fraction(self) -> float:
+        return self.n_zero / self.n_logged if self.n_logged else 0.0
+
+    def stop_lines(self, global_step: int) -> list[str]:
+        return [
+            (
+                f"GRPO_ZERO_STD_STOP=step {global_step}: {self.consecutive} consecutive logs with all completions "
+                f"scoring the same; GRPO stopped early to save GPU time (window={self.patience} logs)"
+            ),
+            "[경고] GRPO 답이 모두 같은 점수라 학습이 안 되어 조기 종료합니다 — 문제가 너무 쉽거나 보상이 포화됨",
+        ]
+
+    def summary_lines(self) -> list[str]:
+        lines = [
+            f"GRPO_ZERO_STD_FRAC={self.fraction:.4f}",
+            f"GRPO_ZERO_STD_COUNT={self.n_zero}/{self.n_logged}",
+        ]
+        if self.n_logged and self.fraction >= 0.9:
+            lines.append("[경고] 거의 모든 GRPO 스텝에서 보상 분산이 0이었습니다 — 학습 신호가 거의 없습니다")
+        return lines
+
+
+def build_zero_std_callback(monitor: ZeroStdMonitor) -> Any:
+    """Build a transformers.TrainerCallback around `monitor` (transformers is imported lazily, GRPO stage only)."""
+    from transformers import TrainerCallback  # type: ignore[import-not-found]
+
+    class ZeroStdStopCallback(TrainerCallback):  # type: ignore[misc]
+        def on_log(self, args: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            if monitor.update(logs):
+                for line in monitor.stop_lines(int(getattr(state, "global_step", 0))):
+                    print(line, flush=True)
+                control.should_training_stop = True
+            return control
+
+    return ZeroStdStopCallback()
 
 
 def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
@@ -404,6 +617,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sft-steps", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--grpo-steps", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument(
+        "--zero-std-patience",
+        type=int,
+        default=10,
+        help=(
+            "stop GRPO after this many consecutive logs where all completions score the same (default 10; 0 = never stop early). "
+            "With per_device_train_batch_size=1 one log is one prompt group, so keep it well above 5"
+        ),
+    )
     parser.add_argument("--logging-steps", type=int, default=1)
     parser.add_argument("--max-completion-length", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-4)
@@ -419,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", default=False)
     args = parser.parse_args(argv)
+    if args.zero_std_patience < 0:
+        parser.error(f"--zero-std-patience must be >= 0 (got {args.zero_std_patience})")
 
     out_dir = (args.out_dir or (REPO_ROOT / "runs" / "finetune_qwen35")).resolve()
     data_dir = _ensure_posttrain_data(
@@ -586,7 +810,11 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
             ),
         )
+        zero_std = ZeroStdMonitor(patience=args.zero_std_patience)
+        grpo_trainer.add_callback(build_zero_std_callback(zero_std))
         grpo_trainer.train()
+        for line in zero_std.summary_lines():
+            print(line, flush=True)
 
     print(f"[4/4] GGUF({args.quant}) 변환 시작...", flush=True)
     gguf_dir = out_dir / "gguf"

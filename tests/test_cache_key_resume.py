@@ -423,3 +423,46 @@ def test_refusal_and_help_mention_overwrite(tmp_path: Path, monkeypatch, capsys)
     with pytest.raises(SystemExit):
         pc.main(["--help"])
     assert "OVERWRITES" in capsys.readouterr().out.replace("\n", " ").replace("  ", " ")
+
+
+def test_refusal_for_real_setting_change_keeps_revert_option(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    pc, data_dir, ckpt, calls, argv = _main_setup(tmp_path, monkeypatch)
+    assert pc.main([*argv, "--resume"]) == 2
+    err = capsys.readouterr().err
+    assert "revert the changed setting" in err and "older version" not in err
+    assert calls == [] and (data_dir / "train.bin").read_bytes() == b"old" and ckpt.read_bytes() == b"ckpt"
+
+
+@pytest.mark.parametrize("variant", ["bpe_json_missing", "meta_lacks_field dataset", "meta_missing_or_unreadable"])
+def test_refusal_for_old_cache_does_not_tell_user_to_revert(  # type: ignore[no-untyped-def]
+    tmp_path: Path, monkeypatch, capsys, variant: str
+) -> None:
+    pc, data_dir, ckpt, calls, argv = _main_setup(tmp_path, monkeypatch)
+    if variant == "bpe_json_missing":
+        (data_dir / "bpe.json").unlink()
+    elif variant == "meta_lacks_field dataset":
+        (data_dir / "meta.json").write_text(json.dumps({"vocab_size": 512}), encoding="utf-8")
+    else:
+        (data_dir / "meta.json").write_text("{not json", encoding="utf-8")
+    assert pc.main([*argv, "--resume"]) == 2
+    err = capsys.readouterr().err
+    assert variant.split()[0] in err and "nothing was deleted" in err
+    if variant == "meta_missing_or_unreadable":
+        assert "damaged" in err and "손상" in err and "older code version" in err
+    else:
+        assert "older version" in err and "이전 버전" in err
+    assert "revert the changed setting" not in err and "원래대로 되돌린다" not in err
+    assert "nothing was deleted" in err and "--fresh" in err and "OVERWRITES" in err and "drop --resume" in err
+    assert "delete or rename the checkpoint" in err
+    if variant == "meta_lacks_field dataset":
+        assert "'dataset'" in err
+    assert calls == []  # neither prep nor train ran, nothing deleted
+    assert (data_dir / "train.bin").read_bytes() == b"old" and ckpt.read_bytes() == b"ckpt"
+
+
+def test_old_hf_cache_missing_hf_split_message(tmp_path: Path) -> None:
+    pc = _mod("pretrain_colab")
+    assert pc.is_old_cache_reason("meta_lacks_field hf_split") and not pc.is_old_cache_reason("seed meta=1 requested=2")
+    msg = pc.resume_refusal_message("meta_lacks_field hf_split", tmp_path, tmp_path / "m.pt")
+    assert "'hf_split'" in msg and "older version" in msg and "revert the changed setting" not in msg
+    assert "--fresh" in msg and "OVERWRITES" in msg and str(tmp_path / "m.pt") in msg

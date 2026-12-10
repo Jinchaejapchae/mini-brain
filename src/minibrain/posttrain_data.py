@@ -41,7 +41,11 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _HANGUL_RE = re.compile(r"[가-힣]")
 _NUMBER_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
-_UNIT_SUFFIX_RE = re.compile(r"(?:MB|GB|원|개|분|초|%)$", re.IGNORECASE)
+_UNIT_SUFFIX_RE = re.compile(
+    r"(?:MB|GB|원|개|분|초|%|건|명|회|번|시간|샤드|배치|장|토큰|에폭)$", re.IGNORECASE
+)
+_ANSWER_LEAD_RE = re.compile(r"^약\s*")
+_ANSWER_TAIL_RE = re.compile(r"(?:입니다|이다)?[.。]*$")
 _NUM_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
@@ -84,11 +88,12 @@ def extract_tag(text: str, tag: str) -> str | None:
 
 
 def normalize_answer(raw: str) -> str:
-    """Normalize numeric answers (commas, Korean units, trailing .0) or clean text."""
+    """Normalize numeric answers (commas, units, leading '약', trailing 입니다/이다/'.') or clean text."""
     s = re.sub(r"\s+", " ", raw.strip())
     if not s:
         return ""
-    candidate = _UNIT_SUFFIX_RE.sub("", s.replace(",", "").replace(" ", "")).strip()
+    core = _ANSWER_TAIL_RE.sub("", _ANSWER_LEAD_RE.sub("", s, count=1), count=1).strip()
+    candidate = _UNIT_SUFFIX_RE.sub("", core.replace(",", "").replace(" ", "")).strip()
     if _NUM_ONLY_RE.match(candidate):
         val = float(candidate)
         if val.is_integer():
@@ -243,12 +248,295 @@ def _make_reasoning_case(idx: int, rng: random.Random) -> dict[str, Any]:
     }
 
 
-def generate_reasoning_dataset(n_examples: int = 240, seed: int = 42) -> list[dict[str, Any]]:
-    """Generate deterministic verifiable Korean math/unit/logic reasoning records."""
+_HARD_MAX_TRIES = 5000
+REASONING_DIFFICULTIES: tuple[str, ...] = ("easy", "hard")
+GRPO_GENERATOR_VERSION = "reasoning-hard-v1"
+GRPO_SEED_OFFSET = 1000  # GRPO prompts use seed + offset so they never duplicate the SFT synthetic prompts
+
+
+def _signed_pct(p: int) -> str:
+    return f"+{p}%" if p > 0 else f"-{-p}%"
+
+
+def _hard_unit_percent_chain(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Chained unit conversion, percent change, then a fixed adjustment (4 dependent steps)."""
+    for _ in range(_HARD_MAX_TRIES):
+        pct = rng.choice([5, 10, 15, 20, 25, 30, 40, 50])
+        extra = rng.randint(2, 9) * 16
+        if (idx // 8) % 2 == 0:
+            gb = rng.randint(2, 15)
+            mb = gb * 1024
+            if (mb * (100 - pct)) % 100 != 0:
+                continue
+            small = mb * (100 - pct) // 100
+            ans = small + extra
+            prompt = (
+                f"로그 {gb}GB를 MB로 바꾼 뒤 {pct}% 압축해 줄이고, 거기에 색인 {extra}MB를 더하면 "
+                f"총 몇 MB인가요? (1GB=1024MB) 숫자만 답하세요."
+            )
+            think = (
+                f"{gb}GB = {gb} × 1024 = {mb}MB입니다. {pct}% 줄이면 {mb} × {100 - pct} / 100 = {small}MB입니다. "
+                f"색인 {extra}MB를 더하면 {small} + {extra} = {ans}MB입니다."
+            )
+            return "hard_unit_percent_chain", prompt, ans, f"{ans}MB", think
+        minutes = rng.randint(3, 14)
+        sec = rng.randint(5, 55)
+        total = minutes * 60 + sec
+        if (total * (100 + pct)) % 100 != 0:
+            continue
+        grown = total * (100 + pct) // 100
+        ans = grown - extra
+        prompt = (
+            f"학습 로그 {minutes}분 {sec}초를 초로 바꾼 뒤 {pct}% 늘리고, 거기서 대기 시간 {extra}초를 빼면 "
+            f"몇 초인가요? 숫자만 답하세요."
+        )
+        think = (
+            f"{minutes}분 {sec}초 = {minutes} × 60 + {sec} = {total}초입니다. {pct}% 늘리면 {total} × {100 + pct} / 100 = {grown}초입니다. "
+            f"대기 {extra}초를 빼면 {grown} - {extra} = {ans}초입니다."
+        )
+        return "hard_unit_percent_chain", prompt, ans, f"{ans}초", think
+    raise RuntimeError("hard_unit_percent_chain: no integral parameters found")
+
+
+def _hard_compound_percent(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Compound percent changes over 3-4 periods with integer-exact intermediate values."""
+    n_periods = 3 + (idx // 8) % 2
+    labels = ["첫째 달", "둘째 달", "셋째 달", "넷째 달"][:n_periods]
+    for _ in range(_HARD_MAX_TRIES):
+        start = rng.randrange(1000, 20001, 100)
+        pcts = [rng.choice([-50, -25, -20, -10, 10, 20, 25, 50]) for _ in range(n_periods)]
+        vals = [start]
+        ok = True
+        for p in pcts:
+            nxt_num = vals[-1] * (100 + p)
+            if nxt_num % 100 != 0:
+                ok = False
+                break
+            vals.append(nxt_num // 100)
+        if not ok or vals[-1] < 1:
+            continue
+        changes = ", ".join(f"{lab} {_signed_pct(p)}" for lab, p in zip(labels, pcts))
+        prompt = (
+            f"월 방문자가 {start}명이었습니다. {changes}로 매달 직전 달 기준으로 변했다면 "
+            f"마지막 달 방문자는 몇 명인가요? 숫자만 답하세요."
+        )
+        steps = " ".join(
+            f"{lab}: {vals[i]} × {100 + p} / 100 = {vals[i + 1]}."
+            for i, (lab, p) in enumerate(zip(labels, pcts))
+        )
+        think = f"직전 달 기준으로 차례로 계산합니다. {steps}"
+        return "hard_compound_percent", prompt, vals[-1], f"{vals[-1]}", think
+    raise RuntimeError("hard_compound_percent: no integral parameters found")
+
+
+def _hard_distractor_total(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Throughput with a throttled phase; the prompt also holds numbers that must be ignored."""
+    for _ in range(_HARD_MAX_TRIES):
+        rate = rng.randrange(40, 400, 10)
+        h1 = rng.randint(2, 8)
+        h2 = rng.randint(2, 6)
+        pct = rng.choice([10, 20, 25, 30, 40, 50])
+        slow = rate * (100 - pct)
+        if slow % 100 != 0:
+            continue
+        slow //= 100
+        first = rate * h1
+        second = slow * h2
+        ans = first + second
+        staff = rng.randint(3, 40)
+        temp = rng.randint(18, 30)
+        prompt = (
+            f"서버는 시간당 {rate}건을 처리합니다. 서버실 온도는 {temp}도이고 담당 직원은 {staff}명입니다. "
+            f"처음 {h1}시간은 정상 속도였고, 이후 {h2}시간은 처리량이 {pct}% 줄었습니다. "
+            f"이 {h1 + h2}시간 동안 처리한 총 건수는 몇 건인가요?"
+        )
+        think = (
+            f"온도와 직원 수는 계산과 무관합니다. 정상 구간은 {rate} × {h1} = {first}건입니다. "
+            f"느려진 속도는 {rate} × {100 - pct} / 100 = {slow}건/시간이므로 {slow} × {h2} = {second}건입니다. "
+            f"합계는 {first} + {second} = {ans}건입니다."
+        )
+        return "hard_distractor_total", prompt, ans, f"{ans}", think
+    raise RuntimeError("hard_distractor_total: no integral parameters found")
+
+
+def _hard_stage_time(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Three-stage pipeline time summed in seconds (multi-stage products plus a minutes-to-seconds conversion)."""
+    shards = rng.randint(3, 12)
+    shard_sec = rng.randint(4, 25)
+    epochs = rng.randint(2, 5)
+    batches = rng.randint(5, 16)
+    batch_sec = rng.randint(2, 9)
+    eval_min = rng.randint(1, 6)
+    prep = shards * shard_sec
+    train = epochs * batches * batch_sec
+    ev = eval_min * 60
+    ans = prep + train + ev
+    prompt = (
+        f"파이프라인은 세 단계입니다. 전처리는 샤드 {shards}개를 샤드당 {shard_sec}초로 처리하고, "
+        f"학습은 {epochs}에폭 동안 에폭마다 {batches}배치를 배치당 {batch_sec}초로 돌리며, "
+        f"평가는 {eval_min}분 걸립니다. 전체 소요 시간은 몇 초인가요?"
+    )
+    think = (
+        f"전처리는 {shards} × {shard_sec} = {prep}초입니다. "
+        f"학습은 {epochs} × {batches} × {batch_sec} = {train}초입니다. "
+        f"평가는 {eval_min} × 60 = {ev}초입니다. 합계는 {prep} + {train} + {ev} = {ans}초입니다."
+    )
+    return "hard_stage_time", prompt, ans, f"{ans}초", think
+
+
+def _hard_ceil_batches(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Ceil division (batches needed for the leftover too) followed by time and a fixed warmup."""
+    batch = rng.choice([16, 24, 32, 48, 64, 96, 128])
+    exact = rng.random() < 0.3  # sometimes no leftover batch, so "+1" is not always right
+    n = rng.randint(5, 60) * batch + (0 if exact else rng.randint(1, batch - 1))
+    sec = rng.randint(2, 9)
+    warm = rng.randint(2, 12) * 5
+    full, rem = divmod(n, batch)
+    batches = full + (1 if rem else 0)
+    batch_think = (
+        f"{n} ÷ {batch}는 몫 {full}, 나머지 {rem}이므로 남는 샘플용 배치 1개가 더 필요해 배치는 {batches}개입니다. "
+        if rem
+        else f"{n} ÷ {batch}는 몫 {full}, 나머지 0이므로 추가 배치 없이 배치는 {batches}개입니다. "
+    )
+    ans = batches * sec + warm
+    prompt = (
+        f"샘플 {n}개를 배치 크기 {batch}개씩 나누어 처리합니다. 남는 샘플이 있으면 별도 배치 1개로 처리하며, "
+        f"배치마다 {sec}초가 걸리고 시작 전 준비에 {warm}초가 듭니다. 총 소요 시간은 몇 초인가요?"
+    )
+    think = (
+        batch_think
+        + f"처리 시간은 {batches} × {sec} = {batches * sec}초이고 준비 {warm}초를 더하면 {ans}초입니다."
+    )
+    return "hard_ceil_batches", prompt, ans, f"{ans}초", think
+
+
+def _hard_remainder_pack(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Divmod packing: full boxes at one price, the remainder sold loose at another."""
+    per_box = rng.randint(6, 24)
+    n = rng.randint(8, 40) * per_box + rng.randint(1, per_box - 1)
+    box_price = rng.randint(5, 40) * 100
+    loose_price = rng.randint(2, 12) * 100
+    boxes, rem = divmod(n, per_box)
+    box_sum = boxes * box_price
+    loose_sum = rem * loose_price
+    ans = box_sum + loose_sum
+    prompt = (
+        f"제품 {n}개를 상자당 {per_box}개씩 담아 가득 찬 상자만 상자 단위로 팝니다. 상자 하나는 {box_price}원이고, "
+        f"남은 낱개는 개당 {loose_price}원에 팝니다. 전부 팔면 총 매출은 몇 원인가요?"
+    )
+    think = (
+        f"{n} ÷ {per_box}는 몫 {boxes}, 나머지 {rem}이므로 상자 {boxes}개와 낱개 {rem}개입니다. "
+        f"상자 매출은 {boxes} × {box_price} = {box_sum}원, 낱개 매출은 {rem} × {loose_price} = {loose_sum}원입니다. "
+        f"합계는 {ans}원입니다."
+    )
+    return "hard_remainder_pack", prompt, ans, f"{ans}원", think
+
+
+def _hard_filter_shards(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Throughput x time, percent kept after filtering, then ceil division into shards."""
+    want_exact = rng.random() < 0.3  # sometimes the last shard is exactly full, so "+1" is not always right
+    for _ in range(_HARD_MAX_TRIES):
+        rate = rng.randrange(50, 500, 10)
+        minutes = rng.randint(2, 20)
+        keep = rng.choice([20, 25, 40, 50, 60, 75, 80])
+        total = rate * minutes * 60
+        if (total * keep) % 100 != 0:
+            continue
+        kept = total * keep // 100
+        shard = rng.choice([1000, 1200, 2000, 2500, 4000, 5000])
+        full, rem = divmod(kept, shard)
+        if (rem == 0) != want_exact or not 3 <= full <= 80:
+            continue
+        ans = full + (1 if rem else 0)
+        prompt = (
+            f"크롤러가 초당 {rate}개 문서를 {minutes}분 동안 모았고, 품질 필터를 통과한 문서는 {keep}%입니다. "
+            f"통과한 문서를 샤드당 최대 {shard}개씩 담을 때 필요한 샤드는 몇 개인가요?"
+        )
+        think = (
+            f"{minutes}분 = {minutes * 60}초이므로 모은 문서는 {rate} × {minutes * 60} = {total}개입니다. "
+            f"{keep}%가 남으면 {total} × {keep} / 100 = {kept}개입니다. "
+            + (
+                f"{kept} ÷ {shard}는 몫 {full}, 나머지 {rem}이므로 샤드는 {full} + 1 = {ans}개입니다."
+                if rem
+                else f"{kept} ÷ {shard}는 몫 {full}, 나머지 0이므로 샤드는 {ans}개입니다."
+            )
+        )
+        return "hard_filter_shards", prompt, ans, f"{ans}개", think
+    raise RuntimeError("hard_filter_shards: no integral parameters found")
+
+
+def _hard_discount_chain(idx: int, rng: random.Random) -> tuple[str, str, int, str, str]:
+    """Unit price x quantity, percent discount, fixed coupon, fixed shipping (5 dependent steps)."""
+    for _ in range(_HARD_MAX_TRIES):
+        price = rng.randint(8, 60) * 100
+        qty = rng.randint(3, 15)
+        pct = rng.choice([10, 15, 20, 25, 30])
+        gross = price * qty
+        if (gross * (100 - pct)) % 100 != 0:
+            continue
+        disc = gross * (100 - pct) // 100
+        coupon = rng.randint(1, 5) * 1000
+        ship = rng.randint(1, 4) * 500
+        if disc <= coupon:
+            continue
+        ans = disc - coupon + ship
+        reviews = rng.randint(40, 900)
+        prompt = (
+            f"개당 {price}원인 부품 {qty}개를 샀습니다. 전체 금액에서 {pct}% 할인을 받고, 이어서 {coupon}원 쿠폰을 쓰고, "
+            f"배송비 {ship}원을 냈습니다. (후기는 {reviews}개 달려 있습니다.) 최종 결제 금액은 몇 원인가요?"
+        )
+        think = (
+            f"후기 수는 계산과 무관합니다. 정가는 {price} × {qty} = {gross}원입니다. "
+            f"{pct}% 할인 후 {gross} × {100 - pct} / 100 = {disc}원입니다. "
+            f"쿠폰 {coupon}원을 빼면 {disc - coupon}원이고, 배송비 {ship}원을 더하면 {ans}원입니다."
+        )
+        return "hard_discount_chain", prompt, ans, f"{ans}원", think
+    raise RuntimeError("hard_discount_chain: no integral parameters found")
+
+
+_HARD_BUILDERS = (
+    _hard_unit_percent_chain,
+    _hard_compound_percent,
+    _hard_distractor_total,
+    _hard_stage_time,
+    _hard_ceil_batches,
+    _hard_remainder_pack,
+    _hard_filter_shards,
+    _hard_discount_chain,
+)
+
+
+def _make_hard_reasoning_case(idx: int, rng: random.Random) -> dict[str, Any]:
+    """Multi-step (3-5 dependent steps) problem with one exact integer gold answer; response is gold-correct."""
+    task_type, prompt, ans_val, ans_text, think = _HARD_BUILDERS[idx % len(_HARD_BUILDERS)](idx, rng)
+    response = f"<think>{think}</think>\n<answer>{ans_text}</answer>"
+    msg_doc = format_chat_example(prompt, response, DEFAULT_SYSTEM_PROMPT)
+    return {
+        "id": f"reason-hard-{idx:04d}",
+        "task_type": task_type,
+        "system": DEFAULT_SYSTEM_PROMPT,
+        "prompt": prompt,
+        "response": response,
+        "answer": str(ans_val),
+        "messages": msg_doc["messages"],
+    }
+
+
+def generate_reasoning_dataset(
+    n_examples: int = 240, seed: int = 42, difficulty: str = "easy"
+) -> list[dict[str, Any]]:
+    """Generate deterministic verifiable Korean math/unit/logic reasoning records.
+
+    difficulty="easy" is the original 2-step set (also used for SFT); "hard" is 3-5 step problems with distractors,
+    compound percents and ceil/remainder logic, so a strong model does not saturate every GRPO group.
+    """
     if n_examples < 1:
         raise ValueError(f"n_examples must be >= 1, got {n_examples}")
+    if difficulty not in REASONING_DIFFICULTIES:
+        raise ValueError(f"difficulty must be one of {REASONING_DIFFICULTIES}, got {difficulty!r}")
     rng = random.Random(seed)
-    return [_make_reasoning_case(i, rng) for i in range(n_examples)]
+    make = _make_hard_reasoning_case if difficulty == "hard" else _make_reasoning_case
+    return [make(i, rng) for i in range(n_examples)]
 
 
 def _split_records(
@@ -285,16 +573,24 @@ def write_grpo_jsonl(
     n_examples: int = 240,
     val_ratio: float = 0.15,
     seed: int = 42,
+    difficulty: str = "hard",
+    seed_offset: int = GRPO_SEED_OFFSET,
 ) -> dict[str, Any]:
-    """Write only the synthetic GRPO files (grpo_train.jsonl/grpo_valid.jsonl); never touches train/valid."""
+    """Write only the synthetic GRPO files (grpo_train.jsonl/grpo_valid.jsonl); never touches train/valid.
+
+    Prompts come from seed + seed_offset (GRPO_SEED_OFFSET) so they do not duplicate the SFT synthetic prompts;
+    seed_offset=0 with difficulty="easy" reproduces the pre-marker legacy GRPO files byte for byte.
+    """
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
-    train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
+    grpo_seed = seed + seed_offset
+    records = generate_reasoning_dataset(n_examples=n_examples, seed=grpo_seed, difficulty=difficulty)
+    train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=grpo_seed)
     _write_grpo_files(out, train_recs, val_recs)
     return {
         "out_dir": out,
         "mode": "grpo-only",
+        "difficulty": difficulty,
         "total_examples": len(records),
         "train_examples": len(train_recs),
         "valid_examples": len(val_recs),
@@ -327,19 +623,22 @@ def write_posttrain_jsonl(
     n_examples: int = 240,
     val_ratio: float = 0.15,
     seed: int = 42,
+    grpo_difficulty: str = "hard",
 ) -> dict[str, Any]:
-    """Write SFT (train.jsonl/valid.jsonl) and GRPO (grpo_train.jsonl/grpo_valid.jsonl)."""
+    """Write SFT (train.jsonl/valid.jsonl, easy) and GRPO (grpo_train.jsonl/grpo_valid.jsonl, hard by default)."""
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
     train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
-
     _write_sft_files(out, train_recs, val_recs)
-    _write_grpo_files(out, train_recs, val_recs)
+    write_grpo_jsonl(
+        out, n_examples=n_examples, val_ratio=val_ratio, seed=seed, difficulty=grpo_difficulty
+    )
 
     return {
         "out_dir": out,
         "mode": "reasoning",
+        "grpo_difficulty": grpo_difficulty,
         "total_examples": len(records),
         "train_examples": len(train_recs),
         "valid_examples": len(val_recs),
@@ -467,6 +766,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-examples", type=int, default=500)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--grpo-difficulty",
+        default="hard",
+        choices=list(REASONING_DIFFICULTIES),
+        help="GRPO prompt difficulty in --mode reasoning (SFT data is always easy); hard avoids zero reward variance",
+    )
     args = parser.parse_args(argv)
 
     if args.mode == "local-md":
@@ -488,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             n_examples=args.n_examples,
             val_ratio=args.val_ratio,
             seed=args.seed,
+            grpo_difficulty=args.grpo_difficulty,
         )
 
     print(f"POSTTRAIN_DIR={info['out_dir']}")
