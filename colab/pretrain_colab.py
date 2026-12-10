@@ -18,6 +18,7 @@ if str(SRC_DIR) not in sys.path:
 
 from minibrain.config import PRESETS
 from minibrain.data_prep import corpus_identity  # noqa: E402
+from minibrain.safeio import sweep_stale_builds  # noqa: E402
 
 
 def detect_gpu_profile() -> dict[str, Any]:
@@ -226,6 +227,13 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         train_cmd.extend(["--dropout", str(args.dropout)])
     if args.weight_decay != 0.01:
         train_cmd.extend(["--weight-decay", str(args.weight_decay)])
+    # stability flags: forwarded only when non-default (getattr: callers may build their own Namespace)
+    if getattr(args, "early_stop_evals", 0) > 0:
+        train_cmd.extend(["--early-stop-evals", str(args.early_stop_evals)])
+    if getattr(args, "early_stop_min_delta", 0.002) != 0.002:
+        train_cmd.extend(["--early-stop-min-delta", str(args.early_stop_min_delta)])
+    if getattr(args, "max_nonfinite_skips", 20) != 20:
+        train_cmd.extend(["--max-nonfinite-skips", str(args.max_nonfinite_skips)])
     compile_mode = getattr(args, "compile_mode", "default")  # getattr: callers may build their own Namespace
     if rec["use_compile"] or args.compile:
         train_cmd.append("--compile")
@@ -381,6 +389,7 @@ def clear_cache_files(data_dir: Path) -> None:
             (data_dir / name).unlink()
         except FileNotFoundError:
             pass
+    sweep_stale_builds(data_dir, force=True)  # temp `.build-<pid>` dirs of killed data_prep runs (exact name pattern only)
 
 
 def best_checkpoint_path(ckpt: Path) -> Path:
@@ -441,6 +450,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--max-val-tokens", type=int, default=8192)
+    parser.add_argument(
+        "--early-stop-evals",
+        type=int,
+        default=0,
+        help="Stop after this many consecutive evals without a val-BPB gain > --early-stop-min-delta over the reference (0 = off; needs --eval-every > 0)",
+    )
+    parser.add_argument("--early-stop-min-delta", type=float, default=0.002, help="Minimum val-BPB gain that counts as improvement")
+    parser.add_argument(
+        "--max-nonfinite-skips",
+        type=int,
+        default=20,
+        help="Stop (non-zero exit, last good checkpoint kept) after this many consecutive steps with a NaN/inf loss or gradient (<= 0 behaves like 1)",
+    )
     parser.add_argument("--drive-dir", type=Path, default=None, help="Optional Google Drive persistence directory")
     parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument(

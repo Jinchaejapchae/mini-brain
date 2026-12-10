@@ -193,4 +193,4 @@ def test_notebook_cell2_flags() -> None:
     nb = json.loads((REPO_ROOT / "colab" / "MiniBrain_Step5_Colab.ipynb").read_text(encoding="utf-8"))
     src = "".join(nb["cells"][2]["source"])
     assert '"--bpe-sample-bytes", "8388608"' in src
-    assert '"--max-val-tokens", "65536"' in src
+    assert '"--max-val-tokens", "131072"' in src

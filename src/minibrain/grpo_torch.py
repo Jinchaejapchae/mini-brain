@@ -15,6 +15,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from . import mem_plan
 from .bpe import ByteBPETokenizer
 from .config import PRESETS, ModelConfig, build_config
 from .model_torch import ModernGPT
@@ -25,7 +26,8 @@ from .posttrain_data import (
     generate_reasoning_dataset,
     score_reasoning_response,
 )
-from .train_torch import resolve_device, save_torch_checkpoint
+from .safeio import CheckpointDiskError, exit_for_disk_error
+from .train_torch import resolve_device, save_final_checkpoint, save_torch_checkpoint
 
 
 def compute_group_advantages(rewards: list[float], eps: float = 1e-6) -> list[float]:
@@ -158,6 +160,131 @@ def _decode_completion(tok: ByteBPETokenizer, token_ids: list[int], eos_id: int)
     return tok.decode(clean)
 
 
+class _OomState:
+    """Shared retry state of one GRPO run: current rollouts-per-forward chunk and the number of OOM retries used."""
+
+    def __init__(self, chunk: int, group: int) -> None:
+        self.chunk = chunk
+        self.group = group
+        self.retries = 0
+
+    def on_oom(self, exc: BaseException, optimizer: torch.optim.Optimizer) -> None:
+        """Halve the chunk (or raise `exc` when that is impossible / the retry limit is hit)."""
+        self.retries += 1
+        if self.chunk <= 1 or self.retries > mem_plan.MAX_OOM_RETRIES:
+            print(mem_plan.oom_giveup_message("grpo"), file=sys.stderr, flush=True)
+            raise exc
+        new_chunk = next(d for d in [*mem_plan._divisors_desc(self.group), 1] if d < self.chunk)
+        print(
+            mem_plan.oom_retry_message(
+                "grpo", self.chunk, new_chunk, self.group // self.chunk, self.group // new_chunk, self.retries, mem_plan.MAX_OOM_RETRIES
+            ),
+            flush=True,
+        )
+        self.chunk = new_chunk
+        optimizer.zero_grad(set_to_none=True)
+        mem_plan.release_memory()
+
+
+def _grpo_update(
+    model: ModernGPT,
+    ref_model: ModernGPT,
+    optimizer: torch.optim.Optimizer,
+    cfg: ModelConfig,
+    full_ids: torch.Tensor,
+    comp_mask: torch.Tensor,
+    adv: torch.Tensor,
+    prompt_len: int,
+    chunk: int | _OomState,
+    ppo_epochs: int,
+    clip_eps: float,
+    kl_coef: float,
+) -> tuple[float, float]:
+    """Old/ref log-probs + PPO epochs for one rollout group. chunk >= group size is the plain full-group path; a smaller
+    chunk processes `chunk` rollouts at a time (loss terms are sums over rollouts with a shared denominator, so the
+    accumulated gradient equals the full-group gradient) to cut peak memory.
+
+    Out-of-memory handling (when `chunk` is an _OomState): logp_old/logp_ref are computed once; each PPO epoch is retried
+    on its own with a smaller chunk. An epoch is only retried if it failed BEFORE its optimizer.step (forward/backward),
+    so no step is ever applied twice and logp_old always belongs to the policy the epoch started from."""
+    group = full_ids.size(0)
+    state = chunk if isinstance(chunk, _OomState) else _OomState(chunk, group)
+    last_step_kl = 0.0
+    last_step_loss = 0.0
+    mask_denom = comp_mask.sum().clamp_min(1.0)
+
+    def spans_for(c: int) -> list[tuple[int, int]]:
+        return [(i, min(i + c, group)) for i in range(0, group, c)]
+
+    while True:  # old/ref log-probs: no_grad, no state change, safe to redo with a smaller chunk
+        try:
+            with torch.no_grad():
+                if state.chunk >= group:
+                    logp_old = _completion_token_logprobs(model, full_ids, prompt_len)
+                    logp_ref = _completion_token_logprobs(ref_model, full_ids, prompt_len)
+                else:
+                    sp = spans_for(state.chunk)
+                    logp_old = torch.cat([_completion_token_logprobs(model, full_ids[a:b], prompt_len) for a, b in sp], dim=0)
+                    logp_ref = torch.cat([_completion_token_logprobs(ref_model, full_ids[a:b], prompt_len) for a, b in sp], dim=0)
+            break
+        except Exception as exc:  # noqa: BLE001 - only OOM is handled
+            if not mem_plan.is_oom_error(exc):
+                raise
+            err: BaseException = exc
+        state.on_oom(err, optimizer)  # raises when it cannot shrink further
+        del err
+
+    model.train()
+    for _ in range(max(1, ppo_epochs)):
+        while True:  # one PPO epoch: forward + backward may be redone; the optimizer step below runs exactly once
+            try:
+                optimizer.zero_grad(set_to_none=True)
+                if state.chunk >= group:
+                    logp_new = _completion_token_logprobs(model, full_ids, prompt_len)
+                    ratio = torch.exp(torch.clamp(logp_new - logp_old, -10.0, 10.0))
+                    surr1 = ratio * adv
+                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+                    pg_obj = torch.minimum(surr1, surr2)
+                    kl = schulman_kl_penalty(logp_new, logp_ref)
+                    per_tok_loss = -(pg_obj - kl_coef * kl)
+                    loss = (per_tok_loss * comp_mask).sum() / mask_denom
+                    if model.last_aux_loss is not None:
+                        loss = loss + cfg.moe_aux_coef * model.last_aux_loss
+                    loss.backward()
+                    epoch_kl = float(((kl.detach() * comp_mask).sum() / mask_denom).item())
+                    epoch_loss = float(loss.detach().item())
+                else:
+                    kl_sum = 0.0
+                    loss_sum = 0.0
+                    for a, b in spans_for(state.chunk):
+                        logp_new = _completion_token_logprobs(model, full_ids[a:b], prompt_len)
+                        ratio = torch.exp(torch.clamp(logp_new - logp_old[a:b], -10.0, 10.0))
+                        surr1 = ratio * adv[a:b]
+                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv[a:b]
+                        pg_obj = torch.minimum(surr1, surr2)
+                        kl = schulman_kl_penalty(logp_new, logp_ref[a:b])
+                        per_tok_loss = -(pg_obj - kl_coef * kl)
+                        loss = (per_tok_loss * comp_mask[a:b]).sum() / mask_denom
+                        if model.last_aux_loss is not None:
+                            loss = loss + cfg.moe_aux_coef * model.last_aux_loss * ((b - a) / float(group))
+                        loss.backward()
+                        kl_sum += float(((kl.detach() * comp_mask[a:b]).sum() / mask_denom).item())
+                        loss_sum += float(loss.detach().item())
+                    epoch_kl, epoch_loss = kl_sum, loss_sum
+                break
+            except Exception as exc:  # noqa: BLE001 - only OOM is handled
+                if not mem_plan.is_oom_error(exc):
+                    raise
+                err = exc
+            logp_new = ratio = surr1 = surr2 = pg_obj = kl = per_tok_loss = loss = None  # drop the failed attempt's graph
+            state.on_oom(err, optimizer)
+            del err
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()  # exactly once per epoch
+        last_step_kl, last_step_loss = epoch_kl, epoch_loss
+    return last_step_kl, last_step_loss
+
+
 def run_grpo_torch(
     load_path: Path | None = None,
     preset: str = "micro",
@@ -177,6 +304,7 @@ def run_grpo_torch(
     seed: int = 42,
     save_path: Path | None = None,
     verbose: bool = False,
+    skip_memory_check: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -184,7 +312,7 @@ def run_grpo_torch(
     records = load_grpo_records(grpo_data=grpo_data, n_examples=n_examples, seed=seed)
 
     if load_path is not None:
-        ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        ckpt = torch.load(load_path.resolve(), map_location="cpu", weights_only=True)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
         if cfg.dropout > 0.0:
@@ -194,6 +322,7 @@ def run_grpo_torch(
             cfg.dropout = 0.0
         model = ModernGPT(cfg).to(device)
         model.load_state_dict(ckpt["weights"])
+        del ckpt  # restored: do not keep a second copy of the weights (and optimizer state) alive
     else:
         corpus = "\n".join(
             format_chat_prompt(r["prompt"], r["system"]) + r.get("response", "") + CHATML_END
@@ -211,6 +340,24 @@ def run_grpo_torch(
             flush=True,
         )
 
+    chunk = group_size  # rollouts per forward/backward in the PPO update; == group_size normally (unchanged path)
+    if device.type in ("cpu", "mps"):
+        # pre-flight: the frozen reference model is a full extra copy of the weights (extra_param_copies=1)
+        plan = mem_plan.plan_batch(
+            cfg,
+            param_count,
+            group_size,
+            1,
+            0,
+            held_bytes=4 * param_count,
+            extra_param_copies=1,
+            preset=None if load_path is not None else preset,
+            stage="grpo",
+            skip=skip_memory_check,
+        )
+        if plan.changed:
+            print(plan.note, flush=True)
+            chunk = plan.batch
     ref_model = copy.deepcopy(model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -221,6 +368,7 @@ def run_grpo_torch(
     kl_history: list[float] = []
     loss_history: list[float] = []
     zero_std_groups = 0
+    oom_state = _OomState(chunk, group_size)  # chunk shrinks (and stays small) only after a real OOM
     t0 = time.monotonic()
 
     for step_idx in range(steps):
@@ -255,33 +403,10 @@ def run_grpo_torch(
             device=device,
         ).unsqueeze(1)
 
-        with torch.no_grad():
-            logp_old = _completion_token_logprobs(model, full_ids, prompt_len)
-            logp_ref = _completion_token_logprobs(ref_model, full_ids, prompt_len)
-
-        model.train()
-        last_step_kl = 0.0
-        last_step_loss = 0.0
-        mask_denom = comp_mask.sum().clamp_min(1.0)
-        for _ in range(max(1, ppo_epochs)):
-            logp_new = _completion_token_logprobs(model, full_ids, prompt_len)
-            ratio = torch.exp(torch.clamp(logp_new - logp_old, -10.0, 10.0))
-            surr1 = ratio * adv
-            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-            pg_obj = torch.minimum(surr1, surr2)
-            kl = schulman_kl_penalty(logp_new, logp_ref)
-            per_tok_loss = -(pg_obj - kl_coef * kl)
-            loss = (per_tok_loss * comp_mask).sum() / mask_denom
-            if model.last_aux_loss is not None:
-                loss = loss + cfg.moe_aux_coef * model.last_aux_loss
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-
-            last_step_kl = float(((kl.detach() * comp_mask).sum() / mask_denom).item())
-            last_step_loss = float(loss.detach().item())
+        last_step_kl, last_step_loss = _grpo_update(
+            model, ref_model, optimizer, cfg, full_ids, comp_mask, adv, prompt_len,
+            chunk=oom_state, ppo_epochs=ppo_epochs, clip_eps=clip_eps, kl_coef=kl_coef,
+        )
 
         kl_history.append(last_step_kl)
         loss_history.append(last_step_loss)
@@ -300,13 +425,8 @@ def run_grpo_torch(
 
     saved_path: Path | None = None
     if save_path is not None:
-        saved_path = save_torch_checkpoint(
-            save_path,
-            cfg,
-            tok,
-            model,
-            optimizer=optimizer,
-            train_state={"stage": "grpo", "steps": steps, "mean_kl": mean_kl},
+        saved_path, _ = save_final_checkpoint(
+            save_path, cfg, tok, model, optimizer, {"stage": "grpo", "steps": steps, "mean_kl": mean_kl}
         )
 
     return {
@@ -346,8 +466,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save", type=Path, default=None)
+    parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
     args = parser.parse_args(argv)
+    try:
+        return _main_run(args)
+    except mem_plan.MemoryPlanError as err:
+        mem_plan.fail_exit(err.message, err.exit_code)
+    except CheckpointDiskError as err:
+        exit_for_disk_error(err)
+    return 1  # pragma: no cover
 
+
+def _main_run(args: argparse.Namespace) -> int:
     res = run_grpo_torch(
         load_path=args.load,
         preset=args.preset,
@@ -367,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         save_path=args.save,
         verbose=True,
+        skip_memory_check=args.skip_memory_check,
     )
 
     print(f"STEPS_RUN={res['steps_run']}")

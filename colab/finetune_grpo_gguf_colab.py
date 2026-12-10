@@ -178,14 +178,15 @@ def _read_grpo_generator(d: Path) -> str | None:
 
 def _write_synthetic_marker(
     d: Path, marker: dict[str, dict[str, Any]], grpo_generator: str | None = None
-) -> None:
-    """Atomic (tmp file in the same dir + os.replace); a read-only dir only produces a WARNING, never a crash."""
+) -> bool:
+    """Atomic (tmp file in the same dir + os.replace); a read-only dir only produces a WARNING, never a crash.
+    Returns True when the marker is in its intended state on disk."""
     f = d / SYNTHETIC_MARKER
     tmp: Path | None = None
     try:
         if not marker:
             f.unlink(missing_ok=True)
-            return
+            return True
         fd, tmp_name = tempfile.mkstemp(dir=d, prefix="posttrain_sources.", suffix=".tmp")
         tmp = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -194,6 +195,7 @@ def _write_synthetic_marker(
                 doc["grpo_generator"] = grpo_generator
             fh.write(json.dumps(doc, indent=2, sort_keys=True))
         os.replace(tmp, f)
+        return True
     except OSError as exc:
         print(
             f"WARNING: {f} 를 갱신하지 못했습니다(읽기 전용?) / could not update synthetic-data marker: {exc}",
@@ -204,6 +206,7 @@ def _write_synthetic_marker(
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+        return False
 
 
 def _marker_matches(entry: Any, names: tuple[str, ...], cur: dict[str, dict[str, Any]]) -> str:
@@ -221,18 +224,73 @@ def _marker_matches(entry: Any, names: tuple[str, ...], cur: dict[str, dict[str,
 _KNOWN_OLDER_GRPO_GENERATORS: frozenset[str] = frozenset()  # besides "missing" (legacy); add names when v2 ships
 
 
+_REGEN_TMP_PREFIX = ".grpo_regen."
+_REGEN_JOURNAL = ".grpo_regen.journal.json"  # file (the temp-dir sweep only removes directories)
+_REGEN_JOURNAL_TMP = ".grpo_regen.journal.json.tmp"
+
+
+def _sha_or_none(path: Path) -> str | None:
+    try:
+        return str(_file_sig(path)["sha256"]) if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _write_regen_journal(d: Path, doc: dict[str, Any]) -> None:
+    """Atomic and durable: temp file + fsync + os.replace. Written before the first rename of a regeneration."""
+    tmp = d / _REGEN_JOURNAL_TMP
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(doc, fh, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, d / _REGEN_JOURNAL)
+
+
+def _read_regen_journal(d: Path, name: str = _REGEN_JOURNAL) -> dict[str, Any] | None:
+    try:
+        doc = json.loads((d / name).read_text(encoding="utf-8"))
+        files = doc["files"]
+        for n in _PAIR_FILES["grpo"]:
+            if not (isinstance(files[n]["old"], str) and isinstance(files[n]["new"], str)):
+                return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _refresh_grpo_marker(d: Path, generator: str | None) -> bool:
+    """Record the current GRPO pair as synthetic (keeps the SFT entry). Only called when the journal proves the pair."""
+    marker = _read_synthetic_marker(d)
+    marker["grpo"] = {n: _file_sig(d / n) for n in _PAIR_FILES["grpo"]}
+    return _write_synthetic_marker(d, marker, generator)
+
+
 def _regenerate_synthetic_grpo(d: Path, n_examples: int, seed: int) -> bool:
     """Replace the synthetic GRPO pair with the current generator's output, all or nothing (best effort).
 
-    Old files are first moved to backups in the same dir; if anything fails both are restored and False is returned
-    (the old pair is then still in place). Backups and temp files are removed on every path.
+    A journal (`.grpo_regen.journal.json`: old/new sha256 per file) is written before the first rename and stays until
+    the caller (`_ensure_posttrain_data`) has refreshed the synthetic marker and deletes it. Old files are first moved to backups in the
+    same dir; if anything fails both are restored and False is returned (the old pair is then still in place).
     """
     tmp_dir: Path | None = None
     backups: dict[str, Path] = {}
     ok = False
     try:
-        tmp_dir = Path(tempfile.mkdtemp(dir=d, prefix=".grpo_regen."))
+        tmp_dir = Path(tempfile.mkdtemp(dir=d, prefix=_REGEN_TMP_PREFIX))
         write_grpo_jsonl(out_dir=tmp_dir, n_examples=n_examples, seed=seed)
+        # journal first: after a kill, recovery decides from these hashes alone (never from the next run's arguments)
+        _write_regen_journal(
+            d,
+            {
+                "version": 1,
+                "generator": GRPO_GENERATOR_VERSION,
+                "n_examples": n_examples,
+                "seed": seed,
+                "files": {
+                    n: {"old": _sha_or_none(d / n), "new": _sha_or_none(tmp_dir / n)} for n in _PAIR_FILES["grpo"]
+                },
+            },
+        )
         for name in _PAIR_FILES["grpo"]:
             bak = d / f"{name}.regen-bak"
             os.replace(d / name, bak)
@@ -242,11 +300,15 @@ def _regenerate_synthetic_grpo(d: Path, n_examples: int, seed: int) -> bool:
         ok = True
         return True
     except OSError as exc:
+        rolled_back = True
         for name, bak in backups.items():
             try:
                 os.replace(bak, d / name)
             except OSError:
-                pass
+                rolled_back = False
+        if rolled_back:  # the old pair is back in place: nothing left to recover from
+            (d / _REGEN_JOURNAL).unlink(missing_ok=True)
+        (d / _REGEN_JOURNAL_TMP).unlink(missing_ok=True)
         print(
             f"WARNING: GRPO 데이터를 새로 만들지 못했습니다(읽기 전용?) / could not regenerate synthetic GRPO data: {exc}",
             flush=True,
@@ -290,6 +352,213 @@ def _grpo_origin(d: Path, n_examples: int, seed: int, allow_current: bool) -> st
     return None
 
 
+def _recover_with_journal(d: Path, journal: dict[str, Any]) -> list[str]:
+    """The journal is the authority (hashes only; the current n_examples/seed play no role).
+
+    All targets equal their "new" hash -> the regeneration completed: drop the backups that equal "old", refresh the
+    marker (the pair is synthetic) and delete the journal. Otherwise roll back to the proven-synthetic OLD pair: a missing
+    or "new" target gets its backup back (only if the backup equals "old"); a target matching neither hash is a user file
+    and is never touched. A backup left next to such a user file is dropped only when it equals "old" (regenerable
+    synthetic data); any other backup stays untouched (NOTE naming it). Nothing is left for the journal to roll back
+    after that, so it is retired (the only exception: a failed marker refresh, retried on the next run), which keeps
+    the same WARNING from repeating on every run."""
+    names = _PAIR_FILES["grpo"]
+    files = journal["files"]
+    generator = journal.get("generator") if isinstance(journal.get("generator"), str) else GRPO_GENERATOR_VERSION
+    tgt = {n: _sha_or_none(d / n) for n in names}
+    bak_sha = {n: _sha_or_none(d / f"{n}.regen-bak") for n in names}
+    restored: list[str] = []
+    try:
+        if all(tgt[n] == files[n]["new"] for n in names):
+            removed: list[str] = []
+            for n in names:
+                if bak_sha[n] is None:
+                    continue
+                if bak_sha[n] == files[n]["old"]:
+                    (d / f"{n}.regen-bak").unlink()
+                    removed.append(n)
+                else:
+                    bak_f = d / f"{n}.regen-bak"
+                    print(
+                        f"WARNING: {bak_f} 은(는) 재생성 전 원본이 아니어서 그대로 둡니다. 필요 없으면 직접 지우세요 "
+                        f"/ {bak_f} is not the original backup; left in place, delete it yourself if it is not needed",
+                        flush=True,
+                    )
+            if removed:
+                print(
+                    f"GRPO_REGEN_STALE_BACKUPS_REMOVED={','.join(removed)} "
+                    "(재생성은 끝났고 정리만 중단되어 오래된 백업을 지웠습니다 / regeneration had completed; removed stale backups)",
+                    flush=True,
+                )
+            if _refresh_grpo_marker(d, generator):
+                (d / _REGEN_JOURNAL).unlink(missing_ok=True)
+            return restored
+        retire = True
+        for n in names:
+            old, new = files[n]["old"], files[n]["new"]
+            bak = d / f"{n}.regen-bak"
+            if tgt[n] == old:
+                continue
+            if tgt[n] is None or tgt[n] == new:
+                if bak_sha[n] == old:
+                    os.replace(bak, d / n)
+                    restored.append(n)
+                else:
+                    print(f"WARNING: {d / n} 를 되돌릴 원본 백업 {bak} 이(가) 없거나 다릅니다 / no matching backup {bak} to restore {d / n}", flush=True)
+            elif bak_sha[n] is None:
+                continue  # a user's file and none of ours outstanding for it: nothing to protect or restore
+            elif bak_sha[n] == old:
+                bak.unlink()  # regenerable synthetic data; the user's file stays untouched
+                print(
+                    f"NOTE: {d / n} 은(는) 사용자 파일로 바뀌어 그대로 두고, 재생성 가능한 옛 합성 백업 {bak} 만 지웠습니다 "
+                    f"/ {d / n} was replaced by a user file and is untouched; removed only the regenerable synthetic backup {bak}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"NOTE: {d / n} 은(는) 사용자 파일이고 {bak} 은(는) 우리 백업이 아니어서 둘 다 건드리지 않습니다. "
+                    f"필요 없으면 {bak} 을(를) 직접 지우세요 / {d / n} is a user file and {bak} is not our backup; both left "
+                    f"untouched, delete {bak} yourself if it is not needed",
+                    flush=True,
+                )
+        if all(_sha_or_none(d / n) == files[n]["old"] for n in names):
+            # the old pair is the journal-proven synthetic pair
+            retire = _refresh_grpo_marker(d, _read_grpo_generator(d))
+        if retire:
+            (d / _REGEN_JOURNAL).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"WARNING: 재생성 복구 중 오류 / regeneration recovery error: {exc}", flush=True)
+    if restored:
+        print(
+            f"GRPO_REGEN_RECOVERED={','.join(restored)} "
+            "(이전 실행이 GRPO 데이터 재생성 중 중단되어 백업에서 복구했습니다 / "
+            "a previous run was interrupted while regenerating GRPO data; restored from backup)",
+            flush=True,
+        )
+    return restored
+
+
+def _recover_interrupted_regen(d: Path, n_examples: int, seed: int) -> list[str]:
+    """Undo a GRPO regeneration that was killed mid-way and sweep its leftover `.grpo_regen.*` temp dirs.
+
+    The regen journal (`.grpo_regen.journal.json`) is checked first: when it exists it is the authority and
+    `_recover_with_journal` decides from its hashes alone. The rest of this docstring describes the fallback for crash
+    states without a journal (older code).
+
+    `.regen-bak` files only exist during `_regenerate_synthetic_grpo` and hold the old, proven-synthetic pair. The regen
+    writes its targets atomically from the temp dir, so in a genuinely interrupted state a target is either missing or
+    byte-identical to what the current generator produces (same n_examples/seed). Only then is the backup moved back; a
+    target that is anything else is a user's file, which is kept (the backup stays, with a WARNING). Never raises on
+    OSError. Returns the restored file names."""
+    restored: list[str] = []
+    try:
+        jtmp = d / _REGEN_JOURNAL_TMP  # killed while writing the journal: no rename happened yet
+        if jtmp.exists() and not (d / _REGEN_JOURNAL).exists() and _read_regen_journal(d, _REGEN_JOURNAL_TMP) is not None:
+            os.replace(jtmp, d / _REGEN_JOURNAL)  # complete (fsynced) temp journal: it still proves the old pair
+        else:
+            jtmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    for leftover in sorted(d.glob(f"{_REGEN_TMP_PREFIX}*")):  # temp dirs of a killed regeneration (our own prefix only)
+        if leftover.is_dir() and not leftover.is_symlink():
+            try:
+                shutil.rmtree(leftover)
+            except OSError as exc:
+                print(f"WARNING: 임시 폴더를 지우지 못했습니다 / could not remove leftover {leftover}: {exc}", flush=True)
+    if (d / _REGEN_JOURNAL).exists():
+        journal = _read_regen_journal(d)
+        if journal is not None:
+            return _recover_with_journal(d, journal)
+        print(f"WARNING: {d / _REGEN_JOURNAL} 를 읽을 수 없어 무시합니다 / unreadable regen journal ignored", flush=True)
+        try:
+            (d / _REGEN_JOURNAL).unlink()
+        except OSError:
+            pass
+    baks = {name: d / f"{name}.regen-bak" for name in _PAIR_FILES["grpo"] if (d / f"{name}.regen-bak").is_file()}
+    if not baks:
+        return restored
+    expected_dir: tempfile.TemporaryDirectory[str] | None = None
+    marker_grpo = _read_synthetic_marker(d).get("grpo", {})
+
+    def is_ours(name: str) -> bool:
+        """target equals what the current generator writes for (n_examples, seed): a finished regeneration output"""
+        nonlocal expected_dir
+        if expected_dir is None:
+            expected_dir = tempfile.TemporaryDirectory(prefix="grpo_expected_")
+            write_grpo_jsonl(out_dir=Path(expected_dir.name), n_examples=n_examples, seed=seed)
+        return _file_sig(d / name) == _file_sig(Path(expected_dir.name) / name)
+
+    easy_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def bak_is_synthetic(name: str, bak: Path) -> bool:
+        """The backup's OWN content is proven generator output: it equals the marker's recorded hash, or the legacy easy
+        generator's bytes (the pre-marker files). Never decided from the target, and a user's own *.regen-bak fails both."""
+        nonlocal easy_dir
+        if isinstance(marker_grpo.get(name), dict) and _file_sig(bak) == marker_grpo[name]:
+            return True
+        if easy_dir is None:
+            easy_dir = tempfile.TemporaryDirectory(prefix="grpo_legacy_bak_")
+            write_grpo_jsonl(out_dir=Path(easy_dir.name), n_examples=n_examples, seed=seed, difficulty="easy", seed_offset=0)
+        return _file_sig(bak) == _file_sig(Path(easy_dir.name) / name)
+
+    try:
+        try:
+            # Regeneration finished (every target present) and only the backup cleanup was cut short: the backups are
+            # stale. Restoring them would mix old and new files, so delete only these .regen-bak files, and only when each
+            # one is itself proven synthetic (the marker still holds the old hashes then: it is rewritten after the unlinks).
+            if all((d / n).is_file() for n in _PAIR_FILES["grpo"]) and all(
+                bak_is_synthetic(n, bak) for n, bak in baks.items()
+            ):
+                for bak in baks.values():
+                    bak.unlink()
+                print(
+                    f"GRPO_REGEN_STALE_BACKUPS_REMOVED={','.join(baks)} "
+                    "(재생성은 끝났고 백업 정리만 중단되어 오래된 백업을 지웠습니다 / regeneration had completed; removed stale backups)",
+                    flush=True,
+                )
+                return restored
+        except OSError as exc:
+            print(f"WARNING: 백업 정리 실패 / could not clean up stale GRPO backups: {exc}", flush=True)
+            return restored
+        for name, bak in baks.items():
+            target = d / name
+            try:
+                # moving a backup into a MISSING target cannot destroy anything, so only an existing target needs proof
+                if target.exists() and not bak_is_synthetic(name, bak):
+                    print(
+                        f"WARNING: {bak} 이(가) 생성기 산출물임을 증명하지 못해 그대로 두고 {target} 도 유지합니다. "
+                        "원래의 n_examples/seed로 다시 실행하거나, 필요 없으면 백업을 직접 지우세요 "
+                        f"/ could not prove {bak} is generator output, so it was left in place and {target} was kept; "
+                        "rerun with the original n_examples/seed, or delete the backup if it is not needed",
+                        flush=True,
+                    )
+                    continue
+                if target.exists() and not is_ours(name):
+                    print(
+                        f"WARNING: {target} 은(는) 재생성 산출물이 아니라 사용자 파일로 보여 백업 {bak} 로 덮어쓰지 않습니다 "
+                        f"/ {target} is not the regenerator's output (user file?); keeping it and leaving backup {bak}",
+                        flush=True,
+                    )
+                    continue
+                os.replace(bak, target)
+                restored.append(name)
+            except OSError as exc:
+                print(f"WARNING: {bak} 복구 실패 / could not restore {bak} -> {target}: {exc}", flush=True)
+    finally:
+        if expected_dir is not None:
+            expected_dir.cleanup()
+        if easy_dir is not None:
+            easy_dir.cleanup()
+    if restored:
+        print(
+            f"GRPO_REGEN_RECOVERED={','.join(restored)} "
+            "(이전 실행이 GRPO 데이터 재생성 중 중단되어 백업에서 복구했습니다 / "
+            "a previous run was interrupted while regenerating GRPO data; restored from backup)",
+            flush=True,
+        )
+    return restored
+
+
 def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
     """Fill in missing data pairs only; never overwrite or half-replace any user-supplied file.
 
@@ -304,6 +573,7 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
     """
     d = data_dir.resolve()
     pairs = _PAIR_FILES
+    _recover_interrupted_regen(d, n_examples, seed)  # before the pair check: a kill mid-regeneration can leave only backups
     present: dict[str, bool] = {}
     for kind, names in pairs.items():
         have = [(d / n).is_file() for n in names]
@@ -332,6 +602,7 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
         synthetic[kind] = verdict != "no"
         if verdict == "migrate":
             print(f"NOTE: {kind} 마커를 sha256 형식으로 갱신합니다 / migrating old mtime-based marker to sha256 ({kind})", flush=True)
+    regen_done = False
     unmarked_legacy = False
     verdict = verdicts.get("grpo")
     origin: str | None = None
@@ -356,6 +627,7 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
             old_label = "legacy-unmarked-easy" if unmarked_legacy else (old_gen or "legacy")
             print(f"GRPO_DATA_REGENERATED={GRPO_GENERATOR_VERSION} (old={old_label})", flush=True)
             grpo_gen = GRPO_GENERATOR_VERSION
+            regen_done = True
     if not present["sft"] and not present["grpo"]:
         write_posttrain_jsonl(out_dir=d, n_examples=n_examples, seed=seed)
     elif not present["sft"]:
@@ -370,8 +642,14 @@ def _ensure_posttrain_data(data_dir: Path, n_examples: int, seed: int) -> Path:
                 grpo_gen = GRPO_GENERATOR_VERSION
         if synthetic[kind]:
             new_marker[kind] = {n: _file_sig(d / n) for n in names}
+    marker_ok = True
     if new_marker != marker or grpo_gen != old_gen:
-        _write_synthetic_marker(d, new_marker, grpo_gen)
+        marker_ok = _write_synthetic_marker(d, new_marker, grpo_gen)
+    if regen_done and marker_ok:  # last step: renames -> backup unlinks -> marker -> journal delete
+        try:
+            (d / _REGEN_JOURNAL).unlink(missing_ok=True)
+        except OSError:
+            pass
     sft_src = "synthetic" if synthetic["sft"] else "user"
     grpo_src = "synthetic" if synthetic["grpo"] else "user"
     print(f"POSTTRAIN_DATA={sft_src},{grpo_src}", flush=True)

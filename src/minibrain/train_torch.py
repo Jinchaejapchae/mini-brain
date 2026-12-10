@@ -15,17 +15,28 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import torch
-import torch.nn.functional as F
+try:
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+except ModuleNotFoundError as _missing:  # clear message instead of a raw traceback on a fresh machine
+    raise SystemExit(
+        f"[오류] 필수 패키지 '{_missing.name}' 가 설치되어 있지 않습니다. 설치: pip install numpy torch "
+        f"(또는 pip install -e .[torch])\n"
+        f"[ERROR] Required package '{_missing.name}' is not installed. Install it with: pip install numpy torch "
+        f"(or pip install -e .[torch])"
+    ) from None
 
+from . import mem_plan
 from .bpe import ByteBPETokenizer
 from .cli_common import build_arg_parser, cosine_lr, cosine_lr_progress
 from .config import ModelConfig, build_config
 from .data import encode_stream, load_corpus, split_docs
-from .data_prep import load_cached_dataset
+from .data_prep import CacheIncompleteError, load_cached_dataset
 from .model_torch import ModernGPT
 from .optim_torch import build_optimizer, can_use_fused_adamw, set_optimizer_lr
+from . import safeio
+from .safeio import CheckpointDiskError, atomic_torch_save, exit_for_disk_error
 
 TokenStream = list[int] | np.ndarray
 
@@ -107,9 +118,16 @@ def resolve_amp_dtype(amp: str, device: torch.device) -> tuple[torch.dtype | Non
                 return torch.bfloat16, False
             return torch.float16, True
         return None, False
-    if amp == "bf16":
-        return torch.bfloat16, False
-    if amp == "fp16":
+    if amp in ("bf16", "fp16"):
+        if device.type not in ("cuda", "mps"):
+            print(
+                f"NOTE: --amp {amp} needs a CUDA or MPS device (this one is {device.type}); falling back to fp32 "
+                f"/ [안내] --amp {amp} 는 CUDA 또는 MPS 장치에서만 쓸 수 있어 fp32로 실행합니다 (현재 {device.type})",
+                flush=True,
+            )
+            return None, False
+        if amp == "bf16":
+            return torch.bfloat16, False
         return torch.float16, device.type == "cuda"
     raise ValueError(f"Unknown --amp mode {amp!r}; choose auto, bf16, fp16, or none")
 
@@ -121,8 +139,13 @@ def save_torch_checkpoint(
     raw_model: ModernGPT,
     optimizer: torch.optim.Optimizer | None = None,
     train_state: dict[str, Any] | None = None,
+    final: bool = False,
 ) -> Path:
-    """Atomically save a weights_only=True compatible MiniBrain checkpoint."""
+    """Atomically save a weights_only=True compatible MiniBrain checkpoint.
+
+    Disk-safe: free space is checked first, the write goes to `<path>.tmp`, and any failure removes the partial temp file
+    and keeps the previous checkpoint. A disk failure raises CheckpointDiskError (message is bilingual; `final` picks the
+    wording for a must-succeed save vs a skippable periodic one)."""
     out = path.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -134,10 +157,87 @@ def save_torch_checkpoint(
         payload["optimizer"] = optimizer.state_dict()
     if train_state is not None:
         payload["train_state"] = dict(train_state)
-    tmp = out.with_name(f"{out.name}.tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, out)
-    return out
+    return atomic_torch_save(payload, out, final=final)
+
+
+def save_final_checkpoint(
+    path: Path,
+    cfg: ModelConfig,
+    tok: ByteBPETokenizer,
+    model: ModernGPT,
+    optimizer: torch.optim.Optimizer | None,
+    train_state: dict[str, Any] | None,
+    writer: Any = None,
+) -> tuple[Path, bool]:
+    """Final save that must not lose the trained weights. Tries the full checkpoint first; if it does not fit (disk, or RAM on
+    a tmpfs target) it frees the optimizer state + gradients and saves WEIGHTS ONLY (config, tokenizer, weights: usable by
+    --load / sft / grpo / generation, but `--resume` is no longer possible) over the same path. Returns (path, weights_only).
+    Raises CheckpointDiskError only when even the weights do not fit."""
+    save = writer.save if writer is not None else save_torch_checkpoint
+    try:
+        return save(path, cfg, tok, model, optimizer=optimizer, train_state=train_state, final=True), False
+    except CheckpointDiskError as full_err:
+        if optimizer is None:
+            raise
+        mb = 1024 * 1024
+        free_s = "unknown" if full_err.free is None else f"{full_err.free / mb:.1f} MB"
+        need_s = "unknown" if full_err.needed is None else f"{full_err.needed / mb:.1f} MB"
+        print(
+            f"[경고] 전체 체크포인트(옵티마이저 포함)를 저장할 공간이 부족합니다: {path} (남은 공간 {free_s}, 필요 약 {need_s}). "
+            f"대신 가중치만 저장한 파일이 이 경로의 기존 체크포인트를 대체합니다. 그 파일은 --resume 으로 이어 학습할 수 없습니다. "
+            f"전체 체크포인트를 얻으려면 공간을 확보하거나 --save 를 실제 디스크 경로로 바꿔 다시 실행하세요.\n"
+            f"[WARNING] Not enough space for the full checkpoint (with optimizer) at {path} (free {free_s}, need about {need_s}). "
+            f"A weights-only file will replace the existing checkpoint there and cannot be used with --resume. "
+            f"To get a full checkpoint, free up space or rerun with --save on a real disk.",
+            file=sys.stderr,
+            flush=True,
+        )
+        optimizer.state.clear()  # free ~2x the weights (AdamW) before the smaller write; training is over
+        model.zero_grad(set_to_none=True)
+        import gc
+
+        gc.collect()
+        out = save(path, cfg, tok, model, optimizer=None, train_state=train_state, final=True)  # may raise: nothing fits
+        print(
+            f"CHECKPOINT_SAVED_WEIGHTS_ONLY={out} "
+            f"[경고] 공간이 부족해 옵티마이저 상태 없이 가중치만 저장했습니다. 이 파일로는 --resume 이어 학습을 할 수 없고, "
+            f"--load / SFT / GRPO / 생성에는 쓸 수 있습니다 (이전 체크포인트를 대체했습니다) "
+            f"/ WARNING: not enough space for the full checkpoint; saved WEIGHTS ONLY (no optimizer state). Usable for --load, "
+            f"SFT, GRPO and generation, but NOT for --resume. It replaced the previous checkpoint at this path.",
+            flush=True,
+        )
+        return out, True
+
+
+def preflight_final_save(save_path: Path, raw_model: ModernGPT, ram_left: int | None = None) -> None:
+    """Before training starts: is there room for the final checkpoint? Full checkpoint fits: silent. Only weights fit: loud
+    WARNING (the final save will fall back to weights only, no --resume). Not even weights fit: raise CheckpointDiskError
+    now, because training for the whole budget and then failing to save would throw all of it away."""
+    if is_drive_path(save_path):
+        return  # staged on local disk first; the stage save does its own check
+    out = save_path.resolve()
+    free, ram_backed = safeio.effective_free_bytes(out.parent, ram_left)
+    if free is None:
+        return
+    weights = safeio.tensor_bytes(raw_model.state_dict())
+    need_full = safeio.needed_bytes_for(weights * 3)  # weights + AdamW m, v
+    need_w = safeio.needed_bytes_for(weights)
+    if free >= need_full:
+        return
+    if free >= need_w:
+        mb = 1024 * 1024
+        where_ko = "RAM(tmpfs)" if ram_backed else "디스크"
+        where_en = "RAM (tmpfs)" if ram_backed else "disk"
+        print(
+            f"WARNING_FINAL_CHECKPOINT_TIGHT={out} free={free / mb:.1f}MB full_needs={need_full / mb:.1f}MB weights_only_needs={need_w / mb:.1f}MB "
+            f"[경고] {where_ko} 여유({free / mb:.1f} MB)가 전체 체크포인트({need_full / mb:.1f} MB)에는 부족하고 가중치만({need_w / mb:.1f} MB)은 들어갑니다. "
+            f"학습 끝에 옵티마이저 없이 가중치만 저장되며 --resume 은 못 합니다. 공간을 확보하면 전체가 저장됩니다 "
+            f"/ WARNING: free {where_en} ({free / mb:.1f} MB) fits weights only ({need_w / mb:.1f} MB), not the full checkpoint "
+            f"({need_full / mb:.1f} MB): the final save will drop the optimizer state (no --resume). Free some space to get the full file.",
+            flush=True,
+        )
+        return
+    raise CheckpointDiskError(safeio.checkpoint_disk_message(out, free, need_w, True, ram_backed=ram_backed), out, free, need_w)
 
 
 def is_drive_path(path: Path) -> bool:
@@ -283,9 +383,10 @@ class AsyncCheckpointWriter:
         raw_model: ModernGPT,
         optimizer: torch.optim.Optimizer | None = None,
         train_state: dict[str, Any] | None = None,
+        final: bool = False,
     ) -> Path:
         if not is_drive_path(path):
-            return save_torch_checkpoint(path, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state)
+            return save_torch_checkpoint(path, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final)
         with self._lock:
             if self._consecutive_failures >= MAX_CONSECUTIVE_COPY_FAILURES:
                 kept = ", ".join(f"{d} <- {st}" for d, (st, _) in self._failed.items())
@@ -300,7 +401,12 @@ class AsyncCheckpointWriter:
         fd, stage_name = tempfile.mkstemp(prefix=f"{dest.name}.", suffix=".stage", dir=stage_dir)
         os.close(fd)
         stage = Path(stage_name)
-        save_torch_checkpoint(stage, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state)  # local, synchronous
+        try:
+            # local, synchronous; a full local disk raises CheckpointDiskError here (no partial .tmp, no empty stage file)
+            save_torch_checkpoint(stage, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final)
+        except BaseException:
+            self._unlink(stage)
+            raise
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             for old_stage, old_dest in [j for j in self._queue if j[1] == dest]:  # superseded by this newer copy
@@ -382,6 +488,39 @@ def evaluate_torch(
     return mean_loss, val_bpb
 
 
+NONFINITE_PRINT_FIRST = 5
+NONFINITE_PRINT_EVERY = 50
+
+
+def _scale_snapshot(scaler: torch.amp.GradScaler) -> torch.Tensor:
+    """Current GradScaler scale as a tensor copy (no host sync; update() rewrites the scale in place)."""
+    getter = getattr(scaler, "_get_scale_async", None)
+    if getter is not None:
+        return getter().detach().clone()
+    return torch.tensor(float(scaler.get_scale()))
+
+
+def _amp_optimizer_step(scaler: torch.amp.GradScaler, optimizer: torch.optim.Optimizer, params: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """unscale -> clip -> scaler.step -> update. Returns (grad_norm, skipped) tensors; skipped is 1 when the scaler
+    dropped the step (scale decreased after update), without a host sync."""
+    scaler.unscale_(optimizer)
+    grad_norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+    before = _scale_snapshot(scaler)
+    scaler.step(optimizer)
+    scaler.update()
+    skipped = (_scale_snapshot(scaler) < before).to(torch.int64)
+    return grad_norm, skipped
+
+
+def _skip_nonfinite_step(optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler | None) -> None:
+    """Drop this step: no optimizer step, grads cleared. The GradScaler is deliberately left alone (no unscale_/update):
+    a non-finite *loss* is a forward-pass overflow/data problem that a smaller loss scale does not fix, and not touching
+    the scaler leaves no "unscale_ already called" state behind for the next step. (Inf grads under a finite loss are
+    the scaler's own business and go through `_amp_optimizer_step`.)"""
+    del scaler  # kept in the signature for call-site symmetry
+    optimizer.zero_grad(set_to_none=True)
+
+
 def _sample_batch(
     stream: TokenStream,
     batch_size: int,
@@ -400,7 +539,7 @@ def _sample_batch(
         return x_row.repeat(batch_size, 1).to(device), y_row.repeat(batch_size, 1).to(device)
     starts = np.fromiter((rng.randint(0, max_start) for _ in range(batch_size)), dtype=np.int64, count=batch_size)
     idx = starts[:, None] + np.arange(block_size + 1, dtype=np.int64)[None, :]
-    win = torch.from_numpy(arr[idx].astype(np.int64))  # (B, block+1) single gather; int64 first (uint16 needs torch>=2.3)
+    win = torch.from_numpy(arr[idx].astype(np.int64))  # (B, block+1) single gather; int64 first (uint16 indexing needs torch>=2.3; GradScaler("cuda") too)
     if device.type == "cuda":
         win = win.pin_memory().to(device, non_blocking=True)
     else:
@@ -495,6 +634,11 @@ def run_training_torch(
     verbose: bool = False,
     eval_batch_size: int = 32,
     compile_mode: str = "default",
+    max_nonfinite_skips: int = 20,
+    early_stop_evals: int = 0,
+    early_stop_min_delta: float = 0.002,
+    skip_memory_check: bool = False,
+    skip_disk_check: bool = False,
 ) -> dict[str, Any]:
     validate_dropout(dropout)
     torch.manual_seed(seed)
@@ -505,7 +649,7 @@ def run_training_torch(
 
     ckpt: dict[str, Any] | None = None
     if load_path is not None:
-        ckpt = torch.load(load_path.resolve(), map_location=device, weights_only=True)
+        ckpt = torch.load(load_path.resolve(), map_location="cpu", weights_only=True)  # cpu: never hold weights twice on a GPU
         if resume and ckpt.get("optimizer") is None:
             raise ValueError(
                 f"--resume needs optimizer state, but {load_path} has none (a .best.pt keeps weights only). "
@@ -516,7 +660,9 @@ def run_training_torch(
         if dropout is not None:
             cfg.dropout = float(dropout)  # explicit override (incl. 0.0); None keeps the checkpoint's (old ckpts: 0.0)
         raw_model = ModernGPT(cfg).to(device)
-        raw_model.load_state_dict(ckpt["weights"])
+        raw_model.load_state_dict(ckpt.pop("weights"))  # popped: the copy in the checkpoint dict is freed right away
+        if not resume:
+            ckpt.pop("optimizer", None)  # not needed without --resume (frees 2x the weights for AdamW checkpoints)
         if preloaded is not None:
             data_tok, train_stream, val_stream = preloaded
             assert_same_tokenizer(ckpt["tokenizer"], data_tok, "the preloaded data")
@@ -558,6 +704,28 @@ def run_training_torch(
 
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     param_count = raw_model.count_parameters()
+    ram_left_at_end: int | None = None  # RAM expected to remain once training has reached its peak (for tmpfs targets)
+    if device.type in ("cpu", "mps"):  # pre-flight RAM check before grads / optimizer state / activations are allocated
+        plan = mem_plan.plan_batch(
+            cfg,
+            param_count,
+            batch_size,
+            grad_accum,
+            eval_batch_size,
+            # weights are already allocated (part of the estimate); on --resume the checkpoint's optimizer state is still in
+            # `ckpt` (freed right after it is restored, before training allocates anything), so it must not count as taken
+            held_bytes=4 * param_count + (safeio.tensor_bytes(ckpt) if ckpt is not None else 0),
+            preset=None if load_path is not None else preset,
+            stage="pretrain",
+            skip=skip_memory_check,
+        )
+        if plan.changed:
+            print(plan.note, flush=True)
+            batch_size, grad_accum, eval_batch_size = plan.batch, plan.grad_accum, plan.eval_batch
+        if plan.available_bytes is not None and not skip_memory_check:
+            ram_left_at_end = max(0, plan.available_bytes + 4 * param_count - plan.estimate_bytes)
+    if save_path is not None and not skip_disk_check:
+        preflight_final_save(save_path, raw_model, ram_left_at_end)  # stop NOW if even the weights could not be saved later
     if verbose:
         print(
             f"MiniBrain PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
@@ -568,8 +736,9 @@ def run_training_torch(
         )
 
     # TIME_BREAKDOWN_SEC accounting (this function only; main()'s final --save is excluded). Plain perf_counter with
-    # no extra torch.cuda.synchronize(): every micro-step already
-    # syncs through `micro_loss.item()`, so step/data timings are accurate without adding any per-step sync.
+    # no extra torch.cuda.synchronize(): each step ends with one host sync (`torch.stack([...losses, grad_norm]).tolist()`),
+    # so step/data timings are accurate without adding any extra per-step sync. (With a GradScaler and a non-fused
+    # optimizer such as Muon, `scaler.step` adds one more sync internally.)
     perf_run0 = _perf()
     eval_sec = 0.0
     eval_calls = 0
@@ -612,12 +781,33 @@ def run_training_torch(
     tokens_seen_total = 0
     elapsed_offset = 0.0
     best_val_bpb = init_val_bpb
+    best_step = 0
+    evals_since_best = 0
+    es_ref = best_val_bpb  # early-stop reference: best val BPB at the last counter reset
     if ckpt is not None and resume:
         train_state = ckpt.get("train_state") or {}
         start_step = int(train_state.get("step_idx", 0))
         tokens_seen_total = int(train_state.get("tokens_seen", 0))
         best_val_bpb = float(train_state.get("best_val_bpb", init_val_bpb))
+        best_step = int(train_state.get("best_step", -1))  # -1: older checkpoint, the step of the best eval is unknown
+        evals_since_best = int(train_state.get("evals_since_best", 0))
+        es_ref = float(train_state.get("early_stop_ref", best_val_bpb))  # older checkpoints: current best
         elapsed_offset = max(0.0, float(train_state.get("elapsed_train_sec", 0.0)))
+        saved_rng = train_state.get("data_rng_state")
+        if saved_rng is not None:
+            rng.setstate((int(saved_rng[0]), tuple(int(v) for v in saved_rng[1]), saved_rng[2]))
+        else:
+            print(
+                "NOTE: checkpoint has no data_rng_state (older version); data order restarts from the seed "
+                "/ [안내] 체크포인트에 data_rng_state가 없습니다(구버전). 데이터 순서가 시드의 처음부터 다시 시작됩니다.",
+                flush=True,
+            )
+        saved_torch_rng = train_state.get("torch_rng_state")
+        if saved_torch_rng is not None:
+            torch.set_rng_state(saved_torch_rng.cpu())
+        saved_cuda_rng = train_state.get("cuda_rng_state")
+        if saved_cuda_rng is not None and device.type == "cuda" and isinstance(saved_cuda_rng, torch.Tensor):
+            torch.cuda.set_rng_state(saved_cuda_rng.cpu(), device)
         ckpt_opt = ckpt.get("optimizer")
         if ckpt_opt is not None and train_state.get("optim_name", optim_name) == optim_name:
             fresh_wd = [float(g["weight_decay"]) for g in optimizer.param_groups]
@@ -634,12 +824,18 @@ def run_training_torch(
             if len(fresh_wd) == len(optimizer.param_groups):
                 for g, wd in zip(optimizer.param_groups, fresh_wd):
                     g["weight_decay"] = wd
+        del ckpt_opt
+        ckpt.pop("optimizer", None)  # restored: free the checkpoint's copy of the optimizer state
 
     train_model, compiled = _wrap_compile(
         raw_model, device, use_compile, **({} if compile_mode == "default" else {"mode": compile_mode})
     )
 
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
+    if scaler is not None and ckpt is not None and resume:
+        saved_scaler = (ckpt.get("train_state") or {}).get("scaler_state")
+        if saved_scaler:  # keep the calibrated loss scale: avoids a burst of skipped steps after every resume
+            scaler.load_state_dict(saved_scaler)
     writer = AsyncCheckpointWriter()
     best_path: Path | None = None
     if save_path is not None:
@@ -660,6 +856,19 @@ def run_training_torch(
             f"/ Hint: raise --time-budget to continue training, or delete the checkpoint ({load_path}) / drop --resume to start fresh.",
             flush=True,
         )
+    if early_stop_evals > 0 and eval_every <= 0:
+        print("WARNING: --early-stop-evals has no effect without --eval-every > 0 / --eval-every가 0이면 조기 종료가 동작하지 않습니다", flush=True)
+    resume_early_stopped = bool(ckpt is not None and resume and early_stop_evals > 0 and evals_since_best >= early_stop_evals)
+    if resume_early_stopped:
+        shown_step = "unknown" if best_step < 0 else str(best_step)
+        print(
+            f"EARLY_STOPPED_ALREADY=1 (stored evals_since_best {evals_since_best} >= --early-stop-evals {early_stop_evals}; "
+            f"best {best_val_bpb:.4f} at step {shown_step}; no training, no checkpoint written). "
+            "[안내] 이 체크포인트는 이미 조기 종료되었습니다. 계속 학습하려면 --early-stop-evals 0 또는 더 큰 값을 주세요. "
+            f"최고 성능 가중치는 .best.pt를 사용하세요. / Hint: pass --early-stop-evals 0 (or a larger value) to keep training, "
+            "or use the .best.pt weights.",
+            flush=True,
+        )
     excluded = 0.0  # eval/save/compile-warmup wall time that must not consume the schedule's budget
     compile_warmup_sec = 0.0
 
@@ -674,16 +883,43 @@ def run_training_torch(
             "optim_name": optim_name,
             "elapsed_train_sec": sched_elapsed() if elapsed is None else elapsed,
             "time_budget": float(time_budget) if use_budget else 0.0,
+            "best_step": best_step,
+            "evals_since_best": evals_since_best,
+            "early_stop_ref": es_ref,
+            "data_rng_state": rng.getstate(),
+            "torch_rng_state": torch.get_rng_state(),
+            **({"cuda_rng_state": torch.cuda.get_rng_state(device)} if device.type == "cuda" else {}),
+            **({"scaler_state": scaler.state_dict()} if scaler is not None else {}),
         }
+
     step_idx = start_step
     steps_run_session = 0
     total_lbl = "budget" if use_budget else str(steps)
     log_every = 10 if (not use_budget and steps > 20) else max(1, steps // 4)
+    nonfinite_total = 0
+    nonfinite_consec = 0
+    nonfinite_stopped = False
+    early_stopped = False
+    amp_skipped_dev = torch.zeros((), dtype=torch.int64, device=device)
+    last_grad_norm: torch.Tensor | None = None
+    save_pending = False
+    oom_retries = 0
+    skipped_saves = 0
+
+    def guarded_save(path: Path, **kw: Any) -> Path | None:
+        """Periodic/best save: a full disk skips this save (WARNING CHECKPOINT_SKIPPED_DISK=...) and training goes on."""
+        nonlocal skipped_saves
+        try:
+            return writer.save(path, cfg, tok, raw_model, **kw)
+        except CheckpointDiskError as err:
+            skipped_saves += 1
+            print(f"{err.message} (count={skipped_saves})", flush=True)  # message starts with CHECKPOINT_SKIPPED_DISK=<path>
+            return None
 
     try:
         t0 = _clock()
         while True:
-            if resume_budget_exhausted:
+            if resume_budget_exhausted or resume_early_stopped:
                 break
             if use_budget:
                 elapsed_now = sched_elapsed()
@@ -700,30 +936,82 @@ def run_training_torch(
             step_data_sec = 0.0
             set_optimizer_lr(optimizer, lr_t)
             optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
-            for _ in range(grad_accum):
-                d0 = _perf()
-                x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
-                step_data_sec += _perf() - d0
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    _, micro_loss = train_model(x, y)
-                assert micro_loss is not None
-                scaled_loss = micro_loss / float(grad_accum)
-                if scaler is not None:
-                    scaler.scale(scaled_loss).backward()
-                else:
-                    scaled_loss.backward()
-                accum_loss += float(micro_loss.item()) / float(grad_accum)
-                tokens_seen_session += x.numel()
+            while True:  # retried only after a real out-of-memory error (batch halved, grad_accum doubled)
+                micro_losses: list[torch.Tensor] = []
+                step_tokens = 0
+                oom_exc: BaseException | None = None
+                try:
+                    for _ in range(grad_accum):
+                        d0 = _perf()
+                        x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
+                        step_data_sec += _perf() - d0
+                        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                            _, micro_loss = train_model(x, y)
+                        assert micro_loss is not None
+                        scaled_loss = micro_loss / float(grad_accum)
+                        if scaler is not None:
+                            scaler.scale(scaled_loss).backward()
+                        else:
+                            scaled_loss.backward()
+                        # clone: under torch.compile cudagraphs (reduce-overhead/max-autotune) the output lives in the graph pool and
+                        # the next micro-step's forward overwrites it; we only read the losses after the last micro-step
+                        micro_losses.append(micro_loss.detach().clone())
+                        step_tokens += x.numel()
+                except Exception as exc:  # noqa: BLE001 - only OOM is handled, everything else is re-raised unchanged
+                    if not mem_plan.is_oom_error(exc):
+                        raise
+                    oom_exc = exc
+                if oom_exc is None:
+                    tokens_seen_session += step_tokens
+                    break
+                # out of memory: free what the failed attempt held, halve the micro-batch, keep the effective batch
+                oom_retries += 1
+                if batch_size <= 1 or oom_retries > mem_plan.MAX_OOM_RETRIES:
+                    print(mem_plan.oom_giveup_message("pretrain"), file=sys.stderr, flush=True)
+                    raise oom_exc
+                new_batch = next(d for d in [*mem_plan._divisors_desc(batch_size), 1] if d <= max(1, batch_size // 2))
+                new_accum = grad_accum * (batch_size // new_batch)  # same effective batch
+                print(
+                    mem_plan.oom_retry_message("pretrain", batch_size, new_batch, grad_accum, new_accum, oom_retries, mem_plan.MAX_OOM_RETRIES),
+                    flush=True,
+                )
+                batch_size, grad_accum = new_batch, new_accum
+                oom_exc = None
+                x = y = micro_loss = scaled_loss = None  # drop the failed attempt's autograd graph before retrying
+                micro_losses.clear()
+                optimizer.zero_grad(set_to_none=True)
+                mem_plan.release_memory()
 
-            if scaler is not None:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-                scaler.step(optimizer)
-                scaler.update()
+            # One host sync per step: losses (+ the grad norm when there is no GradScaler to police the grads).
+            # accum_loss is the same float sum as before (each micro loss converted, divided by grad_accum, added in order).
+            grad_norm_t: torch.Tensor | None = None
+            if scaler is None:
+                grad_norm_t = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                synced = torch.stack([*(m.float() for m in micro_losses), grad_norm_t.detach().float()]).tolist()
+                gn_val = float(synced.pop())
             else:
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-                optimizer.step()
+                synced = torch.stack([m.float() for m in micro_losses]).tolist()
+                gn_val = 0.0
+            accum_loss = 0.0
+            for v in synced:
+                accum_loss += float(v) / float(grad_accum)
+
+            step_finite = math.isfinite(accum_loss) and math.isfinite(gn_val)  # no scaler: NaN/inf grads must not reach step()
+            if not step_finite:
+                _skip_nonfinite_step(optimizer, scaler)
+                nonfinite_total += 1
+                nonfinite_consec += 1
+                last_grad_norm = None
+                if nonfinite_total <= NONFINITE_PRINT_FIRST or nonfinite_total % NONFINITE_PRINT_EVERY == 0:
+                    print(f"NONFINITE_SKIP step={step_idx + 1} count={nonfinite_total}", flush=True)
+            else:
+                nonfinite_consec = 0
+                if scaler is not None:
+                    last_grad_norm, amp_skip = _amp_optimizer_step(scaler, optimizer, raw_model.parameters())
+                    amp_skipped_dev += amp_skip
+                else:
+                    last_grad_norm = grad_norm_t
+                    optimizer.step()
 
             step_idx += 1
             steps_run_session += 1
@@ -745,12 +1033,28 @@ def run_training_torch(
                 if verbose:
                     dt = max(1e-6, _clock() - t0)
                     tps = tokens_seen_session / dt
+                    gn = float("nan") if last_grad_norm is None else float(last_grad_norm.item())  # sync only at log points
+                    extra = f" | grad_norm={gn:.4f}"
+                    if scaler is not None:
+                        extra += f" | scale={scaler.get_scale():g} | amp_skipped={int(amp_skipped_dev.item())}"
                     print(
-                        f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s",
+                        f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s{extra}",
                         flush=True,
                     )
 
-            if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
+            if nonfinite_consec >= max(1, max_nonfinite_skips):
+                nonfinite_stopped = True
+                print(
+                    f"NONFINITE_STOP=step {step_idx}: {nonfinite_consec} consecutive non-finite losses/gradients "
+                    f"(--max-nonfinite-skips {max_nonfinite_skips}); no new checkpoint was written over the last good one. "
+                    "[안내] 손실/기울기가 연속으로 NaN/inf입니다: --lr을 낮추거나 데이터(손상/빈 문서)를 확인하세요. "
+                    "마지막 정상 체크포인트는 그대로 보존됩니다. "
+                    "/ Hint: lower --lr and check the data; the last good checkpoint is untouched.",
+                    flush=True,
+                )
+                break
+
+            if nonfinite_consec == 0 and eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:  # no eval/save on a skipped step
                 io_t0 = _clock()
                 ev_loss, ev_bpb = timed_eval()
                 eval_logs.append((step_idx, ev_loss, ev_bpb))
@@ -762,34 +1066,62 @@ def run_training_torch(
                 excluded += _clock() - io_t0  # eval time never counts toward the schedule
                 io_t0 = _clock()
                 sv0 = _perf()
-                if ev_bpb < best_val_bpb:
+                reset_es = early_stop_evals > 0 and es_ref - ev_bpb > early_stop_min_delta
+                if early_stop_evals > 0 and not reset_es:
+                    evals_since_best += 1
+                improved = ev_bpb < best_val_bpb
+                if improved:
                     best_val_bpb = ev_bpb
-                    if best_path is not None:
-                        # weights+config+tokenizer+train_state only: no optimizer state (keeps Drive writes small)
-                        writer.save(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state())
-                        if verbose:
-                            print(f"  [saved] {best_path}", flush=True)
+                    best_step = step_idx
+                if reset_es:  # cumulative gain over the reference beats min-delta: new reference = best so far
+                    es_ref = best_val_bpb
+                    evals_since_best = 0
+                if improved and best_path is not None:
+                    # weights+config+tokenizer+train_state only: no optimizer state (keeps Drive writes small)
+                    if guarded_save(best_path, optimizer=None, train_state=train_state()) is not None and verbose:
+                        print(f"  [saved] {best_path}", flush=True)
                 save_sec += _perf() - sv0
                 excluded += _clock() - io_t0
 
             if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
+                save_pending = True
+            if save_pending and nonfinite_consec == 0:  # a save due on a skipped step waits for the next finite step
+                save_pending = False
                 io_t0 = _clock()
                 sv0 = _perf()
                 state_now = train_state()  # snapshot before the save itself is timed
                 # Drive paths: local write now (excluded from the budget), Drive copy continues in the background
-                saved_ckpt = writer.save(save_path, cfg, tok, raw_model, optimizer=optimizer, train_state=state_now)
-                if verbose:
+                saved_ckpt = guarded_save(save_path, optimizer=optimizer, train_state=state_now)
+                if verbose and saved_ckpt is not None:
                     print(f"  [saved] {saved_ckpt}", flush=True)
                 save_sec += _perf() - sv0
                 excluded += _clock() - io_t0
 
+            if early_stop_evals > 0 and evals_since_best >= early_stop_evals:
+                early_stopped = True
+                shown_best = "unknown" if best_step < 0 else str(best_step)
+                print(
+                    f"EARLY_STOP=step {step_idx}: no val improvement > {early_stop_min_delta:g} in {early_stop_evals} evals "
+                    f"(best {best_val_bpb:.4f} at step {shown_best})",
+                    flush=True,
+                )
+                print(
+                    f"[조기 종료] step {step_idx}: 검증 BPB가 {early_stop_evals}회 연속 {early_stop_min_delta:g} 이상 "
+                    f"개선되지 않아 학습을 멈춥니다 (최고 {best_val_bpb:.4f}, step {shown_best})",
+                    flush=True,
+                )
+                break
+
         elapsed = max(1e-6, _clock() - t0)
         train_elapsed_sec = sched_elapsed()
         final_val_loss, final_val_bpb = timed_eval()
+        if final_val_bpb < best_val_bpb:
+            best_step = step_idx
         best_val_bpb = min(best_val_bpb, final_val_bpb)
+        final_state = train_state(train_elapsed_sec)
         sv0 = _perf()
-        if eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
-            writer.save(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state(train_elapsed_sec))
+        if not (nonfinite_stopped or resume_early_stopped) and eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
+            guarded_save(best_path, optimizer=None, train_state=train_state(train_elapsed_sec))
     except BaseException:
         # surface a failed Drive copy without masking the original error (OOM, Ctrl-C, ...)
         n_pending = writer.pending_count()
@@ -848,6 +1180,14 @@ def run_training_torch(
         "step_logs": step_logs,
         "eval_logs": eval_logs,
         "before_samples": before_samples,
+        "nonfinite_skips": nonfinite_total,
+        "nonfinite_stopped": nonfinite_stopped,
+        "amp_skipped": int(amp_skipped_dev.item()),
+        "early_stopped": early_stopped,
+        "resume_early_stopped": resume_early_stopped,
+        "evals_since_best": evals_since_best,
+        "best_step": best_step,
+        "final_train_state": final_state,
     }
 
 
@@ -876,9 +1216,57 @@ def main(argv: list[str] | None = None) -> int:
             "different-shaped final batch, so it is opt-in; 'max-autotune' compiles slower for faster kernels."
         ),
     )
+    parser.add_argument(
+        "--max-nonfinite-skips",
+        type=int,
+        default=20,
+        help=(
+            "Stop training (exit code 1, no checkpoint overwrite) after this many consecutive steps with a NaN/inf loss or "
+            "gradient; values <= 0 behave like 1 (stop at the first). Default 20"
+        ),
+    )
+    parser.add_argument(
+        "--early-stop-evals",
+        type=int,
+        default=0,
+        help=(
+            "Stop when this many consecutive evals fail to improve on the reference val BPB (best at the last reset) by "
+            "more than --early-stop-min-delta; 0 = early stopping off (needs --eval-every > 0)"
+        ),
+    )
+    parser.add_argument(
+        "--early-stop-min-delta",
+        type=float,
+        default=0.002,
+        help="Minimum val BPB improvement that counts for --early-stop-evals. Default 0.002",
+    )
+    parser.add_argument(
+        "--skip-memory-check",
+        action="store_true",
+        default=False,
+        help="Skip the pre-flight RAM estimate (no automatic micro-batch reduction, no early stop when RAM looks too small)",
+    )
+    parser.add_argument(
+        "--skip-disk-check",
+        action="store_true",
+        default=False,
+        help="Do not check before training that the final checkpoint will fit on disk / in RAM (tmpfs)",
+    )
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
+    try:
+        return _main_run(args)
+    except mem_plan.MemoryPlanError as err:
+        mem_plan.fail_exit(err.message, err.exit_code)
+    except CheckpointDiskError as err:  # not expected here (periodic saves are skipped); defensive
+        exit_for_disk_error(err)
+    except CacheIncompleteError as err:
+        mem_plan.fail_exit(str(err), 2)
+    return 1  # pragma: no cover
+
+
+def _main_run(args: Any) -> int:
     res = run_training_torch(
         preset=args.preset,
         norm=args.norm,
@@ -918,6 +1306,11 @@ def main(argv: list[str] | None = None) -> int:
         verbose=True,
         eval_batch_size=args.eval_batch_size,
         compile_mode=args.compile_mode,
+        max_nonfinite_skips=args.max_nonfinite_skips,
+        early_stop_evals=args.early_stop_evals,
+        early_stop_min_delta=args.early_stop_min_delta,
+        skip_memory_check=args.skip_memory_check,
+        skip_disk_check=args.skip_disk_check,
     )
 
     cfg: ModelConfig = res["config"]
@@ -938,6 +1331,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"TOK_PER_SEC={res['tok_per_sec']:.1f}")
     print(f"ELAPSED_SEC={res['elapsed_sec']:.2f}")
     print(f"TRAIN_ELAPSED_SEC={res['train_elapsed_sec']:.2f}")
+    print(f"NONFINITE_SKIPS_TOTAL={res['nonfinite_skips']}")
+    print(f"AMP_SKIPPED_TOTAL={res['amp_skipped']}")
+    if res["nonfinite_stopped"]:
+        print("NOT_SAVED: stopped on non-finite losses; the previous checkpoint is kept / 정상 체크포인트 보존", flush=True)
+        return 1
 
     if args.samples > 0:
         torch.manual_seed(args.seed + 100)
@@ -954,24 +1352,18 @@ def main(argv: list[str] | None = None) -> int:
         for i, s in enumerate(after, start=1):
             print(f"  after {i}: {s}")
 
-    if args.save is not None:
+    if res["resume_early_stopped"]:
+        print("NOT_SAVED: checkpoint was already early-stopped; left untouched / 이미 조기 종료된 체크포인트를 그대로 둡니다", flush=True)
+    elif args.save is not None:
         final_writer = AsyncCheckpointWriter()
-        out_path = final_writer.save(
-            args.save,
-            cfg,
-            tok,
-            model,
-            optimizer=res["optimizer"],
-            train_state={
-                "step_idx": res["total_steps"],
-                "tokens_seen": res["tokens_seen"],
-                "best_val_bpb": res["best_val_bpb"],
-                "optim_name": args.optim,
-                "elapsed_train_sec": res["train_elapsed_sec"],
-                "time_budget": res["time_budget"],
-            },
-        )
-        final_writer.wait()  # Drive copy (if any) must be complete before reporting success
+        try:
+            out_path, _weights_only = save_final_checkpoint(
+                args.save, cfg, tok, model, res["optimizer"], res["final_train_state"], writer=final_writer
+            )
+            final_writer.wait()  # Drive copy (if any) must be complete before reporting success
+        except CheckpointDiskError as err:  # the final checkpoint must exist: clear message, distinct exit code, no traceback
+            print("CHECKPOINT_FAILED_DISK=" + str(args.save), flush=True)
+            exit_for_disk_error(err)
         print(f"CHECKPOINT_SAVED={out_path}")
 
     return 0
