@@ -16,6 +16,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from minibrain.config import PRESETS
 from minibrain.data_prep import corpus_identity  # noqa: E402
 
 
@@ -47,7 +48,9 @@ def resolve_attn_for_tier(requested_attn: str, tier: str) -> str:
     return "gqa"
 
 
-def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> dict[str, Any]:
+def recommend_scale_config(
+    vram_gb: float, requested_preset: str = "auto", attn: str = "gqa", mlp: str = "swiglu"
+) -> dict[str, Any]:
     """Choose sensible Colab GPU defaults based on available VRAM (T4 16GB / L4 24GB / A100 40GB+)."""
     if vram_gb >= 36.0:
         cfg: dict[str, Any] = {
@@ -70,11 +73,17 @@ def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> di
             "vocab_size": 4096,
         }
     elif vram_gb > 0.0:
+        # Micro-batch 64 x accum 1 (same 64-sequence effective batch as the old 16 x 4, and the same windows: the RNG
+        # draws the same 64 starts per step). Measured saved activations for `small` (26,354,176 params, vocab 8192,
+        # block 256, fp16, no checkpointing) at batch 64: gqa/swiglu 4.23 GiB, moe 7.05 GiB, hybrid/sda ~30 GiB (OOM).
+        # So 64 x 1 is used only for gqa + dense MLP; sda/hybrid/moe and `base` keep 16 x 4 (see below). Params + grads +
+        # optimizer state add ~0.4 GB; a periodic checkpoint (weights + Muon momentum + Adam state) is ~230 MB.
+        # Not exactly equivalent for moe (aux loss is computed per micro-batch), which is moot since moe keeps 16 x 4.
         cfg = {
             "tier": "T4_16GB",
             "preset": "small",
-            "batch_size": 16,
-            "grad_accum": 4,
+            "batch_size": 64,
+            "grad_accum": 1,
             "amp": "fp16",
             "use_compile": False,
             "vocab_size": 2048,
@@ -92,6 +101,9 @@ def recommend_scale_config(vram_gb: float, requested_preset: str = "auto") -> di
 
     if requested_preset != "auto":
         cfg["preset"] = requested_preset
+    if cfg["tier"] == "T4_16GB" and (cfg["preset"] == "base" or attn in ("sda", "hybrid") or mlp == "moe"):
+        # base needs ~4-5x the activation memory per sequence; sda/hybrid ~7x and moe ~1.7x that of gqa/swiglu: stay 16 x 4
+        cfg["batch_size"], cfg["grad_accum"] = 16, 4
     return cfg
 
 
@@ -110,12 +122,29 @@ def checkpoint_name(preset: str, attn: str, mlp: str, dataset: str, vocab_size: 
 def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, Any]:
     rec = recommend_scale_config(gpu["vram_gb"], requested_preset=args.preset)
     eff_attn = resolve_attn_for_tier(args.attn, rec["tier"])
+    rec = recommend_scale_config(gpu["vram_gb"], requested_preset=args.preset, attn=eff_attn, mlp=args.mlp)  # batch depends on attn/mlp
     vocab_size = args.vocab_size if args.vocab_size > 0 else rec["vocab_size"]
 
     work_root = args.drive_dir.resolve() if args.drive_dir is not None else (REPO_ROOT / "runs" / "pretrain")
     data_dir = work_root / "data" / f"{args.dataset}_v{vocab_size}"
     batch_size = args.batch_size if args.batch_size > 0 else rec["batch_size"]
     grad_accum = args.grad_accum if args.grad_accum > 0 else rec["grad_accum"]
+    derived = False
+    if args.batch_size > 0 and args.grad_accum <= 0:  # only --batch-size: aim for the tier's effective batch
+        grad_accum = max(1, round(rec["batch_size"] * rec["grad_accum"] / args.batch_size))
+        derived = True
+    elif args.grad_accum > 0 and args.batch_size <= 0:  # only --grad-accum: keep the tier's micro-batch
+        derived = True
+    if derived:
+        tier_eff = rec["batch_size"] * rec["grad_accum"]
+        eff = batch_size * grad_accum
+        block = PRESETS[rec["preset"]]["block_size"]
+        note = "" if eff == tier_eff else f" (티어 기본 {tier_eff}과 다름 / differs from the tier default {tier_eff})"
+        print(
+            f"[안내] batch_size={batch_size} grad_accum={grad_accum} -> 유효 배치 {eff}시퀀스 = {eff * block}토큰/스텝 / "
+            f"effective batch {eff} sequences = {eff * block} tokens/step{note}",
+            flush=True,
+        )
     ckpt_name = checkpoint_name(rec["preset"], eff_attn, args.mlp, args.dataset, vocab_size)
     ckpt_path = work_root / "checkpoints" / ckpt_name
 
@@ -197,8 +226,13 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         train_cmd.extend(["--dropout", str(args.dropout)])
     if args.weight_decay != 0.01:
         train_cmd.extend(["--weight-decay", str(args.weight_decay)])
+    compile_mode = getattr(args, "compile_mode", "default")  # getattr: callers may build their own Namespace
     if rec["use_compile"] or args.compile:
         train_cmd.append("--compile")
+        if compile_mode != "default":  # default == the trainer's own default; only forward an explicit choice
+            train_cmd.extend(["--compile-mode", compile_mode])
+    elif compile_mode != "default":
+        print(f"WARNING: --compile-mode {compile_mode} is ignored because compile is off (pass --compile).", flush=True)
     will_resume = bool(args.resume) and not getattr(args, "fresh", False) and ckpt_path.is_file()
     if will_resume:
         train_cmd.extend(["--load", str(ckpt_path), "--resume"])
@@ -420,6 +454,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--compile", action="store_true", default=False)
+    parser.add_argument(
+        "--compile-mode",
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune"],
+        help=(
+            "torch.compile mode (needs --compile / a compiling tier). 'default' = current behaviour. "
+            "'reduce-overhead' = CUDA graphs: faster launches, but can misbehave with GradScaler/variable final batch, "
+            "so it is never on by default."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", default=False)
     args = parser.parse_args(argv)

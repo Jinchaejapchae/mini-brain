@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import math
 import os
 import random
+import shutil
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -19,11 +25,34 @@ from .config import ModelConfig, build_config
 from .data import encode_stream, load_corpus, split_docs
 from .data_prep import load_cached_dataset
 from .model_torch import ModernGPT
-from .optim_torch import build_optimizer, set_optimizer_lr
+from .optim_torch import build_optimizer, can_use_fused_adamw, set_optimizer_lr
+
+TokenStream = list[int] | np.ndarray
+
+# Checkpoints whose path starts with this prefix are written locally first, then copied to Drive in a background thread.
+DRIVE_PREFIX = os.environ.get("MINIBRAIN_DRIVE_PREFIX", "/content/drive/")
+COMPILE_MODES = ("default", "reduce-overhead", "max-autotune")
 
 
 def _clock() -> float:
     return time.monotonic()
+
+
+def _perf() -> float:
+    """Wall clock for TIME_BREAKDOWN_SEC only (separate from `_clock`, which drives the time budget)."""
+    return time.perf_counter()
+
+
+def as_token_array(stream: TokenStream, vocab_size: int) -> np.ndarray:
+    """Token stream as a numpy array (uint16 when ids fit, else uint32); arrays pass through unchanged."""
+    if isinstance(stream, np.ndarray):
+        return stream
+    if vocab_size <= 0xFFFF:
+        try:
+            return np.asarray(stream, dtype=np.uint16)
+        except OverflowError:
+            pass
+    return np.asarray(stream, dtype=np.uint32)
 
 
 def validate_dropout(dropout: float | None) -> None:
@@ -43,11 +72,13 @@ def assert_same_tokenizer(ckpt_tok: dict[str, Any], data_tok: ByteBPETokenizer, 
         )
 
 
-def _wrap_compile(raw_model: ModernGPT, device: torch.device, use_compile: bool) -> tuple[torch.nn.Module, bool]:
+def _wrap_compile(
+    raw_model: ModernGPT, device: torch.device, use_compile: bool, mode: str = "default"
+) -> tuple[torch.nn.Module, bool]:
     if not use_compile:
         return raw_model, False
     if device.type == "cuda":
-        return torch.compile(raw_model), True  # type: ignore[return-value]
+        return torch.compile(raw_model, mode=mode), True  # type: ignore[return-value]
     print(
         f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
         file=sys.stderr,
@@ -109,15 +140,207 @@ def save_torch_checkpoint(
     return out
 
 
+def is_drive_path(path: Path) -> bool:
+    return os.fspath(path).startswith(DRIVE_PREFIX) or os.fspath(Path(os.path.abspath(path))).startswith(DRIVE_PREFIX)
+
+
+def _stage_dir() -> str:
+    override = os.environ.get("MINIBRAIN_STAGE_DIR")
+    if override:
+        return override
+    return "/content" if os.path.isdir("/content") else tempfile.gettempdir()
+
+
+MAX_CONSECUTIVE_COPY_FAILURES = 3
+
+
+class AsyncCheckpointWriter:
+    """Checkpoint saver. Normal paths: plain atomic `save_torch_checkpoint`. Drive paths (DRIVE_PREFIX): write the file
+    to a local staging dir first (fast, synchronous), then queue a copy to Drive for ONE background FIFO worker (one file
+    at a time, temp name + `os.replace`, so the Drive file is always the old or the complete new checkpoint). `save()` never
+    waits for earlier copies. A queued copy is dropped (and its stage file deleted) when a newer one for the same
+    destination is queued. `wait()` drains the queue and re-raises failed copies. A failed copy logs to stderr at once and
+    keeps its stage file (the only good copy), but only the newest one per destination. After
+    MAX_CONSECUTIVE_COPY_FAILURES failures in a row `save()` raises so training stops instead of filling the local disk."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: collections.deque[tuple[Path, Path]] = collections.deque()
+        self._worker: threading.Thread | None = None
+        self._fatal: list[str] = []  # internal worker errors (always raised by wait())
+        self._recovered: list[str] = []  # destinations whose earlier failed copy was later superseded by a success
+        self._failed: dict[Path, tuple[Path, str]] = {}  # dest -> (newest kept stage file, error) of a standing failure
+        self._consecutive_failures = 0
+
+    @staticmethod
+    def _unlink(p: Path) -> None:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._queue) + (1 if self._worker is not None else 0)
+
+    def _start_worker_locked(self) -> None:
+        self._worker = threading.Thread(target=self._run, name="ckpt-drive-copy")  # non-daemon: finishes at exit
+        self._worker.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if not self._queue:
+                        # Idle exit: clear `_worker` in the SAME locked block as the emptiness check, so a concurrent
+                        # save() either enqueued before (we see it) or sees `_worker is None` and starts a new worker.
+                        self._worker = None
+                        return
+                    stage, dest = self._queue.popleft()
+                try:
+                    self._copy(stage, dest)
+                except BaseException as e:  # noqa: BLE001 - never let the worker die with jobs queued
+                    with self._lock:
+                        self._fatal.append(f"{dest} (worker error {e!r}); local copy kept at {stage}")
+        finally:
+            # Only abnormal exits get here with work left (the normal idle exit already cleared `_worker`).
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                if self._queue and self._worker is None:
+                    try:
+                        self._start_worker_locked()  # keep draining instead of dropping jobs
+                    except BaseException as e:  # noqa: BLE001
+                        dropped = ", ".join(f"{d} (local copy kept at {st})" for st, d in self._queue)
+                        self._fatal.append(f"copy worker died and could not restart ({e!r}); dropped: {dropped}")
+                        self._queue.clear()
+
+    def wait(self) -> None:
+        """Drain the queue. Raises only for problems that still stand: a destination whose NEWEST copy failed (its stage
+        file is kept), or an internal worker error. Failures that a later copy to the same destination recovered from are
+        reported as a one-line warning."""
+        while True:
+            with self._lock:
+                t = self._worker
+            if t is None:
+                break
+            t.join()
+            if not t.is_alive():
+                with self._lock:
+                    if self._worker is t:
+                        self._worker = None
+        with self._lock:
+            fatal, self._fatal = self._fatal, []
+            recovered, self._recovered = self._recovered, []
+            standing = [f"{d} ({m}); the complete local copy is kept at {st}" for d, (st, m) in self._failed.items()]
+        if recovered:
+            with contextlib.suppress(Exception):
+                print(
+                    f"[경고] Drive 복사 {len(recovered)}회 실패 후 복구됨 / {len(recovered)} Drive copy failure(s) recovered "
+                    f"by a later copy: {', '.join(sorted(set(recovered)))}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if fatal or standing:
+            raise RuntimeError("background checkpoint copy to Drive failed: " + "; ".join(fatal + standing))
+
+    def _copy(self, stage: Path, dest: Path) -> None:
+        tmp = dest.with_name(f"{dest.name}.tmp")
+        try:
+            shutil.copyfile(stage, tmp)
+            os.replace(tmp, dest)
+        except BaseException as e:  # noqa: BLE001 - logged now, re-raised by wait() if it is still the newest copy
+            msg = repr(e)
+            with contextlib.suppress(Exception):  # e.g. BrokenPipeError after a notebook interrupt: must not kill the worker
+                print(
+                    f"[오류] Drive 체크포인트 복사 실패 / checkpoint copy to Drive FAILED: {dest} ({msg}); "
+                    f"the complete local copy is kept at {stage}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            with self._lock:
+                self._consecutive_failures += 1
+                older = self._failed.get(dest)
+                self._failed[dest] = (stage, msg)
+            if older is not None and older[0] != stage:
+                self._unlink(older[0])  # keep only the newest failed stage file per destination
+            self._unlink(tmp)
+            return
+        self._unlink(stage)
+        with self._lock:
+            self._consecutive_failures = 0
+            stale = self._failed.pop(dest, None)
+            if stale is not None:
+                self._recovered.append(str(dest))
+        if stale is not None:
+            self._unlink(stale[0])  # a newer checkpoint reached Drive: the old failed copy is obsolete
+
+    def save(
+        self,
+        path: Path,
+        cfg: ModelConfig,
+        tok: ByteBPETokenizer,
+        raw_model: ModernGPT,
+        optimizer: torch.optim.Optimizer | None = None,
+        train_state: dict[str, Any] | None = None,
+    ) -> Path:
+        if not is_drive_path(path):
+            return save_torch_checkpoint(path, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state)
+        with self._lock:
+            if self._consecutive_failures >= MAX_CONSECUTIVE_COPY_FAILURES:
+                kept = ", ".join(f"{d} <- {st}" for d, (st, _) in self._failed.items())
+                raise RuntimeError(
+                    f"[오류] Drive 체크포인트 복사가 연속 {self._consecutive_failures}번 실패해 학습을 중단합니다 "
+                    f"(Drive 용량/연결 확인; 로컬 사본은 보존됨) / checkpoint copy to Drive failed "
+                    f"{self._consecutive_failures} times in a row; stopping training. Destination <- kept local file: {kept}"
+                )
+        dest = Path(os.path.abspath(path))
+        stage_dir = Path(_stage_dir())
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        fd, stage_name = tempfile.mkstemp(prefix=f"{dest.name}.", suffix=".stage", dir=stage_dir)
+        os.close(fd)
+        stage = Path(stage_name)
+        save_torch_checkpoint(stage, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state)  # local, synchronous
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            for old_stage, old_dest in [j for j in self._queue if j[1] == dest]:  # superseded by this newer copy
+                self._queue.remove((old_stage, old_dest))
+                self._unlink(old_stage)
+            self._queue.append((stage, dest))
+            if self._worker is None:
+                self._start_worker_locked()
+        return dest
+
+
+def byte_len_lut(tok: ByteBPETokenizer, min_size: int = 0) -> np.ndarray:
+    n = max(int(tok.vocab_size), int(min_size))
+    return np.fromiter((tok.token_byte_len(i) for i in range(n)), dtype=np.int64, count=n)
+
+
+def val_target_bytes(tok: ByteBPETokenizer, val_stream: TokenStream, max_val_tokens: int = 0) -> int:
+    """Total byte length of the eval targets (tokens 1..val_limit): identical to summing `tok.total_byte_len` per window."""
+    val_limit = len(val_stream) - 1
+    if max_val_tokens > 0:
+        val_limit = min(val_limit, max_val_tokens)
+    if val_limit <= 0:
+        return 0
+    ids = np.asarray(val_stream[1 : val_limit + 1])
+    return int(byte_len_lut(tok, int(ids.max()) + 1)[ids].sum())
+
+
 @torch.no_grad()
 def evaluate_torch(
     model: ModernGPT,
-    val_stream: list[int],
+    val_stream: TokenStream,
     tok: ByteBPETokenizer,
     device: torch.device,
     amp_dtype: torch.dtype | None = None,
     max_val_tokens: int = 0,
+    eval_batch_size: int = 32,
+    val_bytes: int | None = None,
 ) -> tuple[float, float]:
+    """Mean val loss and VAL_BPB. Full `block_size` windows run `eval_batch_size` at a time; the trailing partial window
+    runs alone (same windows/targets as one-window-per-forward). `val_bytes` = precomputed `val_target_bytes(...)`."""
     was_training = model.training
     model.eval()
     block_size = model.cfg.block_size
@@ -129,18 +352,28 @@ def evaluate_torch(
     if max_val_tokens > 0:
         val_limit = min(val_limit, max_val_tokens)
 
-    for start in range(0, val_limit, block_size):
-        end = min(start + block_size, val_limit)
-        if end <= start:
-            continue
-        x = torch.tensor(val_stream[start:end], dtype=torch.long, device=device).unsqueeze(0)
-        y = torch.tensor(val_stream[start + 1 : end + 1], dtype=torch.long, device=device)
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            logits, _ = model(x)
-        loss_sum = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y, reduction="sum")
-        total_nats += float(loss_sum.item())
-        total_tokens += y.numel()
-        total_bytes += tok.total_byte_len(val_stream[start + 1 : end + 1])
+    if val_limit > 0:
+        ids = np.asarray(val_stream[: val_limit + 1])
+        bs = max(1, int(eval_batch_size))
+        n_full = val_limit // block_size
+
+        def window_nats(x_np: np.ndarray, y_np: np.ndarray) -> float:
+            x = torch.from_numpy(x_np.astype(np.int64)).to(device)
+            y = torch.from_numpy(y_np.astype(np.int64)).to(device)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                logits, _ = model(x)
+            loss_sum = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.reshape(-1), reduction="sum")
+            return float(loss_sum.item())
+
+        for b0 in range(0, n_full, bs):
+            b1 = min(b0 + bs, n_full)
+            lo, hi = b0 * block_size, b1 * block_size
+            total_nats += window_nats(ids[lo:hi].reshape(b1 - b0, block_size), ids[lo + 1 : hi + 1].reshape(b1 - b0, block_size))
+        tail = n_full * block_size
+        if val_limit > tail:  # final partial window, run on its own
+            total_nats += window_nats(ids[tail:val_limit][None, :], ids[tail + 1 : val_limit + 1][None, :])
+        total_tokens = val_limit
+        total_bytes = val_bytes if val_bytes is not None else int(byte_len_lut(tok, int(ids[1:].max()) + 1)[ids[1:]].sum())
 
     if was_training:
         model.train()
@@ -150,24 +383,29 @@ def evaluate_torch(
 
 
 def _sample_batch(
-    stream: list[int],
+    stream: TokenStream,
     batch_size: int,
     block_size: int,
     rng: random.Random,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    max_start = len(stream) - block_size - 1
+    """Random (x, y) windows. Window starts come from `rng.randint` exactly as before (reproducible/resumable); the
+    gather is one numpy fancy-index of `block_size + 1` tokens per window, split into x (first block) and y (shifted)."""
+    arr = stream if isinstance(stream, np.ndarray) else np.asarray(stream)
+    max_start = len(arr) - block_size - 1
     if max_start <= 0:
-        eff_len = len(stream) - 1
-        x_row = stream[:eff_len]
-        y_row = stream[1 : eff_len + 1]
-        x = torch.tensor([x_row] * batch_size, dtype=torch.long, device=device)
-        y = torch.tensor([y_row] * batch_size, dtype=torch.long, device=device)
-        return x, y
-    starts = [rng.randint(0, max_start) for _ in range(batch_size)]
-    x = torch.tensor([stream[s : s + block_size] for s in starts], dtype=torch.long, device=device)
-    y = torch.tensor([stream[s + 1 : s + 1 + block_size] for s in starts], dtype=torch.long, device=device)
-    return x, y
+        eff_len = len(arr) - 1
+        x_row = torch.from_numpy(arr[:eff_len].astype(np.int64))
+        y_row = torch.from_numpy(arr[1 : eff_len + 1].astype(np.int64))
+        return x_row.repeat(batch_size, 1).to(device), y_row.repeat(batch_size, 1).to(device)
+    starts = np.fromiter((rng.randint(0, max_start) for _ in range(batch_size)), dtype=np.int64, count=batch_size)
+    idx = starts[:, None] + np.arange(block_size + 1, dtype=np.int64)[None, :]
+    win = torch.from_numpy(arr[idx].astype(np.int64))  # (B, block+1) single gather; int64 first (uint16 needs torch>=2.3)
+    if device.type == "cuda":
+        win = win.pin_memory().to(device, non_blocking=True)
+    else:
+        win = win.to(device)
+    return win[:, :-1].contiguous(), win[:, 1:].contiguous()
 
 
 def generate_samples_torch(
@@ -202,12 +440,12 @@ def _prepare_streams(
     corpus_path: Path | None,
     vocab_size: int,
     seed: int,
-    preloaded: tuple[ByteBPETokenizer, list[int], list[int]] | None,
-) -> tuple[ByteBPETokenizer, list[int], list[int]]:
+    preloaded: tuple[ByteBPETokenizer, TokenStream, TokenStream] | None,
+) -> tuple[ByteBPETokenizer, TokenStream, TokenStream]:
     if preloaded is not None:
         return preloaded
     if data_dir is not None:
-        tok, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+        tok, train_stream, val_stream, _ = load_cached_dataset(data_dir, as_numpy=True)
         return tok, train_stream, val_stream
     docs = load_corpus(corpus_path)
     train_docs, val_docs = split_docs(docs, seed=seed)
@@ -240,7 +478,7 @@ def run_training_torch(
     corpus_path: Path | None = None,
     data_dir: Path | None = None,
     load_path: Path | None = None,
-    preloaded: tuple[ByteBPETokenizer, list[int], list[int]] | None = None,
+    preloaded: tuple[ByteBPETokenizer, TokenStream, TokenStream] | None = None,
     prompt: str = "[트랜스포머 구조]",
     temp: float = 0.7,
     top_k: int = 40,
@@ -255,6 +493,8 @@ def run_training_torch(
     dropout: float | None = None,
     weight_decay: float = 0.01,
     verbose: bool = False,
+    eval_batch_size: int = 32,
+    compile_mode: str = "default",
 ) -> dict[str, Any]:
     validate_dropout(dropout)
     torch.manual_seed(seed)
@@ -281,7 +521,7 @@ def run_training_torch(
             data_tok, train_stream, val_stream = preloaded
             assert_same_tokenizer(ckpt["tokenizer"], data_tok, "the preloaded data")
         elif data_dir is not None:
-            data_tok, train_stream, val_stream, _ = load_cached_dataset(data_dir)
+            data_tok, train_stream, val_stream, _ = load_cached_dataset(data_dir, as_numpy=True)
             assert_same_tokenizer(ckpt["tokenizer"], data_tok, f"--data-dir {data_dir}")
         else:
             docs = load_corpus(corpus_path)
@@ -312,6 +552,10 @@ def run_training_torch(
         )
         raw_model = ModernGPT(cfg).to(device)
 
+    train_stream = as_token_array(train_stream, tok.vocab_size)
+    val_stream = as_token_array(val_stream, tok.vocab_size)
+    val_bytes = val_target_bytes(tok, val_stream, max_val_tokens)  # val stream is fixed for the run: count bytes once
+
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     param_count = raw_model.count_parameters()
     if verbose:
@@ -323,14 +567,34 @@ def run_training_torch(
             flush=True,
         )
 
-    init_val_loss, init_val_bpb = evaluate_torch(
-        raw_model,
-        val_stream,
-        tok,
-        device,
-        amp_dtype=amp_dtype,
-        max_val_tokens=max_val_tokens,
-    )
+    # TIME_BREAKDOWN_SEC accounting (this function only; main()'s final --save is excluded). Plain perf_counter with
+    # no extra torch.cuda.synchronize(): every micro-step already
+    # syncs through `micro_loss.item()`, so step/data timings are accurate without adding any per-step sync.
+    perf_run0 = _perf()
+    eval_sec = 0.0
+    eval_calls = 0
+    data_sec = 0.0
+    step_sec = 0.0
+    save_sec = 0.0
+
+    def timed_eval() -> tuple[float, float]:
+        nonlocal eval_sec, eval_calls
+        e0 = _perf()
+        out = evaluate_torch(
+            raw_model,
+            val_stream,
+            tok,
+            device,
+            amp_dtype=amp_dtype,
+            max_val_tokens=max_val_tokens,
+            eval_batch_size=eval_batch_size,
+            val_bytes=val_bytes,
+        )
+        eval_sec += _perf() - e0
+        eval_calls += 1
+        return out
+
+    init_val_loss, init_val_bpb = timed_eval()
     before_samples = generate_samples_torch(
         raw_model,
         tok,
@@ -358,14 +622,25 @@ def run_training_torch(
         if ckpt_opt is not None and train_state.get("optim_name", optim_name) == optim_name:
             fresh_wd = [float(g["weight_decay"]) for g in optimizer.param_groups]
             optimizer.load_state_dict(ckpt_opt)
+            # NOTE: load_state_dict overwrites the group hyper-parameters with the saved ones, including AdamW's `fused`
+            # flag. We keep the checkpoint's flag (an old/CPU checkpoint resumes unfused, matching its CPU step counters).
+            # Forcing fused ON for such a checkpoint is the risky direction, so we never do it. Forcing it OFF is safe:
+            # do that when this device has no fused kernel (e.g. a fused CUDA checkpoint resumed on CPU/MPS).
+            if not can_use_fused_adamw(p for g in optimizer.param_groups for p in g["params"]):
+                for g in optimizer.param_groups:
+                    if "fused" in g:
+                        g["fused"] = False
             # load_state_dict restores the saved weight_decay; re-apply the requested one (no-decay groups stay 0).
             if len(fresh_wd) == len(optimizer.param_groups):
                 for g, wd in zip(optimizer.param_groups, fresh_wd):
                     g["weight_decay"] = wd
 
-    train_model, compiled = _wrap_compile(raw_model, device, use_compile)
+    train_model, compiled = _wrap_compile(
+        raw_model, device, use_compile, **({} if compile_mode == "default" else {"mode": compile_mode})
+    )
 
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
+    writer = AsyncCheckpointWriter()
     best_path: Path | None = None
     if save_path is not None:
         resolved_save = save_path.resolve()
@@ -405,120 +680,143 @@ def run_training_torch(
     total_lbl = "budget" if use_budget else str(steps)
     log_every = 10 if (not use_budget and steps > 20) else max(1, steps // 4)
 
-    t0 = _clock()
-    while True:
-        if resume_budget_exhausted:
-            break
-        if use_budget:
-            elapsed_now = sched_elapsed()
-            if steps_run_session > 0 and elapsed_now >= time_budget:
+    try:
+        t0 = _clock()
+        while True:
+            if resume_budget_exhausted:
                 break
-            lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
-        else:
-            if step_idx >= steps:
-                break
-            lr_t = cosine_lr(step_idx, max(1, steps), lr)
-
-        step_t0 = _clock()
-        set_optimizer_lr(optimizer, lr_t)
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        for _ in range(grad_accum):
-            x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                _, micro_loss = train_model(x, y)
-            assert micro_loss is not None
-            scaled_loss = micro_loss / float(grad_accum)
-            if scaler is not None:
-                scaler.scale(scaled_loss).backward()
+            if use_budget:
+                elapsed_now = sched_elapsed()
+                if steps_run_session > 0 and elapsed_now >= time_budget:
+                    break
+                lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
             else:
-                scaled_loss.backward()
-            accum_loss += float(micro_loss.item()) / float(grad_accum)
-            tokens_seen_session += x.numel()
+                if step_idx >= steps:
+                    break
+                lr_t = cosine_lr(step_idx, max(1, steps), lr)
 
-        if scaler is not None:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            optimizer.step()
+            step_t0 = _clock()
+            perf_step0 = _perf()
+            step_data_sec = 0.0
+            set_optimizer_lr(optimizer, lr_t)
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+            for _ in range(grad_accum):
+                d0 = _perf()
+                x, y = _sample_batch(train_stream, batch_size, cfg.block_size, rng, device)
+                step_data_sec += _perf() - d0
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                    _, micro_loss = train_model(x, y)
+                assert micro_loss is not None
+                scaled_loss = micro_loss / float(grad_accum)
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+                accum_loss += float(micro_loss.item()) / float(grad_accum)
+                tokens_seen_session += x.numel()
 
-        step_idx += 1
-        steps_run_session += 1
-        if compiled and steps_run_session == 1:
-            compile_warmup_sec = _clock() - step_t0
-            excluded += compile_warmup_sec
-            print(f"COMPILE_WARMUP_SEC={compile_warmup_sec:.2f}", flush=True)
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                optimizer.step()
 
-        should_log = (
-            (steps_run_session == 1 or steps_run_session % 20 == 0)
-            if use_budget
-            else (steps_run_session == 1 or step_idx % log_every == 0 or step_idx == steps)
-        )
-        if should_log:
-            step_logs.append((step_idx, accum_loss))
-            if verbose:
-                dt = max(1e-6, _clock() - t0)
-                tps = tokens_seen_session / dt
-                print(
-                    f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s",
-                    flush=True,
-                )
+            step_idx += 1
+            steps_run_session += 1
+            if compiled and steps_run_session == 1:  # whole first step (incl. its data time) is compile_warmup: no double count
+                compile_warmup_sec = _clock() - step_t0
+                excluded += compile_warmup_sec
+                print(f"COMPILE_WARMUP_SEC={compile_warmup_sec:.2f}", flush=True)
+            else:
+                data_sec += step_data_sec
+                step_sec += max(0.0, _perf() - perf_step0 - step_data_sec)
 
-        if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
-            io_t0 = _clock()
-            ev_loss, ev_bpb = evaluate_torch(
-                raw_model,
-                val_stream,
-                tok,
-                device,
-                amp_dtype=amp_dtype,
-                max_val_tokens=max_val_tokens,
+            should_log = (
+                (steps_run_session == 1 or steps_run_session % 20 == 0)
+                if use_budget
+                else (steps_run_session == 1 or step_idx % log_every == 0 or step_idx == steps)
             )
-            eval_logs.append((step_idx, ev_loss, ev_bpb))
-            if verbose:
-                print(
-                    f"  eval step {step_idx:4d} | val_loss={ev_loss:.4f} | val_bpb={ev_bpb:.4f}",
-                    flush=True,
-                )
-            excluded += _clock() - io_t0  # eval time never counts toward the schedule
-            io_t0 = _clock()
-            if ev_bpb < best_val_bpb:
-                best_val_bpb = ev_bpb
-                if best_path is not None:
-                    # weights+config+tokenizer+train_state only: no optimizer state (keeps Drive writes small)
-                    save_torch_checkpoint(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state())
-                    if verbose:
-                        print(f"  [saved] {best_path}", flush=True)
-            excluded += _clock() - io_t0
+            if should_log:
+                step_logs.append((step_idx, accum_loss))
+                if verbose:
+                    dt = max(1e-6, _clock() - t0)
+                    tps = tokens_seen_session / dt
+                    print(
+                        f"  step {step_idx:4d}/{total_lbl:<6} | train_loss={accum_loss:.4f} | tok/s={tps:.0f} | elapsed={dt:.1f}s",
+                        flush=True,
+                    )
 
-        if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
-            io_t0 = _clock()
-            state_now = train_state()  # snapshot before the save itself is timed
-            saved_ckpt = save_torch_checkpoint(
-                save_path, cfg, tok, raw_model, optimizer=optimizer, train_state=state_now
-            )
-            if verbose:
-                print(f"  [saved] {saved_ckpt}", flush=True)
-            excluded += _clock() - io_t0
+            if eval_every > 0 and steps_run_session > 0 and step_idx % eval_every == 0:
+                io_t0 = _clock()
+                ev_loss, ev_bpb = timed_eval()
+                eval_logs.append((step_idx, ev_loss, ev_bpb))
+                if verbose:
+                    print(
+                        f"  eval step {step_idx:4d} | val_loss={ev_loss:.4f} | val_bpb={ev_bpb:.4f}",
+                        flush=True,
+                    )
+                excluded += _clock() - io_t0  # eval time never counts toward the schedule
+                io_t0 = _clock()
+                sv0 = _perf()
+                if ev_bpb < best_val_bpb:
+                    best_val_bpb = ev_bpb
+                    if best_path is not None:
+                        # weights+config+tokenizer+train_state only: no optimizer state (keeps Drive writes small)
+                        writer.save(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state())
+                        if verbose:
+                            print(f"  [saved] {best_path}", flush=True)
+                save_sec += _perf() - sv0
+                excluded += _clock() - io_t0
 
-    elapsed = max(1e-6, _clock() - t0)
-    train_elapsed_sec = sched_elapsed()
-    final_val_loss, final_val_bpb = evaluate_torch(
-        raw_model,
-        val_stream,
-        tok,
-        device,
-        amp_dtype=amp_dtype,
-        max_val_tokens=max_val_tokens,
-    )
-    best_val_bpb = min(best_val_bpb, final_val_bpb)
-    if eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
-        save_torch_checkpoint(
-            best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state(train_elapsed_sec)
-        )
+            if save_every > 0 and save_path is not None and steps_run_session > 0 and step_idx % save_every == 0:
+                io_t0 = _clock()
+                sv0 = _perf()
+                state_now = train_state()  # snapshot before the save itself is timed
+                # Drive paths: local write now (excluded from the budget), Drive copy continues in the background
+                saved_ckpt = writer.save(save_path, cfg, tok, raw_model, optimizer=optimizer, train_state=state_now)
+                if verbose:
+                    print(f"  [saved] {saved_ckpt}", flush=True)
+                save_sec += _perf() - sv0
+                excluded += _clock() - io_t0
+
+        elapsed = max(1e-6, _clock() - t0)
+        train_elapsed_sec = sched_elapsed()
+        final_val_loss, final_val_bpb = timed_eval()
+        best_val_bpb = min(best_val_bpb, final_val_bpb)
+        sv0 = _perf()
+        if eval_every > 0 and best_path is not None and final_val_bpb <= best_val_bpb:
+            writer.save(best_path, cfg, tok, raw_model, optimizer=None, train_state=train_state(train_elapsed_sec))
+    except BaseException:
+        # surface a failed Drive copy without masking the original error (OOM, Ctrl-C, ...)
+        n_pending = writer.pending_count()
+        if n_pending > 0:
+            print(f"[알림] Drive 복사 {n_pending}개 끝나기를 기다립니다 / waiting for {n_pending} pending Drive copies", flush=True)
+        try:
+            writer.wait()
+        except RuntimeError as copy_err:
+            print(f"[경고] {copy_err}", file=sys.stderr, flush=True)
+        raise
+    writer.wait()  # the last Drive copy must finish (and surface any error) before we return
+    save_sec += _perf() - sv0
+
+    total_sec = _perf() - perf_run0
+    other_sec = max(0.0, total_sec - data_sec - step_sec - eval_sec - save_sec - compile_warmup_sec)
+    time_breakdown = {
+        "data": data_sec,
+        "step": step_sec,
+        "eval": eval_sec,
+        "save": save_sec,
+        "compile_warmup": compile_warmup_sec,
+        "other": other_sec,
+    }
+    eval_sec_per_call = eval_sec / max(1, eval_calls)
+    if verbose:
+        print("TIME_BREAKDOWN_SEC=" + " ".join(f"{k}:{v:.2f}" for k, v in time_breakdown.items()), flush=True)
+        print(f"EVAL_SEC_PER_CALL={eval_sec_per_call:.3f}", flush=True)
 
     return {
         "model": raw_model,
@@ -543,6 +841,9 @@ def run_training_torch(
         "time_budget": float(time_budget) if use_budget else 0.0,
         "resume_budget_exhausted": resume_budget_exhausted,
         "compile_warmup_sec": compile_warmup_sec,
+        "time_breakdown_sec": time_breakdown,
+        "eval_sec_per_call": eval_sec_per_call,
+        "eval_calls": eval_calls,
         "tok_per_sec": tokens_seen_session / elapsed,
         "step_logs": step_logs,
         "eval_logs": eval_logs,
@@ -559,6 +860,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Model dropout in [0,1). Omitted: keep the checkpoint's on --load (0.0 for a fresh run); explicit value (incl. 0.0) overrides",
     )
     parser.add_argument("--weight-decay", type=float, default=0.01, help="Optimizer weight decay")
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=32,
+        help="Validation windows per forward pass. Results equal the one-window-per-forward eval up to floating-point rounding (exact on CPU fp32; last-bit differences possible under fp16 on GPU); larger is faster. Default 32",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        default="default",
+        choices=list(COMPILE_MODES),
+        help=(
+            "torch.compile mode when --compile is set (CUDA only). 'default' = current behaviour. "
+            "'reduce-overhead' uses CUDA graphs (less launch overhead) but can misbehave with GradScaler or a "
+            "different-shaped final batch, so it is opt-in; 'max-autotune' compiles slower for faster kernels."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
@@ -599,6 +916,8 @@ def main(argv: list[str] | None = None) -> int:
         dropout=args.dropout,
         weight_decay=args.weight_decay,
         verbose=True,
+        eval_batch_size=args.eval_batch_size,
+        compile_mode=args.compile_mode,
     )
 
     cfg: ModelConfig = res["config"]
@@ -636,7 +955,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  after {i}: {s}")
 
     if args.save is not None:
-        out_path = save_torch_checkpoint(
+        final_writer = AsyncCheckpointWriter()
+        out_path = final_writer.save(
             args.save,
             cfg,
             tok,
@@ -651,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
                 "time_budget": res["time_budget"],
             },
         )
+        final_writer.wait()  # Drive copy (if any) must be complete before reporting success
         print(f"CHECKPOINT_SAVED={out_path}")
 
     return 0
