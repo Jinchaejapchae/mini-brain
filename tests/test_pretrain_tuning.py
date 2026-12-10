@@ -164,22 +164,33 @@ def test_notebook_cell3_checkpoint_picker(tmp_path: Path) -> None:
 
     nb = json.loads((REPO_ROOT / "colab" / "MiniBrain_Step5_Colab.ipynb").read_text(encoding="utf-8"))
     src = "".join(nb["cells"][3]["source"])
-    start = src.index("def pick_pretrain_ckpt")
+    start = src.index("PRETRAIN_TAG =")
     end = src.index("drive_root = Path")
     ns: dict = {}
     exec("from pathlib import Path\n" + src[start:end], ns)  # noqa: S102
     pick = ns["pick_pretrain_ckpt"]
+    assert ns["PRETRAIN_TAG"] == "small_gqa_swiglu_hf_v8192"
 
     assert pick(tmp_path) is None
     names = ["minibrain_small_gqa_swiglu.pt", "minibrain_small_gqa_swiglu_hf_v8192.pt",
              "minibrain_small_gqa_swiglu.best.pt", "minibrain_small_gqa_swiglu_hf_v8192.best.pt",
-             "minibrain_sft.pt", "minibrain_sft.best.pt", "minibrain_grpo.pt"]
+             "minibrain_small_gqa_swiglu_hf_v4096.best.pt", "minibrain_nano_gqa_swiglu_hf_v8192.best.pt", "minibrain_nano_gqa_swiglu_hf_v8192.pt", "minibrain_small_gqa_swiglu_wiki-ko_v8192.best.pt",
+             "minibrain_sft.pt", "minibrain_sft.best.pt", "minibrain_sft_hf_v8192.pt", "minibrain_grpo.pt"]
     for i, n in enumerate(names):
         f = tmp_path / n
         f.write_bytes(b"x")
-        os.utime(f, (1000 + i, 1000 + i))
+        os.utime(f, (1000 + i, 1000 + i))  # non-matching tags are newer than the matching ones
     assert pick(tmp_path).name == "minibrain_small_gqa_swiglu_hf_v8192.best.pt"
     (tmp_path / "minibrain_small_gqa_swiglu_hf_v8192.best.pt").unlink()
-    (tmp_path / "minibrain_small_gqa_swiglu.best.pt").unlink()
     assert pick(tmp_path).name == "minibrain_small_gqa_swiglu_hf_v8192.pt"
+    (tmp_path / "minibrain_small_gqa_swiglu_hf_v8192.pt").unlink()
+    assert pick(tmp_path) is None  # only other-tag / legacy / sft files remain
+    assert pick(tmp_path, tag="nano_gqa_swiglu_hf_v8192").name == "minibrain_nano_gqa_swiglu_hf_v8192.best.pt"
     assert "SFT_BASE_CKPT=" in src
+
+
+def test_notebook_cell2_flags() -> None:
+    nb = json.loads((REPO_ROOT / "colab" / "MiniBrain_Step5_Colab.ipynb").read_text(encoding="utf-8"))
+    src = "".join(nb["cells"][2]["source"])
+    assert '"--bpe-sample-bytes", "8388608"' in src
+    assert '"--max-val-tokens", "65536"' in src

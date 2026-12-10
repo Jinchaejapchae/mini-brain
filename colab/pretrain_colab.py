@@ -190,7 +190,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
     ]
     if args.time_budget > 0:
         train_cmd.extend(["--time-budget", str(args.time_budget)])
-    if args.dropout != 0.0:
+    if args.dropout is not None:  # forwarded whenever the user passed it (incl. 0.0, which overrides a checkpoint's dropout)
         train_cmd.extend(["--dropout", str(args.dropout)])
     if args.weight_decay != 0.01:
         train_cmd.extend(["--weight-decay", str(args.weight_decay)])
@@ -209,6 +209,59 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "prep_cmd": prep_cmd,
         "train_cmd": train_cmd,
     }
+
+
+def data_request(args: argparse.Namespace, vocab_size: int) -> dict[str, Any]:
+    """Settings that determine the cached token streams (compared against meta.json of an existing cache)."""
+    req: dict[str, Any] = {
+        "dataset": args.dataset,
+        "vocab_size_requested": int(vocab_size),
+        "bpe_sample_bytes": int(args.bpe_sample_bytes),
+        "seed": int(args.seed),
+    }
+    if args.dataset == "hf":
+        req["hf_dataset"] = args.hf_dataset or "wikimedia/wikipedia"
+        req["hf_config"] = args.hf_config or None
+        req["hf_max_docs"] = int(args.hf_max_docs)
+    return req
+
+
+def cache_rebuild_reason(data_dir: Path, request: dict[str, Any]) -> str | None:
+    """None if the cache in data_dir is complete and matches the request; else a short reason to rebuild it."""
+    if not ((data_dir / "train.bin").is_file() and (data_dir / "val.bin").is_file()):
+        return "no_cache"
+    try:
+        meta = json.loads((data_dir / "meta.json").read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError("meta.json is not an object")
+    except (OSError, ValueError):
+        return "meta_missing_or_unreadable"
+    if not (data_dir / "bpe.json").is_file():
+        return "bpe_json_missing"
+    keys = ["dataset", "vocab_size_requested", "bpe_sample_bytes", "seed"]
+    if request["dataset"] == "hf":
+        keys += ["hf_dataset", "hf_config", "hf_max_docs"]
+    for key in keys:
+        if key not in meta:
+            if key == "vocab_size_requested":  # legacy cache: fall back to the realised vocab size in meta
+                if "vocab_size" in meta and int(meta["vocab_size"]) > int(request[key]):
+                    return f"vocab_size meta={meta['vocab_size']} requested={request[key]}"
+                continue
+            if request["dataset"] == "hf" or key == "dataset":
+                return f"meta_lacks_field {key}"
+            continue
+        if meta[key] != request[key]:
+            return f"{key} meta={meta[key]!r} requested={request[key]!r}"
+    return None
+
+
+def clear_cache_files(data_dir: Path) -> None:
+    """Remove only this cache dir's own outputs so an interrupted rebuild is never mistaken for a valid cache."""
+    for name in ("meta.json", "train.bin", "val.bin", "bpe.json"):
+        try:
+            (data_dir / name).unlink()
+        except FileNotFoundError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -233,7 +286,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--optim", default="muon", choices=["adamw", "muon"])
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--time-budget", type=int, default=0, help="Wall-clock seconds for training (0 = use --steps)")
-    parser.add_argument("--dropout", type=float, default=0.0)
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=None,
+        help="Dropout in [0,1). Omitted: not forwarded (checkpoint value kept on resume, 0.0 for a fresh run)",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--batch-size", type=int, default=0, help="0 = GPU tier default")
     parser.add_argument("--grad-accum", type=int, default=0, help="0 = GPU tier default")
@@ -247,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", default=False)
     args = parser.parse_args(argv)
+    if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
+        parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
 
     gpu = detect_gpu_profile()
     plan = build_commands(args, gpu)
@@ -273,7 +333,11 @@ def main(argv: list[str] | None = None) -> int:
 
     child_env = dict(os.environ, PYTHONUNBUFFERED="1")
     data_dir = Path(plan["data_dir"])
-    if not ((data_dir / "train.bin").is_file() and (data_dir / "val.bin").is_file()):
+    reason = cache_rebuild_reason(data_dir, data_request(args, plan["vocab_size"]))
+    if reason is not None:
+        if reason != "no_cache":
+            print(f"CACHE_REBUILD reason={reason} dir={data_dir}", flush=True)
+            clear_cache_files(data_dir)
         sys.stdout.flush()
         p_prep = subprocess.run(plan["prep_cmd"], cwd=REPO_ROOT, env=child_env, check=False)
         if p_prep.returncode != 0:
