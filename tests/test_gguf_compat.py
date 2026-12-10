@@ -390,3 +390,88 @@ def test_colab_duplicate_basenames_and_summary(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "POCKETPAL_SUMMARY made=2 already_compatible=0 skipped_mmproj=1 failed=1" in out
     assert "WARNING:" in out
+
+
+def test_colab_export_finds_sibling_gguf_dir(tmp_path, capsys):
+    mod = _load_colab_script()
+    gguf_dir, drive = tmp_path / "gguf", tmp_path / "drive"
+    gguf_dir.mkdir()
+    (gguf_dir / "config.json").write_text("{}")  # merged HF model only, no GGUF
+    sib = tmp_path / "gguf_gguf"
+    sib.mkdir()
+    build_fused(sib / "Qwen.Q4_K_M.gguf")
+    copied = mod.export_gguf_files(gguf_dir, drive)
+    assert sorted(p.name for p in copied) == ["Qwen.Q4_K_M-pocketpal.gguf", "Qwen.Q4_K_M.gguf"]
+    assert (sib / "Qwen.Q4_K_M-pocketpal.gguf").exists()
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert f"GGUF_EXPORT_DIR={sib}" in lines and f"GGUF_EXPORT_DIR={gguf_dir}" not in lines
+    assert "DRIVE_COPIED=" in out
+
+
+def test_colab_export_same_basename_in_both_roots(tmp_path):
+    mod = _load_colab_script()
+    gguf_dir, drive = tmp_path / "gguf", tmp_path / "drive"
+    gguf_dir.mkdir()
+    sib = tmp_path / "gguf_gguf"
+    (sib / "x").mkdir(parents=True)
+    build_fused(gguf_dir / "model.gguf")
+    build_fused(sib / "model.gguf")
+    build_fused(sib / "x" / "model.gguf")
+    copied = mod.export_gguf_files(gguf_dir, drive)
+    names = [p.name for p in copied]
+    assert len(names) == len(set(names)) == 6
+    assert "model.gguf" in names and "gguf_gguf__model.gguf" in names and "gguf_gguf__x__model.gguf" in names
+    assert all(p.exists() for p in copied)
+
+
+def test_colab_export_no_gguf_raises(tmp_path, capsys):
+    mod = _load_colab_script()
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        mod.export_gguf_files(gguf_dir, tmp_path / "drive")
+    cap = capsys.readouterr()
+    assert "ERROR:" in cap.out and str(gguf_dir) in cap.out and "gguf_gguf" in cap.out
+    assert "[오류]" in cap.err
+
+
+def test_clear_stale_gguf(tmp_path, capsys):
+    mod = _load_colab_script()
+    gguf_dir = tmp_path / "gguf"
+    sib = tmp_path / "gguf_gguf"
+    gguf_dir.mkdir()
+    sib.mkdir()
+    (sib / "old.gguf").write_bytes(b"x")
+    (gguf_dir / "old2.gguf").write_bytes(b"x")
+    (gguf_dir / "config.json").write_text("{}")
+    removed = mod.clear_stale_gguf(gguf_dir)
+    assert sorted(p.name for p in removed) == ["old.gguf", "old2.gguf"]
+    assert not list(tmp_path.rglob("*.gguf")) and (gguf_dir / "config.json").exists()
+    assert f"STALE_GGUF_REMOVED={sib / 'old.gguf'}" in capsys.readouterr().out
+    assert mod.clear_stale_gguf(tmp_path / "none") == []
+
+
+def test_colab_export_skips_f16_intermediate(tmp_path, capsys):
+    mod = _load_colab_script()
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    build_fused(gguf_dir / "m.F16.gguf")
+    build_fused(gguf_dir / "m.Q4_K_M.gguf")
+    (gguf_dir / "m-mmproj-F16.gguf").write_bytes(b"GGUFjunk")
+    copied = mod.export_gguf_files(gguf_dir, tmp_path / "d", quant="q4_k_m")
+    assert sorted(p.name for p in copied) == ["m-mmproj-F16.gguf", "m.Q4_K_M-pocketpal.gguf", "m.Q4_K_M.gguf"]
+    assert f"SKIP_INTERMEDIATE={gguf_dir / 'm.F16.gguf'}" in capsys.readouterr().out
+    copied = mod.export_gguf_files(gguf_dir, tmp_path / "d2", quant="f16")
+    assert "m.F16.gguf" in {p.name for p in copied}
+    copied = mod.export_gguf_files(gguf_dir, tmp_path / "d3")  # quant None: export all
+    assert "m.F16.gguf" in {p.name for p in copied}
+
+
+def test_colab_export_only_intermediate_raises(tmp_path):
+    mod = _load_colab_script()
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    build_fused(gguf_dir / "m-BF16.gguf")
+    with pytest.raises(FileNotFoundError):
+        mod.export_gguf_files(gguf_dir, None, quant="q4_k_m")
