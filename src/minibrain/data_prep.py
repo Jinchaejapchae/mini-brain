@@ -419,6 +419,7 @@ def prepare_dataset(
     hf_text_field: str = "text",
     hf_max_docs: int = 20000,
     verbose: bool = False,
+    pretok: str = "legacy",
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     out = out_dir.resolve()
@@ -485,7 +486,7 @@ def prepare_dataset(
                         flush=True,
                     )
         bpe_text = _sample_bpe_text(train_docs, bpe_sample_bytes=bpe_effective)
-        tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size)
+        tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size, **({"pretok": pretok} if pretok != "legacy" else {}))
         del bpe_text
 
         if verbose:
@@ -522,6 +523,8 @@ def prepare_dataset(
             "val_bytes": val_bytes,
             "elapsed_sec": round(elapsed, 3),
         }
+        if pretok != "legacy":  # recorded only for non-default tokenizers, so existing meta.json files are unchanged
+            meta["pretok"] = pretok
         if auto_capped:  # recorded next to the requested value; `bpe_sample_bytes` keeps the REQUEST so cache keys are unchanged
             meta["bpe_sample_bytes_effective"] = bpe_effective
             meta["bpe_auto_capped"] = True
@@ -600,6 +603,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--wiki-articles", type=int, default=60)
+    parser.add_argument(
+        "--pretok",
+        choices=["legacy", "gpt2"],
+        default="legacy",
+        help="pre-tokenizer: legacy (default, unchanged) or gpt2 (GPT-2 regex; needed for the exact tokenization in llama.cpp / GGUF)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -638,6 +647,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
         hf_text_field=args.hf_text_field,
         hf_max_docs=args.hf_max_docs,
         verbose=True,
+        pretok=args.pretok,
     )
     return info
 

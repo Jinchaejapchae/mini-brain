@@ -77,9 +77,10 @@ def assert_same_tokenizer(ckpt_tok: dict[str, Any], data_tok: ByteBPETokenizer, 
     """Raise if the dataset tokenizer differs from the checkpoint's (token ids would be meaningless)."""
     a = [tuple(int(v) for v in m) for m in ckpt_tok["merges"]]
     b = [tuple(int(v) for v in m) for m in data_tok.to_dict()["merges"]]
-    if a != b:
+    pa, pb = str(ckpt_tok.get("pretok", "legacy")), str(getattr(data_tok, "pretok", "legacy"))  # no key = legacy: old checkpoints stay compatible
+    if a != b or pa != pb:
         raise ValueError(
-            f"Tokenizer mismatch: the checkpoint tokenizer ({len(a)} merges) differs from the "
+            f"Tokenizer mismatch{'' if pa == pb else f' (pre-tokenizer {pa!r} vs {pb!r})'}: the checkpoint tokenizer ({len(a)} merges) differs from the "
             f"tokenizer of {source} ({len(b)} merges, vocab={data_tok.vocab_size}). Use the data dir the checkpoint was "
             "trained on, or start a fresh run without --load."
         )
