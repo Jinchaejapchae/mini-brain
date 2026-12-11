@@ -1,0 +1,660 @@
+"""Hardware tiers (low / mid / high): fixed model size per tier, defaults, budgets and the open-core plugin hook.
+
+A tier is a frozen `TierProfile`: the model preset and architecture, default training hyper-parameters, and a
+`TierBudget` (parameters, training RAM, Q4 file size, generation cost). A tier's model size is FIXED: new skills go in
+as data or merged LoRA weights, never as extra runtime cost, and tests/test_tier_budgets.py fails when a preset grows past
+its budget unless the budget is raised on purpose.
+
+    python -m minibrain.train_torch --tier auto ...      # also sft_torch / grpo_torch; explicit flags still win
+    python -m minibrain.tiers                            # print the detected tier and all profiles
+
+Nothing changes without ``--tier``: the CLIs keep their old defaults.
+
+Open-core extension point
+-------------------------
+The core ships ``low`` completely plus default ``mid`` / ``high`` PROFILES (sizes only, no trained weights, no premium
+data). A separate package can add or override profiles and register extra resources, without editing this repo, through
+the entry-point group ``minibrain.tiers``. In its pyproject.toml::
+
+    [project.entry-points."minibrain.tiers"]
+    pro = "minibrain_pro:register"
+
+``register()`` (or a module-level dict/list) returns ``{"profiles": {"mid": TierProfile(...), ...}, "resources": {"name": obj}}``
+(either key optional; ``profiles`` may also be a list, and a single TierProfile is accepted). Names are lower-cased; every
+profile is validated (known preset/attn/mlp/norm/pos/optim/amp, positive sizes) and an invalid one skips that plugin. A profile named ``mid`` or ``high`` replaces the
+core default (one ``TIER_OVERRIDDEN=`` line is printed); ``low`` is the open-source tier and cannot be replaced (the plugin is
+skipped with a reason); a new name adds a tier (``rank`` orders it for ``auto``). Look resources up with ``get_resource(name)``. A broken
+plugin prints one warning and is skipped; it never stops the low tier. There is deliberately no licence check here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import math
+import sys
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable
+
+from . import hw
+from .brand import PRODUCT_NAME
+from .config import PRESETS, ModelConfig, build_config
+
+ENTRY_POINT_GROUP = "minibrain.tiers"
+PROTECTED_TIER = "low"  # the open-source tier: plugins may not replace it
+MB = 1024 * 1024
+GIB = 1024**3
+TORCH_BASELINE_MB = 220  # interpreter + torch import, measured; mem_plan.estimate_bytes excludes it (see mem_plan docstring)
+Q4_0_BYTES_PER_32 = 18  # ggml Q4_0: 32 weights = 16 bytes of nibbles + one fp16 scale
+
+
+@dataclass(frozen=True)
+class TierBudget:
+    """Upper limits for one tier. Tests assert the profile's computed numbers stay inside them."""
+
+    max_params: int
+    max_train_ram_mb: float  # mem_plan estimate + torch baseline, at the profile's batch/eval batch
+    max_q4_mb: float  # Q4_0 file size estimate
+    max_gflops_per_token: float  # decode cost proxy at full context
+    max_kv_cache_kb: float  # decode state (K/V or SDA state, fp32) at block_size
+
+
+@dataclass(frozen=True)
+class TierProfile:
+    name: str
+    rank: int  # larger = bigger machine; `auto` picks the highest rank that fits
+    title: str
+    audience: str
+    min_device: str  # human-readable minimum device (tier_report / README)
+    # hardware gate used by `auto`
+    min_ram_gb: float  # GiB of RAM visible to the process (cgroup limit applied)
+    min_cpus: int
+    min_vram_gb: float  # > 0: needs CUDA with at least this much GPU memory
+    apple_ok: bool  # an Apple M chip (MPS) satisfies min_cpus
+    # model
+    preset: str
+    vocab_size: int
+    attn: str
+    mlp: str
+    norm: str
+    pos: str
+    # pretraining defaults
+    optim: str
+    amp: str
+    lr: float
+    batch_size: int
+    grad_accum: int
+    steps: int
+    time_budget: float
+    eval_every: int
+    eval_batch_size: int
+    max_val_tokens: int
+    # post-training defaults
+    sft_steps: int
+    sft_batch_size: int
+    grpo_steps: int
+    grpo_group_size: int
+    grpo_max_new_tokens: int
+    kv_cache: bool  # decode with the KV cache under this tier
+    budget: TierBudget
+    note: str = ""
+    resources: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    @property
+    def block_size(self) -> int:
+        return int(PRESETS[self.preset]["block_size"])
+
+    def model_config(self, vocab_size: int | None = None) -> ModelConfig:
+        return build_config(
+            preset=self.preset,
+            vocab_size=self.vocab_size if vocab_size is None else vocab_size,
+            norm=self.norm,  # type: ignore[arg-type]
+            pos=self.pos,  # type: ignore[arg-type]
+            mlp=self.mlp,  # type: ignore[arg-type]
+            attn=self.attn,  # type: ignore[arg-type]
+        )
+
+
+# ----------------------------------------------------------------------------------------------- core profiles
+# Sizes come from MEASUREMENTS on a 1-core CPU (scripts/tier_report.py reproduces them; fp32 AdamW, batch as listed):
+#   nano  v2048  2.0 M params  train ~460-540 MB RSS @ b8, ~5-7k tok/s, decode ~350 tok/s, Q4 ~1.1 MB
+#   small v8192 26.4 M params  b8 est ~2.4 GB (b2 measured 0.87-0.93 GB), decode ~44 tok/s on 1 core, Q4 ~14 MB
+#   base  v16384 88 M params  b16 est ~8 GB VRAM (fp16 activations), decode 12 tok/s on 1 core, Q4 ~47 MB
+# low = nano: the only preset that trains on ONE core in well under 1 GB (small needs 780+ MB for batch 1 alone, 612 tok/s)
+# and it leaves the phone budget (3-4 GB RAM, ~2 GB app limit, Q4 well under 150 MB) almost untouched, so skills (LoRA/data)
+# can be added without leaving the tier. mid = small (8-16 GB RAM, 4+ cores / Apple M). high = base (16 GB+ GPU).
+_LOW = TierProfile(
+    name="low", rank=0, title="Low", audience="No GPU, 2-4 GB RAM, 1-2 cores; runs on an old phone (3-4 GB RAM)",
+    min_device="1 CPU core, 2 GB RAM (train < 1 GB; phone: 3-4 GB RAM, ~2 GB app limit)",
+    min_ram_gb=0.0, min_cpus=1, min_vram_gb=0.0, apple_ok=True,
+    preset="nano", vocab_size=2048, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
+    optim="adamw", amp="none", lr=3e-3, batch_size=8, grad_accum=1, steps=300, time_budget=0.0,
+    eval_every=100, eval_batch_size=4, max_val_tokens=8192,
+    sft_steps=60, sft_batch_size=4, grpo_steps=6, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
+    budget=TierBudget(max_params=2_100_000, max_train_ram_mb=580, max_q4_mb=1.2, max_gflops_per_token=0.0049, max_kv_cache_kb=420),
+    note="Fixed 2M-parameter model; fits any phone. Skills are added as data or merged LoRA.",
+)
+_MID = TierProfile(
+    name="mid", rank=1, title="Mid", audience="Laptop or desktop: 8-16 GB RAM, 4+ cores or an Apple M chip",
+    min_device="8 GB RAM, 4 cores or Apple M (MPS)",
+    min_ram_gb=7.0, min_cpus=4, min_vram_gb=0.0, apple_ok=True,
+    preset="small", vocab_size=8192, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
+    optim="adamw", amp="auto", lr=1e-3, batch_size=8, grad_accum=2, steps=1000, time_budget=0.0,
+    eval_every=200, eval_batch_size=16, max_val_tokens=32768,
+    sft_steps=100, sft_batch_size=8, grpo_steps=10, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
+    budget=TierBudget(max_params=27_500_000, max_train_ram_mb=2600, max_q4_mb=15.5, max_gflops_per_token=0.063, max_kv_cache_kb=2250),
+    note="Default size profile only: no trained weights or premium data in the core.",
+)
+_HIGH = TierProfile(
+    name="high", rank=2, title="High", audience="GPU with 16 GB+ memory (incl. Colab T4/L4/A100)",
+    min_device="CUDA GPU, 16 GB VRAM",
+    min_ram_gb=7.0, min_cpus=2, min_vram_gb=14.0, apple_ok=False,
+    preset="base", vocab_size=16384, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
+    optim="muon", amp="auto", lr=6e-4, batch_size=16, grad_accum=4, steps=3000, time_budget=0.0,
+    eval_every=250, eval_batch_size=32, max_val_tokens=65536,
+    sft_steps=200, sft_batch_size=16, grpo_steps=20, grpo_group_size=8, grpo_max_new_tokens=64, kv_cache=True,
+    budget=TierBudget(max_params=92_500_000, max_train_ram_mb=8900, max_q4_mb=52.0, max_gflops_per_token=0.215, max_kv_cache_kb=13500),
+    note="Default size profile only: no trained weights or premium data in the core.",
+)
+CORE_PROFILES: dict[str, TierProfile] = {p.name: p for p in (_LOW, _MID, _HIGH)}
+
+
+# ----------------------------------------------------------------------------------------------- plugin registry
+def _iter_entry_points() -> Iterable[Any]:
+    """Entry points of group `minibrain.tiers` (a seam so tests can inject fake ones)."""
+    from importlib import metadata
+
+    try:
+        return list(metadata.entry_points(group=ENTRY_POINT_GROUP))
+    except Exception:  # noqa: BLE001 - discovery must never break the CLIs
+        return []
+
+
+_ATTN, _MLP, _NORM, _POS, _OPTIM, _AMP = ("gqa", "sda", "hybrid"), ("swiglu", "relu", "moe"), ("rms", "layer"), ("rope", "learned"), ("adamw", "muon"), ("auto", "bf16", "fp16", "none")
+
+
+def _is_int(v: Any, minimum: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= minimum
+
+
+def _is_num(v: Any, *, positive: bool = False) -> bool:
+    """Finite real number (not bool/str/nan/inf), >= 0 (or > 0 when `positive`)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return False
+    return v > 0 if positive else v >= 0
+
+
+def validate_profile(p: TierProfile) -> TierProfile:
+    """Return `p` with a lower-cased name, or raise ValueError/TypeError for an unusable profile (strict types: no bool/str/nan)."""
+    if not isinstance(p, TierProfile):
+        raise TypeError(f"expected TierProfile, got {type(p).__name__}")
+    if not isinstance(p.name, str):
+        raise TypeError(f"tier name must be a str, got {type(p.name).__name__}")
+    name = p.name.strip().lower()
+    if not name or name == "auto":
+        raise ValueError(f"invalid tier name {p.name!r}")
+    bad = lambda what: ValueError(f"profile {name!r}: {what}")  # noqa: E731
+    if p.preset not in PRESETS:
+        raise bad(f"unknown preset {p.preset!r}")
+    for field_name, allowed in (("attn", _ATTN), ("mlp", _MLP), ("norm", _NORM), ("pos", _POS), ("optim", _OPTIM), ("amp", _AMP)):
+        if getattr(p, field_name) not in allowed:
+            raise bad(f"{field_name}={getattr(p, field_name)!r} not in {allowed}")
+    for field_name in ("batch_size", "grad_accum", "steps", "eval_batch_size", "sft_steps", "sft_batch_size", "grpo_steps", "grpo_group_size", "grpo_max_new_tokens", "vocab_size"):
+        if not _is_int(getattr(p, field_name), 1):
+            raise bad(f"{field_name} must be an int >= 1, got {getattr(p, field_name)!r}")
+    for field_name in ("rank", "min_cpus", "eval_every", "max_val_tokens"):
+        if not _is_int(getattr(p, field_name), 0 if field_name != "rank" else -(10**6)):
+            raise bad(f"{field_name} must be an int >= 0, got {getattr(p, field_name)!r}")
+    for field_name in ("min_ram_gb", "min_vram_gb", "time_budget"):
+        if not _is_num(getattr(p, field_name)):
+            raise bad(f"{field_name} must be a finite number >= 0, got {getattr(p, field_name)!r}")
+    if not _is_num(p.lr, positive=True):
+        raise bad(f"lr must be a finite number > 0, got {p.lr!r}")
+    for field_name in ("apple_ok", "kv_cache"):
+        if not isinstance(getattr(p, field_name), bool):
+            raise bad(f"{field_name} must be a bool, got {getattr(p, field_name)!r}")
+    for field_name in ("title", "audience", "min_device", "note"):
+        if not isinstance(getattr(p, field_name), str):
+            raise bad(f"{field_name} must be a str")
+    b = p.budget
+    if not isinstance(b, TierBudget) or not all(_is_num(getattr(b, f), positive=True) for f in ("max_params", "max_train_ram_mb", "max_q4_mb", "max_gflops_per_token", "max_kv_cache_kb")):
+        raise bad("budget must be a TierBudget with finite positive limits")
+    out = replace(p, name=name)
+    out.model_config()  # raises ValueError for impossible architectures (vocab < 257, head dims, ...)
+    # dry run of everything the CLIs do with a profile, so a late surprise cannot escape as a traceback
+    for probe in (DeviceInfo(None, 1, "cpu"), DeviceInfo(1 << 33, 8, "cuda", 1 << 34), DeviceInfo(1 << 33, 2, "mps")):
+        unmet(out, probe)
+    for mapping in (PRETRAIN_MAPPING, SFT_MAPPING, GRPO_MAPPING):
+        for attr in mapping.values():
+            getattr(out, attr)
+    return out
+
+
+def _normalise_plugin(obj: Any) -> tuple[dict[str, TierProfile], dict[str, Any]]:
+    if callable(obj) and not isinstance(obj, (dict, TierProfile)):
+        obj = obj()
+    if isinstance(obj, dict):
+        raw_profiles = obj.get("profiles", {})
+        resources = dict(obj.get("resources", {}) or {})
+    else:
+        raw_profiles, resources = obj, {}
+    if isinstance(raw_profiles, TierProfile):
+        items = [raw_profiles]
+    elif isinstance(raw_profiles, dict):
+        items = list(raw_profiles.values())
+    else:
+        items = list(raw_profiles or [])
+    profiles: dict[str, TierProfile] = {}
+    for p in items:
+        v = validate_profile(p)
+        profiles[v.name] = v
+    return profiles, resources
+
+
+def load_registry() -> tuple[dict[str, TierProfile], dict[str, Any]]:
+    """(profiles by name, resources by name): the core profiles, then every plugin's additions on top.
+
+    Policy: the open-source ``low`` tier is protected: a plugin that tries to replace it is rejected as a whole
+    (TIER_PLUGIN_SKIPPED with the reason). ``mid``/``high`` are default size profiles meant to be replaced by a private
+    package: that works and prints one ``TIER_OVERRIDDEN=<name> by <plugin>`` line. New names simply add tiers.
+    """
+    profiles = dict(CORE_PROFILES)
+    resources: dict[str, Any] = {}
+    for ep in _iter_entry_points():
+        ep_name = getattr(ep, "name", "?")
+        try:
+            add_p, add_r = _normalise_plugin(ep.load())
+            if PROTECTED_TIER in add_p:
+                raise ValueError(f"the core tier {PROTECTED_TIER!r} cannot be overridden by a plugin")
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - includes SystemExit from a plugin's import-time code
+            print(f"TIER_PLUGIN_SKIPPED={ep_name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            continue
+        for name in add_p:
+            if name in profiles:
+                print(f"TIER_OVERRIDDEN={name} by {ep_name}", file=sys.stderr, flush=True)
+        profiles.update(add_p)
+        resources.update(add_r)
+    return profiles, resources
+
+
+def get_profiles() -> dict[str, TierProfile]:
+    return load_registry()[0]
+
+
+def get_resource(name: str, default: Any = None) -> Any:
+    """An extra resource registered by a plugin package (None/default when absent)."""
+    return load_registry()[1].get(name, default)
+
+
+# ----------------------------------------------------------------------------------------------- hardware -> tier
+@dataclass(frozen=True)
+class DeviceInfo:
+    total_ram: int | None
+    cpus: int
+    accelerator: str
+    vram_bytes: int | None = None
+
+
+def probe_device() -> DeviceInfo:
+    info = hw.probe()
+    vram = None
+    if info.accelerator == "cuda":
+        try:
+            import torch
+
+            vram = int(torch.cuda.get_device_properties(0).total_memory)
+        except Exception:  # noqa: BLE001
+            vram = None
+    return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram)
+
+
+def unmet(profile: TierProfile, dev: DeviceInfo) -> list[str]:
+    """Reasons `dev` does not meet `profile`'s hardware gate (empty list = fits)."""
+    out: list[str] = []
+    if profile.min_ram_gb > 0:
+        if dev.total_ram is None:
+            out.append("RAM unknown")
+        elif dev.total_ram < profile.min_ram_gb * GIB:
+            out.append(f"RAM {dev.total_ram / GIB:.1f} GiB < {profile.min_ram_gb:g} GiB")
+    if profile.min_vram_gb > 0:
+        if dev.accelerator != "cuda" or dev.vram_bytes is None:
+            out.append("no CUDA GPU")
+        elif dev.vram_bytes < profile.min_vram_gb * GIB:
+            out.append(f"GPU {dev.vram_bytes / GIB:.1f} GiB < {profile.min_vram_gb:g} GiB")
+    elif dev.cpus < profile.min_cpus and not (profile.apple_ok and dev.accelerator == "mps"):
+        out.append(f"{dev.cpus} CPU < {profile.min_cpus}")
+    return out
+
+
+def describe_device(dev: DeviceInfo) -> str:
+    ram = "unknown" if dev.total_ram is None else f"{dev.total_ram / GIB:.1f} GiB"
+    gpu = f", GPU {dev.vram_bytes / GIB:.1f} GiB" if dev.vram_bytes else ""
+    return f"RAM {ram}, {dev.cpus} CPU, accelerator={dev.accelerator}{gpu}"
+
+
+def resolve_tier(name_or_auto: str = "auto", *, dev: DeviceInfo | None = None, verbose: bool = True) -> TierProfile:
+    """Return the profile for `low|mid|high|<plugin tier>`; `auto` = the largest tier whose hardware gate passes.
+
+    Prints a ``TIER=<name> (<reason>)`` line (verbose). The mem_plan pre-flight of each CLI still runs on top.
+    """
+    profiles = get_profiles()
+    key = "auto" if name_or_auto is None else str(name_or_auto).strip().lower()  # "" is an error, not auto
+    if key != "auto":
+        if key not in profiles:
+            raise ValueError(f"unknown tier {name_or_auto!r}; choose from auto, {', '.join(sorted(profiles, key=lambda n: profiles[n].rank))}")
+        prof = profiles[key]
+        if verbose:
+            print(f"TIER={prof.name} (explicit; model={prof.preset}, tier vocab {prof.vocab_size} unless --data-dir/--load set the tokenizer; needs {prof.min_device})", flush=True)
+        return prof
+    dev = dev or probe_device()
+    ranked = sorted(profiles.values(), key=lambda p: -p.rank)
+    skipped: list[str] = []
+    chosen = ranked[-1]
+    for prof in ranked:
+        why = unmet(prof, dev)
+        if not why:
+            chosen = prof
+            break
+        skipped.append(f"{prof.name}: {'; '.join(why)}")
+    if verbose:
+        extra = f"; not {', '.join(skipped)}" if skipped and chosen is not ranked[0] else ""
+        print(f"TIER={chosen.name} (auto: {describe_device(dev)}{extra})", flush=True)
+    return chosen
+
+
+# ----------------------------------------------------------------------------------------------- budgets
+def param_inventory(cfg: ModelConfig) -> list[tuple[str, tuple[int, ...]]]:
+    """(name, shape) of every distinct parameter tensor (tied weights once), from a meta-device model: no weights allocated."""
+    import torch
+
+    from .model_torch import ModernGPT
+
+    with torch.device("meta"):
+        m = ModernGPT(cfg)
+    seen: set[int] = set()
+    out: list[tuple[str, tuple[int, ...]]] = []
+    for n, p in m.named_parameters():
+        if id(p) not in seen:
+            seen.add(id(p))
+            out.append((n, tuple(p.shape)))
+    return out
+
+
+def count_params(cfg: ModelConfig) -> int:
+    total = 0
+    for _, shape in param_inventory(cfg):
+        n = 1
+        for d in shape:
+            n *= d
+        total += n
+    return total
+
+
+def q4_bytes(cfg: ModelConfig) -> int:
+    """Estimated Q4_0 file size: every 2-D weight at 18 bytes / 32 weights, 1-D tensors (norms, SDA gates) kept in fp32."""
+    total = 0
+    for _, shape in param_inventory(cfg):
+        n = 1
+        for d in shape:
+            n *= d
+        if len(shape) >= 2 and shape[-1] % 32 == 0:
+            total += n // 32 * Q4_0_BYTES_PER_32
+        else:
+            total += 4 * n
+    return total
+
+
+def decode_flops_per_token(cfg: ModelConfig, context: int | None = None) -> float:
+    """Proxy for the cost of generating one token at `context` (default block_size): 2 FLOPs per used weight plus attention.
+
+    Counts matmul weights actually used per token (MoE: router + top_k experts; embedding lookup excluded, lm_head
+    included), attention scores/values over the cache (4 * heads * head_dim * context per gqa layer) and the SDA state
+    update (~6 * heads * head_dim^2 per sda layer). Not a wall-clock prediction; a stable number to guard against growth.
+    """
+    ctx = cfg.block_size if context is None else context
+    e, hd = cfg.n_embd, cfg.head_dim
+    macs = 0.0
+    attn_extra = 0.0
+    for li in range(cfg.n_layer):
+        if cfg.layer_attn_kind(li) == "gqa":
+            macs += e * cfg.n_head * hd + 2 * e * cfg.n_kv_head * hd + e * e
+            attn_extra += 4.0 * cfg.n_head * hd * ctx
+        else:
+            macs += 4 * e * e + e * cfg.n_head * cfg.sda_groups + e * cfg.n_head
+            attn_extra += 6.0 * cfg.n_head * hd * hd
+        if cfg.mlp == "swiglu":
+            macs += 3 * e * cfg.swiglu_hidden
+        elif cfg.mlp == "relu":
+            macs += 2 * e * 4 * e
+        else:
+            macs += e * cfg.n_experts + cfg.moe_top_k * 3 * e * cfg.moe_hidden
+    macs += e * cfg.vocab_size
+    return 2.0 * macs + attn_extra
+
+
+def decode_cache_bytes(cfg: ModelConfig, dtype_bytes: int = 4) -> int:
+    """Decode state at block_size: K+V per gqa layer, the recurrent matrix per sda layer (what DecodeCache allocates)."""
+    total = 0
+    for li in range(cfg.n_layer):
+        if cfg.layer_attn_kind(li) == "gqa":
+            total += 2 * cfg.n_kv_head * cfg.head_dim * cfg.block_size * dtype_bytes
+        else:
+            total += cfg.n_head * cfg.head_dim * cfg.head_dim * dtype_bytes
+    return total
+
+
+def train_ram_bytes(cfg: ModelConfig, n_params: int, batch: int, eval_batch: int, optim: str = "adamw", gpu: bool = False) -> int:
+    """Training memory for one micro-batch.
+
+    CPU/MPS tiers: mem_plan's estimate plus the interpreter/torch baseline it leaves out. GPU tiers (`gpu=True`): the same
+    model with activations counted at half precision (bf16/fp16 autocast, measured ~0.8x of that on a T4) and no host baseline;
+    this is VRAM, and the mem_plan pre-flight does not run on CUDA.
+    """
+    from . import mem_plan
+
+    states = 3 if optim == "adamw" else 2
+    if not gpu:
+        return mem_plan.estimate_bytes(cfg, n_params, batch, eval_batch, state_floats_per_param=states) + TORCH_BASELINE_MB * MB
+    n_tok = batch * cfg.block_size
+    act = 0.5 * n_tok * 4 * (mem_plan.ACT_K * cfg.n_layer * cfg.n_embd + mem_plan.LOGIT_K * cfg.vocab_size)
+    train = mem_plan.FIXED_BYTES + states * 4 * n_params + act
+    n_e = eval_batch * cfg.block_size
+    ev = mem_plan.EVAL_FIXED_BYTES + 0.5 * (mem_plan.EVAL_LOGIT_K * n_e * cfg.vocab_size * 4 + mem_plan.EVAL_ACT_K * n_e * cfg.n_embd * 4)
+    return int((4 * n_params + max(train, ev + states * 4 * n_params)) * mem_plan.SAFETY)
+
+
+@dataclass(frozen=True)
+class TierMetrics:
+    params: int
+    train_ram_mb: float
+    q4_mb: float
+    gflops_per_token: float
+    kv_cache_kb: float
+
+
+def tier_metrics(profile: TierProfile) -> TierMetrics:
+    cfg = profile.model_config()
+    n = count_params(cfg)
+    return TierMetrics(
+        params=n,
+        train_ram_mb=train_ram_bytes(cfg, n, profile.batch_size, profile.eval_batch_size, profile.optim, gpu=profile.min_vram_gb > 0) / MB,
+        q4_mb=q4_bytes(cfg) / MB,
+        gflops_per_token=decode_flops_per_token(cfg) / 1e9,
+        kv_cache_kb=decode_cache_bytes(cfg) / 1024,
+    )
+
+
+def budget_violations(profile: TierProfile, m: TierMetrics | None = None) -> list[str]:
+    m = m or tier_metrics(profile)
+    b = profile.budget
+    checks = [
+        ("params", m.params, b.max_params),
+        ("train_ram_mb", m.train_ram_mb, b.max_train_ram_mb),
+        ("q4_mb", m.q4_mb, b.max_q4_mb),
+        ("gflops_per_token", m.gflops_per_token, b.max_gflops_per_token),
+        ("kv_cache_kb", m.kv_cache_kb, b.max_kv_cache_kb),
+    ]
+    return [f"{k}={v:.4g} > budget {lim:.4g}" for k, v, lim in checks if v > lim]
+
+
+def measure_decode_tok_s(profile: TierProfile, threads: int = 1, new_tokens: int = 48, use_cache: bool = True, repeats: int = 2) -> float:
+    """Measured generation speed (tokens/s, best of `repeats`) of the tier's model, random weights, on this CPU."""
+    import time
+
+    import torch
+
+    from .model_torch import ModernGPT
+
+    prev = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        torch.manual_seed(0)
+        model = ModernGPT(profile.model_config()).eval()
+        prompt = torch.randint(0, profile.vocab_size, (1, 8))
+        model.generate(prompt, 4, use_cache=use_cache)  # warm-up
+        best = 0.0
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            model.generate(prompt, new_tokens, top_k=40, use_cache=use_cache)
+            best = max(best, new_tokens / (time.perf_counter() - t0))
+        return best
+    finally:
+        torch.set_num_threads(prev)
+
+
+# ----------------------------------------------------------------------------------------------- CLI glue
+def add_tier_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--tier",
+        default=None,
+        metavar="low|mid|high|auto",
+        help="Hardware tier: sets model size and training defaults (explicit flags still win; auto = largest tier that fits "
+        "this machine). Omitted: the old defaults, unchanged",
+    )
+    parser.add_argument(
+        "--kv-cache",
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Incremental decode for samples / GRPO rollouts. auto = on under --tier, off otherwise (old numbers). "
+        "In fp32 the logits match the full forward to ~1e-6 and the tests produce identical tokens; in bf16/fp16 a near-tie can "
+        "give a different sampled token",
+    )
+
+
+def explicit_dests(parser: argparse.ArgumentParser, argv: list[str] | None) -> set[str]:
+    """Destinations the user set on the command line (abbreviations and `--flag=value` included)."""
+    probe = copy.deepcopy(parser)
+    for act in probe._actions:  # noqa: SLF001
+        act.default = argparse.SUPPRESS
+    probe._defaults = {}  # noqa: SLF001
+    ns, _ = probe.parse_known_args(sys.argv[1:] if argv is None else argv)
+    return set(vars(ns))
+
+
+def apply_tier(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None,
+    mapping: dict[str, str],
+    *,
+    resolve: Any = None,
+) -> TierProfile | None:
+    """If --tier was given: fill every arg the user did not set from the profile (`mapping`: arg dest -> profile attribute).
+
+    Also resolves --kv-cache (auto = on under a tier). Without --tier only the kv_cache default (off) is resolved.
+    """
+    tier_name = getattr(args, "tier", None)
+    args.tier_profile = None
+    if tier_name is None:
+        args.kv_cache_on = args.kv_cache == "on"
+        return None
+    if not str(tier_name).strip():
+        parser.error("--tier needs a value: low, mid, high or auto")
+    try:
+        profile = (resolve or resolve_tier)(tier_name)
+    except ValueError as err:
+        parser.error(str(err))
+    given = explicit_dests(parser, argv)
+    applied: list[str] = []
+    for dest, attr in mapping.items():
+        if dest in given or not hasattr(args, dest):
+            continue
+        setattr(args, dest, getattr(profile, attr))
+        applied.append(f"{dest}={getattr(profile, attr)}")
+    args.tier_profile = profile
+    args.kv_cache_on = args.kv_cache == "on" or (args.kv_cache == "auto" and profile.kv_cache)
+    print(f"TIER_DEFAULTS={profile.name} " + " ".join(applied) + f" kv_cache={'on' if args.kv_cache_on else 'off'}", flush=True)
+    print(f"{PRODUCT_NAME} tier {profile.title}: {profile.audience}", flush=True)
+    return profile
+
+
+def _arch(cfg: ModelConfig) -> tuple:
+    return (cfg.n_layer, cfg.n_embd, cfg.n_head, cfg.n_kv_head, cfg.block_size, cfg.attn, cfg.mlp, cfg.norm, cfg.pos)
+
+
+_VOCAB_CAUSE = {
+    "load": "the vocabulary comes from the --load checkpoint's tokenizer",
+    "data-dir": "the tokenizer in --data-dir decides the vocabulary (a bigger corpus or a larger --vocab-size in data_prep gives the tier's)",
+    "corpus": "the tokenizer trained on --corpus decides the vocabulary (a larger corpus gives the tier's)",
+    "builtin": "the built-in corpus decides the vocabulary (the tokenizer is trained on it and capped by its size)",
+    "data": "the tokenizer trained on the post-training data decides the vocabulary",
+}
+
+
+def report_model(profile: TierProfile | None, cfg: ModelConfig, n_params: int, tok_vocab: int, source: str = "data-dir") -> None:
+    """With --tier: print the model actually used, and one TIER_NOTE per reason it differs from the tier's nominal model.
+
+    `source` says where the tokenizer/model came from: ``load`` (checkpoint), ``data-dir``, ``corpus``, ``builtin`` (no data
+    given: the built-in corpus) or ``data`` (SFT/GRPO training data). A checkpoint or explicit flags can change the structure
+    (layers/width/heads...), the tokenizer changes the vocabulary; each is explained separately and correctly.
+    """
+    if profile is None:
+        return
+    print(f"TIER_MODEL={profile.name} arch={cfg.n_layer}L/{cfg.n_embd}d vocab={tok_vocab} params={n_params:,}", flush=True)
+    arch_diff = _arch(cfg) != _arch(profile.model_config(vocab_size=tok_vocab))
+    vocab_diff = tok_vocab != profile.vocab_size
+    if not (arch_diff or vocab_diff):
+        return
+    nominal = count_params(profile.model_config())
+    size = f"{n_params / 1e6:.2f}M params instead of the tier's {nominal / 1e6:.2f}M"
+    if arch_diff:
+        why = (
+            f"the model structure comes from the --load checkpoint and wins over the tier's {profile.preset}"
+            if source == "load"
+            else f"explicit flags (--preset/--attn/--mlp/...) override the tier's {profile.preset} structure"
+        )
+        print(f"TIER_NOTE=model is {cfg.n_layer}L/{cfg.n_embd}d, not the {profile.name} tier's {profile.preset} ({size}): {why}", flush=True)
+    if vocab_diff:
+        print(
+            f"TIER_NOTE=vocab {tok_vocab} instead of the {profile.name} tier's {profile.vocab_size}: {_VOCAB_CAUSE.get(source, _VOCAB_CAUSE['data-dir'])}"
+            + ("" if arch_diff else f" ({size})"),
+            flush=True,
+        )
+
+
+PRETRAIN_MAPPING = {
+    "preset": "preset", "vocab_size": "vocab_size", "attn": "attn", "mlp": "mlp", "norm": "norm", "pos": "pos",
+    "optim": "optim", "amp": "amp", "lr": "lr", "batch_size": "batch_size", "grad_accum": "grad_accum", "steps": "steps",
+    "time_budget": "time_budget", "eval_every": "eval_every", "eval_batch_size": "eval_batch_size",
+    "max_val_tokens": "max_val_tokens",
+}
+SFT_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "sft_steps", "batch_size": "sft_batch_size", "amp": "amp"}
+GRPO_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "grpo_steps", "group_size": "grpo_group_size",
+                "max_new_tokens": "grpo_max_new_tokens"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=f"{PRODUCT_NAME} hardware tiers")
+    parser.add_argument("--tier", default="auto")
+    args = parser.parse_args(argv)
+    prof = resolve_tier(args.tier)
+    m = tier_metrics(prof)
+    print(f"model={prof.preset} vocab={prof.vocab_size} params={m.params:,} train_ram~{m.train_ram_mb:.0f} MB q4~{m.q4_mb:.1f} MB "
+          f"gflops/token={m.gflops_per_token:.4f} kv_cache={m.kv_cache_kb:.0f} KB")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -13,7 +13,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from . import mem_plan
+from . import mem_plan, tiers
+from .brand import PRODUCT_NAME
 from .bpe import ByteBPETokenizer
 from .cli_common import cosine_lr
 from .config import PRESETS, ModelConfig, build_config
@@ -265,6 +266,7 @@ def run_sft_torch(
     verbose: bool = False,
     dropout: float | None = None,
     skip_memory_check: bool = False,
+    tier_profile: Any = None,
 ) -> dict[str, Any]:
     if dropout is not None and not (0.0 <= float(dropout) < 1.0):
         raise ValueError(f"--dropout must satisfy 0 <= dropout < 1 (got {dropout})")
@@ -311,6 +313,7 @@ def run_sft_torch(
     ]
 
     param_count = model.count_parameters()
+    tiers.report_model(tier_profile, cfg, param_count, tok.vocab_size, source="load" if load_path is not None else "data")
     eval_bs = batch_size
     sft_accum = 1
     if device.type in ("cpu", "mps"):  # pre-flight RAM check before grads / optimizer state / activations exist
@@ -331,7 +334,7 @@ def run_sft_torch(
             eval_bs = plan.eval_batch
     if verbose:
         print(
-            f"MiniBrain SFT | device={device} | params={param_count:,} "
+            f"{PRODUCT_NAME} SFT | device={device} | params={param_count:,} "
             f"| train={len(train_ex)} | val={len(val_ex)} | steps={steps}",
             flush=True,
         )
@@ -424,7 +427,7 @@ def run_sft_torch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="MiniBrain PyTorch ChatML SFT CLI")
+    parser = argparse.ArgumentParser(description=f"{PRODUCT_NAME} PyTorch ChatML SFT CLI")
     parser.add_argument("--load", type=Path, default=None)
     parser.add_argument("--preset", default="micro", choices=sorted(PRESETS))
     parser.add_argument("--vocab-size", type=int, default=768)
@@ -446,9 +449,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Dropout in [0,1). Omitted: inherit the checkpoint's (0.0 for a fresh run); explicit value overrides",
     )
     parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
+    tiers.add_tier_args(parser)
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
+    tiers.apply_tier(args, parser, argv, tiers.SFT_MAPPING)  # no --tier: nothing changes
     try:
         return _main_run(args)
     except TooFewExamplesError as err:
@@ -478,6 +483,7 @@ def _main_run(args: Any) -> int:
         save_path=args.save,
         verbose=True,
         skip_memory_check=args.skip_memory_check,
+        tier_profile=args.tier_profile,
     )
 
     print(f"STEPS_RUN={res['steps_run']}")
@@ -496,6 +502,7 @@ def _main_run(args: Any) -> int:
             max_new_tokens=64,
             temperature=0.6,
             top_k=30,
+            kv_cache=args.kv_cache_on,
         )
         for i, g in enumerate(gens, start=1):
             print(f"  sample {i}: {g}")

@@ -15,10 +15,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from . import mem_plan
+from . import mem_plan, tiers
+from .brand import PRODUCT_NAME
 from .bpe import ByteBPETokenizer
 from .config import PRESETS, ModelConfig, build_config
-from .model_torch import ModernGPT
+from .model_torch import DecodeCache, ModernGPT
 from .posttrain_data import (
     CHATML_END,
     DEFAULT_SYSTEM_PROMPT,
@@ -72,8 +73,14 @@ def _rollout_group(
     top_k: int,
     eos_id: int,
     device: torch.device,
+    kv_cache: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Generate group_size completions and return (full_ids, comp_mask, effective_prompt_len)."""
+    """Generate group_size completions and return (full_ids, comp_mask, effective_prompt_len).
+
+    `kv_cache=True` decodes incrementally instead of re-running the whole sequence per token (context never exceeds
+    block_size here, so no sliding-window fallback is needed). Logits agree with the full forward to ~1e-6, so sampled
+    tokens can in rare near-tie cases differ from the default path; hence it is opt-in (--kv-cache on / any --tier).
+    """
     was_training = model.training
     model.eval()
 
@@ -90,8 +97,12 @@ def _rollout_group(
     masks: list[torch.Tensor] = []
 
     temp = max(temperature, 1e-4)
-    for _ in range(eff_new):
-        logits, _ = model(cur)
+    cache = DecodeCache(model.cfg) if kv_cache else None
+    for step_i in range(eff_new):
+        if cache is not None:
+            logits = model.forward_cached(cur if step_i == 0 else cur[:, -1:], cache)
+        else:
+            logits, _ = model(cur)
         next_logits = logits[:, -1, :].float() / temp
         if top_k > 0:
             k = min(top_k, next_logits.size(-1))
@@ -308,6 +319,8 @@ def run_grpo_torch(
     save_path: Path | None = None,
     verbose: bool = False,
     skip_memory_check: bool = False,
+    kv_cache: bool = False,
+    tier_profile: Any = None,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -336,9 +349,10 @@ def run_grpo_torch(
         model = ModernGPT(cfg).to(device)
 
     param_count = model.count_parameters()
+    tiers.report_model(tier_profile, cfg, param_count, tok.vocab_size, source="load" if load_path is not None else "data")
     if verbose:
         print(
-            f"MiniBrain GRPO | device={device} | params={param_count:,} "
+            f"{PRODUCT_NAME} GRPO | device={device} | params={param_count:,} "
             f"| steps={steps} | group_size={group_size}",
             flush=True,
         )
@@ -388,6 +402,7 @@ def run_grpo_torch(
             top_k=top_k,
             eos_id=tok.bos_id,
             device=device,
+            kv_cache=kv_cache,
         )
 
         rewards: list[float] = []
@@ -451,7 +466,7 @@ def run_grpo_torch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="MiniBrain PyTorch GRPO / RLVR training CLI")
+    parser = argparse.ArgumentParser(description=f"{PRODUCT_NAME} PyTorch GRPO / RLVR training CLI")
     parser.add_argument("--load", type=Path, default=None)
     parser.add_argument("--preset", default="micro", choices=sorted(PRESETS))
     parser.add_argument("--vocab-size", type=int, default=768)
@@ -470,7 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save", type=Path, default=None)
     parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
+    tiers.add_tier_args(parser)
     args = parser.parse_args(argv)
+    tiers.apply_tier(args, parser, argv, tiers.GRPO_MAPPING)  # no --tier: nothing changes
     try:
         return _main_run(args)
     except mem_plan.MemoryPlanError as err:
@@ -501,6 +518,8 @@ def _main_run(args: argparse.Namespace) -> int:
         save_path=args.save,
         verbose=True,
         skip_memory_check=args.skip_memory_check,
+        kv_cache=args.kv_cache_on,
+        tier_profile=args.tier_profile,
     )
 
     print(f"STEPS_RUN={res['steps_run']}")

@@ -43,6 +43,17 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
 
 
+def apply_rope_at(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> torch.Tensor:
+    """`apply_rope` for tokens at absolute positions [start, start + T): the same arithmetic, shifted table slice (KV-cache decode)."""
+    t_len = x.size(2)
+    half = x.size(-1) // 2
+    c = cos[start : start + t_len].view(1, 1, t_len, half).to(dtype=x.dtype, device=x.device)
+    s = sin[start : start + t_len].view(1, 1, t_len, half).to(dtype=x.dtype, device=x.device)
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+
+
 def _make_norm(cfg: ModelConfig) -> nn.Module:
     if cfg.norm == "rms":
         return RMSNorm(cfg.n_embd)
@@ -57,11 +68,16 @@ def sda_recurrence_torch(
     beta: torch.Tensor,
     scale: Optional[float] = None,
     use_qk_l2norm: bool = True,
-) -> torch.Tensor:
+    state: Optional[torch.Tensor] = None,
+    return_state: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Batched Upstage Solar Delta Attention (arXiv:2612.08728, MIT reference).
 
     S_t = (I - beta_t k_t k_t^T)(Diag(exp(g_t)) S_{t-1}) + beta_t k_t v_t^T
     o_t = scale * S_t^T q_t
+
+    `state` / `return_state` (decode only) continue a previous call: the loop body is the same, so splitting a sequence
+    into chunks gives the same per-step arithmetic as one call. Defaults leave the training path untouched.
     """
     bsz, seq_len, n_head, head_dim = q.shape
     n_groups = g.shape[-1]
@@ -79,7 +95,8 @@ def sda_recurrence_torch(
         qf = F.normalize(qf, p=2, dim=-1, eps=1e-6)
         kf = F.normalize(kf, p=2, dim=-1, eps=1e-6)
 
-    state = qf.new_zeros((bsz, n_head, head_dim, head_dim))
+    if state is None:
+        state = qf.new_zeros((bsz, n_head, head_dim, head_dim))
     outs: list[torch.Tensor] = []
     for t in range(seq_len):
         alpha = gf[:, t].exp().repeat_interleave(gw, dim=-1)
@@ -94,7 +111,8 @@ def sda_recurrence_torch(
             + torch.einsum("bhk,bhv->bhkv", kt, bt * vt)
         )
         outs.append(sc * torch.einsum("bhk,bhkv->bhv", qf[:, t], state))
-    return torch.stack(outs, dim=1).to(dtype=q.dtype)
+    out = torch.stack(outs, dim=1).to(dtype=q.dtype)
+    return (out, state) if return_state else out
 
 
 class CausalSelfAttention(nn.Module):
@@ -137,6 +155,49 @@ class CausalSelfAttention(nn.Module):
         return self.o_proj(y)
 
 
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        rope_cos: Optional[torch.Tensor],
+        rope_sin: Optional[torch.Tensor],
+        layer_cache: dict,
+        start: int,
+    ) -> torch.Tensor:
+        """Incremental attention: `x` holds tokens at absolute positions [start, start+T); their K/V are appended to
+        `layer_cache` (preallocated to block_size) and attended together with everything cached before."""
+        bsz, seq_len, dim = x.shape
+        q = self.q_proj(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(bsz, seq_len, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(bsz, seq_len, self.n_kv_head, self.head_dim).transpose(1, 2)
+        if self.use_rope and rope_cos is not None and rope_sin is not None:
+            q = apply_rope_at(q, rope_cos, rope_sin, start)
+            k = apply_rope_at(k, rope_cos, rope_sin, start)
+        kb = layer_cache.get("k")
+        if kb is None:
+            cap = layer_cache["capacity"]
+            kb = layer_cache["k"] = k.new_zeros((bsz, self.n_kv_head, cap, self.head_dim))
+            layer_cache["v"] = v.new_zeros((bsz, self.n_kv_head, cap, self.head_dim))
+        vb = layer_cache["v"]
+        kb[:, :, start : start + seq_len] = k
+        vb[:, :, start : start + seq_len] = v
+        k_all = kb[:, :, : start + seq_len]
+        v_all = vb[:, :, : start + seq_len]
+        if self.n_rep > 1:
+            k_all = k_all.repeat_interleave(self.n_rep, dim=1)
+            v_all = v_all.repeat_interleave(self.n_rep, dim=1)
+        if seq_len > 1 and start > 0:
+            # chunk appended to a non-empty cache: query i (absolute position start+i) sees keys 0..start+i. is_causal would
+            # align the mask to the top-left corner and be wrong here, so pass the offset mask explicitly.
+            rows = torch.arange(seq_len, device=x.device).unsqueeze(1) + start
+            cols = torch.arange(start + seq_len, device=x.device).unsqueeze(0)
+            y = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=(cols <= rows), dropout_p=0.0)
+        else:
+            # one new token (decode) attends to every cached key; a chunk into an empty cache (prefill) is plain causal
+            y = F.scaled_dot_product_attention(q, k_all, v_all, dropout_p=0.0, is_causal=(seq_len > 1))
+        y = y.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        return self.o_proj(y)
+
+
 class SolarDeltaAttention(nn.Module):
     """Upstage Solar Delta Attention layer with channel-grouped decay gates."""
 
@@ -174,6 +235,31 @@ class SolarDeltaAttention(nn.Module):
         )
         beta = torch.sigmoid(self.b_proj(x))
         out = sda_recurrence_torch(q, k, v, g, beta, use_qk_l2norm=True)
+        out = self.o_norm(out).reshape(bsz, seq_len, dim)
+        return self.drop(self.o_proj(out))
+
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        rope_cos: Optional[torch.Tensor],
+        rope_sin: Optional[torch.Tensor],
+        layer_cache: dict,
+        start: int,
+    ) -> torch.Tensor:
+        """Incremental SDA: the recurrent state S (bsz, heads, d, d) is carried in `layer_cache['state']`."""
+        bsz, seq_len, dim = x.shape
+        q = self.q_proj(x).view(bsz, seq_len, self.n_head, self.head_dim)
+        k = self.k_proj(x).view(bsz, seq_len, self.n_head, self.head_dim)
+        v = self.v_proj(x).view(bsz, seq_len, self.n_head, self.head_dim)
+        g_raw = self.g_proj(x).view(bsz, seq_len, self.n_head, self.n_groups)
+        g = -torch.exp(self.A_log.view(1, 1, self.n_head, 1)) * F.softplus(
+            g_raw + self.dt_bias.view(1, 1, self.n_head, self.n_groups)
+        )
+        beta = torch.sigmoid(self.b_proj(x))
+        out, layer_cache["state"] = sda_recurrence_torch(
+            q, k, v, g, beta, use_qk_l2norm=True, state=layer_cache.get("state"), return_state=True
+        )
         out = self.o_norm(out).reshape(bsz, seq_len, dim)
         return self.drop(self.o_proj(out))
 
@@ -267,6 +353,31 @@ class TransformerBlock(nn.Module):
         return x + mlp_out, aux_loss
 
 
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        rope_cos: Optional[torch.Tensor],
+        rope_sin: Optional[torch.Tensor],
+        layer_cache: dict,
+        start: int,
+    ) -> torch.Tensor:
+        x = x + self.attn.forward_cached(self.norm1(x), rope_cos, rope_sin, layer_cache, start)  # type: ignore[operator]
+        mlp_out, _ = self.mlp(self.norm2(x))
+        return x + mlp_out
+
+
+class DecodeCache:
+    """Per-layer decode state for `ModernGPT.forward_cached`: K/V buffers (gqa layers) or the recurrent state (sda layers).
+
+    `length` is the number of tokens already consumed. It never exceeds `cfg.block_size`: beyond that the old sliding-window
+    recompute is used instead (positions and deeper-layer context shift when the window slides, so a cache cannot match it).
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        self.length = 0
+        self.layers: list[dict] = [{"capacity": cfg.block_size} for _ in range(cfg.n_layer)]
+
+
 class ModernGPT(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -348,6 +459,29 @@ class ModernGPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()
+    def forward_cached(self, idx: torch.Tensor, cache: DecodeCache) -> torch.Tensor:
+        """Logits (bsz, 1, vocab) of the LAST of the new tokens `idx`, continuing the sequence already held in `cache`.
+
+        Feed the whole prompt first (cache empty = prefill), then one token at a time. Inference only (no grad; raises in train mode); the training forward is not touched. Same math as `forward(full_sequence)[:, -1:]` up to GEMM-shape
+        rounding (~1e-6).
+        """
+        if self.training:
+            raise RuntimeError("forward_cached is inference only: call model.eval() first (dropout would be applied)")
+        _, seq_len = idx.shape
+        start = cache.length
+        if start + seq_len > self.cfg.block_size:
+            raise ValueError(f"Sequence length {start + seq_len} exceeds block_size {self.cfg.block_size}")
+        x = self.wte(idx)
+        if self.wpe is not None:
+            pos = torch.arange(start, start + seq_len, device=idx.device, dtype=torch.long)
+            x = x + self.wpe(pos)[None, :, :]
+        x = self.drop(x)
+        for block, layer_cache in zip(self.blocks, cache.layers):
+            x = block.forward_cached(x, self.rope_cos, self.rope_sin, layer_cache, start)
+        cache.length = start + seq_len
+        return self.lm_head(self.norm_f(x[:, -1:, :]))
+
+    @torch.no_grad()
     def generate(
         self,
         idx: torch.Tensor,
@@ -355,12 +489,24 @@ class ModernGPT(nn.Module):
         temperature: float = 0.8,
         top_k: Optional[int] = 40,
         eos_id: Optional[int] = None,
+        use_cache: bool = False,
     ) -> torch.Tensor:
+        """Sample `max_new_tokens` tokens. `use_cache=True` decodes incrementally (KV cache / SDA state) while the context
+        still fits in block_size and falls back to the full recompute of the last block_size tokens, exactly as before, once
+        the window starts to slide. Default False keeps the original numbers bit for bit."""
         was_training = self.training
         self.eval()
+        cache: Optional[DecodeCache] = None
         for _ in range(max_new_tokens):
-            idx_cond = idx[:, -self.cfg.block_size :]
-            logits, _ = self(idx_cond)
+            if use_cache and idx.size(1) <= self.cfg.block_size:
+                if cache is None:
+                    cache = DecodeCache(self.cfg)
+                    logits = self.forward_cached(idx, cache)  # prefill with the whole prompt
+                else:
+                    logits = self.forward_cached(idx[:, -1:], cache)
+            else:
+                idx_cond = idx[:, -self.cfg.block_size :]
+                logits, _ = self(idx_cond)
             next_logits = logits[:, -1, :] / max(temperature, 1e-4)
             if top_k is not None and top_k > 0:
                 k = min(top_k, next_logits.size(-1))

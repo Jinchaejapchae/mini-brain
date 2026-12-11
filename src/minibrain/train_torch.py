@@ -28,7 +28,8 @@ except ModuleNotFoundError as _missing:  # clear message instead of a raw traceb
         f"(or pip install -e .[torch])"
     ) from None
 
-from . import mem_plan
+from . import mem_plan, tiers
+from .brand import PRODUCT_NAME
 from .bpe import ByteBPETokenizer
 from .cli_common import build_arg_parser, cosine_lr, cosine_lr_progress
 from .config import ModelConfig, build_config
@@ -686,6 +687,7 @@ def generate_samples_torch(
     max_new_tokens: int = 64,
     temperature: float = 0.7,
     top_k: int = 40,
+    kv_cache: bool = False,
 ) -> list[str]:
     prefix = tok.encode(prompt, add_bos=True, add_eos=False)
     if len(prefix) > model.cfg.block_size - 1:
@@ -699,6 +701,7 @@ def generate_samples_torch(
             temperature=temperature,
             top_k=top_k,
             eos_id=tok.bos_id,
+            use_cache=kv_cache,
         )
         out.append(tok.decode(gen[0].tolist()))
     return out
@@ -769,6 +772,8 @@ def run_training_torch(
     early_stop_min_delta: float = 0.002,
     skip_memory_check: bool = False,
     skip_disk_check: bool = False,
+    kv_cache: bool = False,
+    tier_profile: Any = None,
 ) -> dict[str, Any]:
     validate_dropout(dropout)
     torch.manual_seed(seed)
@@ -831,6 +836,10 @@ def run_training_torch(
 
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     param_count = raw_model.count_parameters()
+    tiers.report_model(
+        tier_profile, cfg, param_count, tok.vocab_size,
+        source="load" if load_path is not None else "data-dir" if data_dir is not None else "corpus" if corpus_path is not None else "builtin",
+    )
     if device.type in ("cpu", "mps"):  # pre-flight RAM check before grads / optimizer state / activations are allocated
         plan = mem_plan.plan_batch(
             cfg,
@@ -852,7 +861,7 @@ def run_training_torch(
         preflight_final_save(save_path, raw_model)  # stop NOW if even the weights could not be saved later
     if verbose:
         print(
-            f"MiniBrain PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
+            f"{PRODUCT_NAME} PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
             f"| vocab={tok.vocab_size} | attn={cfg.attn} | norm={cfg.norm} | pos={cfg.pos} | mlp={cfg.mlp} "
             f"| kv_heads={cfg.n_kv_head}/{cfg.n_head} | optim={optim_name} | grad_accum={grad_accum} "
             f"| dropout={cfg.dropout} | weight_decay={weight_decay}",
@@ -897,6 +906,7 @@ def run_training_torch(
         max_new_tokens=max_new_tokens,
         temperature=temp,
         top_k=top_k,
+        kv_cache=kv_cache,
     )
 
     optimizer = build_optimizer(raw_model, optim_name=optim_name, lr=lr, weight_decay=weight_decay)
@@ -1316,7 +1326,7 @@ def run_training_torch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_arg_parser("MiniBrain PyTorch training CLI")
+    parser = build_arg_parser(f"{PRODUCT_NAME} PyTorch training CLI")
     parser.add_argument(
         "--dropout",
         type=float,
@@ -1376,9 +1386,11 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Do not check before training that the final checkpoint will fit on disk / in RAM (tmpfs)",
     )
+    tiers.add_tier_args(parser)
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
+    tiers.apply_tier(args, parser, argv, tiers.PRETRAIN_MAPPING)  # no --tier: nothing changes
     try:
         return _main_run(args)
     except mem_plan.MemoryPlanError as err:
@@ -1437,6 +1449,8 @@ def _main_run(args: Any) -> int:
         early_stop_min_delta=args.early_stop_min_delta,
         skip_memory_check=args.skip_memory_check,
         skip_disk_check=args.skip_disk_check,
+        kv_cache=args.kv_cache_on,
+        tier_profile=args.tier_profile,
     )
 
     cfg: ModelConfig = res["config"]
@@ -1474,6 +1488,7 @@ def _main_run(args: Any) -> int:
             max_new_tokens=args.max_new_tokens,
             temperature=args.temp,
             top_k=args.top_k,
+            kv_cache=args.kv_cache_on,
         )
         for i, s in enumerate(after, start=1):
             print(f"  after {i}: {s}")
