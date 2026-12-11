@@ -943,6 +943,7 @@ def test_rc28_wording_differs_for_preflight_and_failed_final_save():
 def test_last_resort_slack_depends_on_cgroup(monkeypatch):
     gb = 2**30
     monkeypatch.setattr(hw, "cgroup_memory", lambda: (1 * gb, 0))
+    monkeypatch.setattr(hw, "_host_available_bytes", lambda: 8 * gb)  # the cgroup is the smaller figure
     assert safeio.last_resort_slack() == 8 * 2**20
     monkeypatch.setattr(hw, "cgroup_memory", lambda: (None, None))
     monkeypatch.setattr(hw, "total_ram_bytes", lambda: 16 * gb)

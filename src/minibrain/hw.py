@@ -200,14 +200,33 @@ def total_ram_bytes() -> int | None:
     return total
 
 
+def _host_available_bytes() -> int | None:
+    """MemAvailable (else MemFree) of the whole machine, in bytes, ignoring any cgroup limit (Linux); None if unknown."""
+    kb = _meminfo_kb("MemAvailable")
+    if kb is None:
+        kb = _meminfo_kb("MemFree")
+    return kb * 1024 if kb is not None else None
+
+
+def cgroup_is_binding() -> bool:
+    """True when a cgroup limit's headroom (limit - used) is the SMALLER of the two figures `available_ram_bytes` takes the
+    minimum of, i.e. the cgroup (not the machine's free RAM) is what runs out first. A limit at or above the physical RAM
+    (docker --memory bigger than the host, a generous systemd MemoryMax) is not binding: the global OOM killer is."""
+    if not sys.platform.startswith("linux"):
+        return False
+    limit, used = cgroup_memory()
+    if limit is None or used is None:
+        return False
+    room = max(0, limit - used)
+    host = _host_available_bytes()
+    return host is None or room <= host
+
+
 def available_ram_bytes() -> int | None:
     """RAM this process can still allocate: MemAvailable (Linux), capped by the cgroup limit minus its usage."""
     avail: int | None = None
     if sys.platform.startswith("linux"):
-        kb = _meminfo_kb("MemAvailable")
-        if kb is None:
-            kb = _meminfo_kb("MemFree")
-        avail = kb * 1024 if kb is not None else None
+        avail = _host_available_bytes()
         limit, used = cgroup_memory()
         if limit is not None and used is not None:
             room = max(0, limit - used)

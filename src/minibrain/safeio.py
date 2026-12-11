@@ -95,8 +95,9 @@ LAST_RESORT_RAM_SLACK_NO_CGROUP = 64 * MB  # no cgroup limit: using ~all of MemA
 
 def last_resort_slack() -> int:
     """RAM kept free when the weights-only save is allowed to use (nearly) all available RAM."""
-    limit = hw.cgroup_memory()[0] if sys.platform.startswith("linux") else None
-    if limit is not None:
+    # the tiny slack is only safe when the cgroup's headroom is what runs out first; a limit above the real RAM is spent
+    # against the global OOM killer, so it gets the same rule as "no cgroup"
+    if hw.cgroup_is_binding():
         return LAST_RESORT_RAM_SLACK
     total = hw.total_ram_bytes()
     return max(LAST_RESORT_RAM_SLACK_NO_CGROUP, int(total * 0.03) if total else 0)

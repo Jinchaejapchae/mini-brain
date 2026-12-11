@@ -163,19 +163,59 @@ def save_torch_checkpoint(
     return atomic_torch_save(payload, out, final=final, last_resort=last_resort)
 
 
-def has_resumable_state(path: Path) -> bool:
-    """True if `path` is a readable checkpoint that holds optimizer state (what `--resume` needs). Uses mmap when available so
-    a big file is not read into RAM; any read problem counts as "not resumable"."""
+_OOM_MARKERS = ("out of memory", "not enough memory", "defaultcpuallocator", "cannot allocate memory")  # last: mmap ENOMEM
+
+
+def _is_oom(exc: BaseException) -> bool:
+    return isinstance(exc, MemoryError) or (isinstance(exc, RuntimeError) and any(m in str(exc).lower() for m in _OOM_MARKERS))
+
+
+def _peek_checkpoint(path: Path, extract: Any) -> Any:
+    """`extract(checkpoint_dict)` for the file at `path`, loaded with mmap=True (a big file is not read into RAM; falls back to a
+    plain read for old torch / a zip that cannot be mapped). The loaded object is released before returning (on Windows a
+    mapped file stays locked until its tensors are collected, which could break a later os.replace of the same path).
+    Raises MemoryError when the machine runs out of memory (so callers can treat it as "unknown", not "no"); any other read
+    problem propagates as an ordinary exception."""
+    ck = None
+    try:
+        try:
+            try:
+                ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            except Exception as exc:  # noqa: BLE001 - old torch without mmap / file not mmap-able
+                if _is_oom(exc):
+                    raise
+                ck = torch.load(path, map_location="cpu", weights_only=True)
+        except RuntimeError as exc:
+            if _is_oom(exc):
+                raise MemoryError(str(exc)) from exc
+            raise
+        return extract(ck)
+    finally:
+        del ck
+        if sys.platform == "win32":
+            import gc
+
+            gc.collect()
+
+
+def _resumable_or_unknown(path: Path) -> bool | None:
+    """True / False as `has_resumable_state`; None when the machine ran out of memory while looking (cannot tell)."""
     if not Path(path).is_file():
         return False
     try:
-        try:
-            ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        except (TypeError, RuntimeError):  # old torch without mmap / file not mmap-able
-            ck = torch.load(path, map_location="cpu", weights_only=True)
-        return isinstance(ck, dict) and ck.get("optimizer") is not None
+        return bool(_peek_checkpoint(path, lambda ck: isinstance(ck, dict) and ck.get("optimizer") is not None))
+    except MemoryError:
+        return None
     except Exception:  # noqa: BLE001
         return False
+
+
+def has_resumable_state(path: Path, on_oom: bool = False) -> bool:
+    """True if `path` is a readable checkpoint that holds optimizer state (what `--resume` needs). Uses mmap when available so
+    a big file is not read into RAM; any read problem counts as "not resumable". Running out of memory while looking is NOT
+    a read problem: it returns `on_oom` (callers that would otherwise replace a user's file pass True to keep it)."""
+    r = _resumable_or_unknown(path)
+    return on_oom if r is None else r
 
 
 PREFLIGHT_RAM_UNCERTAINTY_MIN = 64 * 1024 * 1024
@@ -185,12 +225,13 @@ WEIGHTS_ONLY_MARKER = "weights_only_fallback"  # key in train_state of every wei
 def is_our_weights_only(path: Path) -> bool:
     """True if `path` is a weights-only checkpoint written by the final-save fallback (marker set, no optimizer state)."""
     try:
-        try:
-            ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        except Exception:  # noqa: BLE001 - old torch / zip without mmap support
-            ck = torch.load(path, map_location="cpu", weights_only=True)
-        return isinstance(ck, dict) and ck.get("optimizer") is None and (ck.get("train_state") or {}).get(WEIGHTS_ONLY_MARKER) is True
-    except Exception:  # noqa: BLE001 - unreadable / not ours
+        return bool(
+            _peek_checkpoint(
+                path,
+                lambda ck: isinstance(ck, dict) and ck.get("optimizer") is None and (ck.get("train_state") or {}).get(WEIGHTS_ONLY_MARKER) is True,
+            )
+        )
+    except Exception:  # noqa: BLE001 - unreadable / not ours / out of memory: never claim a file is ours, so it is never overwritten
         return False
 
 
@@ -213,18 +254,24 @@ class ResumeStateMissingError(ValueError):
 
     def __init__(self, load_path: Path) -> None:
         self.load_path = Path(load_path)
+        self.unverified = False  # set by _real_resumable: a candidate could not be checked (out of memory)
         real = self._real_resumable()
         self.message = (
             f"[오류] --resume 에는 옵티마이저 상태가 필요한데 {load_path} 에는 없습니다 (.best.pt 또는 공간 부족으로 가중치만 저장된 파일). "
             + (
                 f"이어 학습할 수 있는 체크포인트: {real} — 이 경로로 --load 하세요. "
                 if real
-                else "이어 학습할 수 있는 전체 체크포인트가 없습니다. "
+                else (
+                    "메모리가 부족해 이어 학습할 수 있는 체크포인트가 있는지 확인하지 못했습니다. "
+                    if self.unverified
+                    else "이어 학습할 수 있는 전체 체크포인트가 없습니다. "
+                )
             )
             + "이 가중치로 새로 학습하려면 --resume 을 빼세요.\n"
             f"[ERROR] --resume needs optimizer state, but {load_path} has none (a .best.pt, or a weights-only file saved because "
             f"space ran out). "
-            + (f"Resumable checkpoint: {real} - use it with --load. " if real else "No resumable full checkpoint was found. ")
+            + (f"Resumable checkpoint: {real} - use it with --load. " if real else ("Could not check for a resumable checkpoint (out of memory). " if self.unverified else "No resumable full checkpoint was found. ")
+            )
             + "Drop --resume to start a new run from these weights."
         )
         super().__init__(self.message)
@@ -234,11 +281,17 @@ class ResumeStateMissingError(ValueError):
         cands = []
         m = re.match(r"^(.*)\.weights(\.\d+)?$", p.stem)
         if m:
-            cands.append(p.with_name(m.group(1) + p.suffix))
+            base = m.group(1)
+            cands.append(p.with_name(base + p.suffix))
+            if base.endswith(".best"):  # `x.best.weights.pt`: the user's own `x.best.pt` first (above), else the real `x.pt`
+                cands.append(p.with_name(base[: -len(".best")] + p.suffix))
         if p.stem.endswith(".best"):
             cands.append(p.with_name(p.stem[: -len(".best")] + p.suffix))
         for c in cands:
-            if has_resumable_state(c):
+            r = _resumable_or_unknown(c)
+            if r is None:
+                self.unverified = True
+            elif r:
                 return c
         return None
 
@@ -272,7 +325,7 @@ def save_final_checkpoint(
     except CheckpointDiskError as full_err:
         if optimizer is None:
             raise
-        keep_old = has_resumable_state(path)
+        keep_old = has_resumable_state(path, on_oom=True)  # cannot tell (out of memory): keep the user's file, never replace it
         target = weights_only_path(path) if keep_old else path
         mb = 1024 * 1024
         free_s = "unknown" if full_err.free is None else f"{full_err.free / mb:.1f} MB"

@@ -397,6 +397,19 @@ def best_checkpoint_path(ckpt: Path) -> Path:
     return ckpt.with_name(f"{ckpt.stem}.best{ckpt.suffix}")
 
 
+def rename_hint(src: Path | str, dst: Path | str) -> str:
+    """Shell command that renames `src` to `dst`: `mv` with POSIX quoting, or `move "src" "dst"` on Windows.
+
+    Windows form is for ORDINARY paths only (letters, digits, spaces, `.` `-` `_`, drive and separators): `move` with double
+    quotes works unchanged in both cmd and PowerShell, which a PowerShell-only `Move-Item -LiteralPath '...'` would not (cmd has
+    no such command and we cannot tell which shell the user runs). A path with PowerShell metacharacters (`$`, `[ ]`, backtick)
+    or cmd's `%VAR%` needs extra escaping the hint does not do; the hint is advice, nothing runs it."""
+    if sys.platform == "win32":
+        q = lambda x: '"' + str(x).replace('"', '""') + '"'  # noqa: E731
+        return f"move {q(src)} {q(dst)}"
+    return f"mv {shlex.quote(str(src))} {shlex.quote(str(dst))}"
+
+
 def warn_fresh_overwrites(ckpt: Path) -> list[Path]:
     """--fresh trains from scratch and saves over existing files: name each one in a WARNING. Never deletes/renames."""
     existing = [p for p in (ckpt, best_checkpoint_path(ckpt)) if p.is_file()]
@@ -411,7 +424,7 @@ def warn_fresh_overwrites(ckpt: Path) -> list[Path]:
         print(f"FRESH_OVERWRITES={p}", flush=True)
     print("  보관하려면 --fresh 로 실행하기 전에 이름을 바꾸세요 / to keep them, rename them before running with --fresh:", flush=True)
     for p in existing:
-        print(f"  mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.bak')}", flush=True)
+        print(f"  {rename_hint(p, Path(str(p) + '.bak'))}", flush=True)
     return existing
 
 
