@@ -947,6 +947,7 @@ def test_last_resort_slack_depends_on_cgroup(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")  # the cgroup branch is Linux-only by design; other OSes use the no-cgroup path
     gb = 2**30
     monkeypatch.setattr(hw, "cgroup_memory", lambda: (1 * gb, 0))
+    monkeypatch.setattr(hw, "_host_available_bytes", lambda: 8 * gb)  # the cgroup is the smaller figure
     assert safeio.last_resort_slack() == 8 * 2**20
     monkeypatch.setattr(hw, "cgroup_memory", lambda: (None, None))
     monkeypatch.setattr(hw, "total_ram_bytes", lambda: 16 * gb)

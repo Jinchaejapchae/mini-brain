@@ -406,7 +406,10 @@ def test_fresh_warns_about_overwritten_files(tmp_path: Path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert f"FRESH_OVERWRITES={ckpt}" in out and f"FRESH_OVERWRITES={best}" in out and "WARNING" in out
     assert "OVERWRITE" in out and "덮어씁니다" in out and "Ctrl+C" not in out
-    assert out.count("  mv ") == 2 and f"mv {shlex.quote(str(ckpt))} {shlex.quote(str(ckpt) + '.bak')}" in out and f"mv {shlex.quote(str(best))} {shlex.quote(str(best) + '.bak')}" in out
+    if sys.platform == "win32":  # the hint is `move "src" "dst"` there (cmd and PowerShell both accept it)
+        assert out.count("  move ") == 2 and f'move "{ckpt}" "{ckpt}.bak"' in out and f'move "{best}" "{best}.bak"' in out
+    else:
+        assert out.count("  mv ") == 2 and f"mv {shlex.quote(str(ckpt))} {shlex.quote(str(ckpt) + '.bak')}" in out and f"mv {shlex.quote(str(best))} {shlex.quote(str(best) + '.bak')}" in out
     assert ckpt.read_bytes() == b"ckpt" and best.read_bytes() == b"best"  # nothing deleted or renamed
     assert pc.main([*argv, "--dry-run"]) == 0  # without --fresh: no warning
     assert "FRESH_OVERWRITES" not in capsys.readouterr().out
@@ -415,6 +418,14 @@ def test_fresh_warns_about_overwritten_files(tmp_path: Path, monkeypatch, capsys
     assert pc.main([*argv, "--dry-run", "--fresh"]) == 0  # --fresh but nothing exists: silent
     out = capsys.readouterr().out
     assert "FRESH_OVERWRITES" not in out and "WARNING" not in out
+
+
+def test_fresh_warning_uses_windows_move_hint_on_win32(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    pc, _data_dir, ckpt, _calls, argv = _main_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")  # exercise the Windows branch of rename_hint on any OS
+    assert pc.main([*argv, "--dry-run", "--fresh"]) == 0
+    out = capsys.readouterr().out
+    assert f'  move "{ckpt}" "{ckpt}.bak"' in out and "  mv " not in out and "'" not in [ln for ln in out.splitlines() if ln.startswith("  move ")][0]
 
 
 def test_refusal_and_help_mention_overwrite(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
