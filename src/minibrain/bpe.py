@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import json
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,65 @@ ENCODE_CACHE_MAX = 1_000_000  # per-tokenizer chunk cache entries; a 300 MB corp
 FIRST_MERGE_ID = 257
 HEAP_REBUILD_SLACK = 100_000  # training heap is rebuilt from live counts when stale entries exceed 2x live + this
 CHUNK_RE = re.compile(r"\S+[ \t]*|[ \t]+|\n+")
+PRETOK_KINDS = ("legacy", "gpt2")  # "legacy" = CHUNK_RE above (the default, unchanged); "gpt2" = GPT-2 regex, see gpt2_chunks
+
+# Unicode White_Space, the set llama.cpp's regex engine treats as `\s` (Python's str.isspace() would also take U+001C..U+001F)
+_WS = frozenset(
+    list(range(0x09, 0x0E)) + [0x20, 0x85, 0xA0, 0x1680] + list(range(0x2000, 0x200B)) + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+)
+_CONTRACTIONS3 = ("re", "ve", "ll")
+
+
+def _is_letter(ch: str) -> bool:
+    return unicodedata.category(ch)[0] == "L"
+
+
+def _is_number(ch: str) -> bool:
+    return unicodedata.category(ch)[0] == "N"
+
+
+def gpt2_chunks(text: str) -> list[str]:
+    """Pre-tokenization with the GPT-2 regex, character for character what llama.cpp does for `tokenizer.ggml.pre = "gpt-2"`:
+
+        's|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+
+
+    (stdlib only: `re` has no \\p classes, so this is a small scanner over unicodedata categories.)"""
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "'" and pos + 1 < n:
+            nxt = text[pos + 1]
+            if nxt in "stmd":
+                out.append(text[pos : pos + 2])
+                pos += 2
+                continue
+            if text[pos + 1 : pos + 3] in _CONTRACTIONS3:
+                out.append(text[pos : pos + 3])
+                pos += 3
+                continue
+        start = pos
+        q = pos + 1 if ch == " " and pos + 1 < n else pos  # optional single leading space
+        c = text[q] if q < n else ""
+        if c and _is_letter(c):
+            while q < n and _is_letter(text[q]):
+                q += 1
+        elif c and _is_number(c):
+            while q < n and _is_number(text[q]):
+                q += 1
+        elif c and ord(c) not in _WS:  # [^\s\p{L}\p{N}]
+            while q < n and ord(text[q]) not in _WS and not _is_letter(text[q]) and not _is_number(text[q]):
+                q += 1
+        else:
+            q = pos
+            while q < n and ord(text[q]) in _WS:
+                q += 1
+            if q - pos > 1 and q < n:  # \s+(?!\S): leave the last whitespace char for the next token
+                q -= 1
+        out.append(text[start:q])
+        pos = q
+    return out
 
 
 def _apply_merge_to_seq(seq: list[int] | tuple[int, ...], pair: tuple[int, int], new_id: int) -> list[int]:
@@ -39,7 +99,10 @@ class ByteBPETokenizer:
     IDs >= 257 represent learned byte-pair merges.
     """
 
-    def __init__(self, merges: list[tuple[int, int, int]]) -> None:
+    def __init__(self, merges: list[tuple[int, int, int]], pretok: str = "legacy") -> None:
+        if pretok not in PRETOK_KINDS:
+            raise ValueError(f"pretok must be one of {PRETOK_KINDS}, got {pretok!r}")
+        self.pretok: str = pretok
         self.merges: list[tuple[int, int, int]] = [(int(a), int(b), int(nid)) for a, b, nid in merges]
         self.merge_ranks: dict[tuple[int, int], tuple[int, int]] = {
             (a, b): (rank, nid) for rank, (a, b, nid) in enumerate(self.merges)
@@ -58,13 +121,15 @@ class ByteBPETokenizer:
         self._encode_cache: dict[bytes, tuple[int, ...]] = {}
 
     @classmethod
-    def train(cls, text: str, vocab_size: int = 512, min_freq: int = 2) -> ByteBPETokenizer:
+    def train(cls, text: str, vocab_size: int = 512, min_freq: int = 2, pretok: str = "legacy") -> ByteBPETokenizer:
+        if pretok not in PRETOK_KINDS:
+            raise ValueError(f"pretok must be one of {PRETOK_KINDS}, got {pretok!r}")
         if vocab_size < FIRST_MERGE_ID:
             raise ValueError(f"vocab_size must be >= {FIRST_MERGE_ID}, got {vocab_size}")
         target_merges = vocab_size - FIRST_MERGE_ID
 
         chunk_counts: Counter[tuple[int, ...]] = Counter()
-        for ch in CHUNK_RE.findall(text):
+        for ch in CHUNK_RE.findall(text) if pretok == "legacy" else gpt2_chunks(text):
             seq = tuple(ch.encode("utf-8"))
             if seq:
                 chunk_counts[seq] += 1
@@ -134,7 +199,7 @@ class ByteBPETokenizer:
                 heap = [(-cnt, -pair[0], -pair[1]) for pair, cnt in pair_counts.items() if cnt > 0]
                 heapq.heapify(heap)
 
-        return cls(merges)
+        return cls(merges, pretok=pretok)
 
     def _encode_chunk(self, chunk_bytes: bytes) -> list[int]:
         ids = list(chunk_bytes)
@@ -156,7 +221,7 @@ class ByteBPETokenizer:
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:
         ids: list[int] = [self.bos_id] if add_bos else []
         cache = self._encode_cache
-        for chunk in CHUNK_RE.findall(text):
+        for chunk in CHUNK_RE.findall(text) if self.pretok == "legacy" else gpt2_chunks(text):
             cb = chunk.encode("utf-8")
             cached = cache.get(cb)
             if cached is None:
@@ -183,11 +248,14 @@ class ByteBPETokenizer:
         return sum(self.token_byte_len(tid) for tid in ids)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"bos_id": self.bos_id, "merges": [list(m) for m in self.merges]}
+        d: dict[str, Any] = {"bos_id": self.bos_id, "merges": [list(m) for m in self.merges]}
+        if self.pretok != "legacy":  # key only for non-default tokenizers: legacy files and checkpoints stay byte-identical
+            d["pretok"] = self.pretok
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ByteBPETokenizer:
-        return cls([(a, b, nid) for a, b, nid in data["merges"]])
+        return cls([(a, b, nid) for a, b, nid in data["merges"]], pretok=str(data.get("pretok", "legacy")))
 
     def save(self, path: Path) -> None:
         p = path.resolve()
