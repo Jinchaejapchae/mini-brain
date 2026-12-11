@@ -50,4 +50,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from minibrain.cli_common import make_stdio_safe
+
+    make_stdio_safe()
     raise SystemExit(main())

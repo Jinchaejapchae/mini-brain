@@ -1,0 +1,30 @@
+MiniBrain
+Copyright 2026 MiniBrain contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Built-in data
+-------------
+The built-in `starter` corpus (src/minibrain/data.py, build_default_corpus) is
+generated from sentence templates written by the MiniBrain project itself. It
+contains no third-party text.
+
+Third-party models and data (not redistributed here)
+----------------------------------------------------
+This repository contains no model weights and no third-party datasets.
+
+* The Colab / Unsloth fine-tuning scripts (colab/) download models at run time, and each model has its own
+  license. According to the model-card metadata at the time of writing (license texts not reviewed): Qwen3.5-4B
+  (the default on L4/A100) and Qwen2.5-0.5B/1.5B/7B-Instruct (Alibaba Cloud / Qwen team) are Apache-2.0, but
+  Qwen2.5-3B-Instruct, which the script selects automatically on a T4, is under the Qwen Research License
+  (non-commercial research use; commercial use may not be permitted). The code in this repository is Apache-2.0;
+  the models you download follow their own licenses. Check the model card before use.
+* Datasets that the scripts can fetch at run time (for example Wikipedia text
+  via `--dataset wiki-ko`, `wiki-en` or Hugging Face `wikimedia/wikipedia`) have
+  their own licenses. Wikipedia text is CC BY-SA 4.0 (and GFDL). It is
+  downloaded by the user at run time and is NOT redistributed in this repository.
+  If you publish a model trained on it, check the attribution and share-alike
+  obligations that apply to you.
+
+Runtime dependencies (installed separately, not bundled): PyTorch (BSD-3-Clause),
+NumPy (BSD-3-Clause); optional: Apple MLX (MIT), Hugging Face `datasets` (Apache-2.0).

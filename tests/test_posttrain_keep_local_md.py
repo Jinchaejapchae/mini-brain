@@ -141,7 +141,10 @@ def test_symlinked_file_counted_once(tmp_path: Path) -> None:
     d1, d2 = tmp_path / "one", tmp_path / "two"
     _note(d1, "a.md", "원본 노트 본문입니다. 충분히 긴 내용으로 작성합니다.")
     d2.mkdir()
-    (d2 / "link.md").symlink_to(d1 / "a.md")
+    try:
+        (d2 / "link.md").symlink_to(d1 / "a.md")
+    except (OSError, NotImplementedError) as exc:  # Windows without symlink privilege
+        pytest.skip(f"symlinks not available here: {exc}")
     info = export_local_md_sft([d1, d2], tmp_path / "out")
     assert info["total_examples"] == 1
     assert info["source_counts"] == {str(d1.resolve()): 1, str(d2.resolve()): 0}
@@ -178,6 +181,7 @@ def _run_mlx(data: Path, *extra: str) -> subprocess.CompletedProcess[str]:
                           capture_output=True, text=True, env=env, cwd=REPO_ROOT)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a bash script with a fake #!/bin/bash interpreter")
 def test_mlx_script_one_sft_file_errors_and_dry_run_ok(tmp_path: Path) -> None:
     data = tmp_path / "d"
     data.mkdir()

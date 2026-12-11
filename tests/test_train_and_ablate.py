@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from minibrain.ablate import run_ablation
@@ -35,7 +36,7 @@ def test_train_torch_cli_cwd_independent_and_checkpoint_roundtrip(tmp_path: Path
             "--save",
             str(ckpt),
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -59,7 +60,7 @@ def test_train_torch_cli_cwd_independent_and_checkpoint_roundtrip(tmp_path: Path
             "--samples",
             "2",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,

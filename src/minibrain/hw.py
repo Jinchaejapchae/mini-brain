@@ -331,6 +331,9 @@ def fmt_mb(n: float | int | None) -> str:
 
 
 if __name__ == "__main__":  # python -m minibrain.hw
+    from .cli_common import make_stdio_safe
+
+    make_stdio_safe()
     info = probe()
     print(f"RAM total={fmt_mb(info.total_ram)} available={fmt_mb(info.available_ram)} cpus={info.cpus} "
           f"accelerator={info.accelerator} platform={info.platform}")

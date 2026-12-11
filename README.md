@@ -4,22 +4,27 @@ MiniBrain is a small LLM built from scratch (own tokenizer, own transformer, SFT
 
 | Tier | For | Hardware | Model (Q4 file) | What you get |
 |---|---|---|---|---|
-| **low** | old phones, small laptops, no GPU | 1-2 CPU cores, 2-4 GB RAM (phone: 3-4 GB RAM, ~2 GB app limit) | `nano`, 2.0 M params (Q4_0 weights ~1.1 MB) | Trains on one core in under 1 GB (0.43 GB peak measured), generates ~660 tok/s on one core. Meant to be open source. |
+| **low** | old phones, small laptops, no GPU | 1-2 CPU cores, 2-4 GB RAM (phone: 3-4 GB RAM, ~2 GB app limit) | `nano`, 2.0 M params (Q4_0 weights ~1.1 MB) | Trains on one core in under 1 GB (about 0.55 GB peak RSS measured with the starter corpus on Linux CPU, torch 2.15), generates several hundred tok/s on one core (see `scripts/tier_report.py`). Meant to be open source. |
 | **mid** | everyday laptop or desktop | 8-16 GB RAM, 4+ cores or an Apple M chip | `small`, 26 M params (Q4_0 weights ~14 MB) | The same pipeline at 13x the size. Default size profile in the open core; trained weights and premium data are not included. |
 | **high** | GPU users, Colab | CUDA GPU with 16 GB+ | `base`, 88 M params (Q4_0 weights ~47 MB) | Same as mid, sized for a GPU. Default size profile only. |
 
 Sizes are for the tier's nominal vocabulary (low 2048, mid 8192, high 16384). With `--data-dir` the tokenizer's real vocabulary decides the model size, so a small corpus gives a smaller model; the run prints `TIER_MODEL=` (actual vocab and params) and a `TIER_NOTE=` when it differs. "Q4" figures are pure Q4_0 weight bytes (2-D tensors at 4.5 bits, norms in fp32), without GGUF metadata or a separate output tensor; exporting these models to GGUF is not implemented yet. A tier's model size is fixed. Skills are added later as data or merged LoRA weights, so a tier never gets slower. `tests/test_tier_budgets.py`
 enforces this (parameters, training RAM, Q4 size, FLOPs per token, KV-cache bytes). `python scripts/tier_report.py` prints the measured table.
 
-Open core (planned licensing: core + low tier under Apache-2.0; no LICENSE file is added by this change): a separate private package can add or replace mid/high profiles and resources through
-the entry-point group `minibrain.tiers`; see the `minibrain.tiers` docstring (no licence checks are built in).
+Licensing and the open-core plugin hook are described in [License / Open core](#license--open-core) below.
 
-## Install (CPU only: Linux, Windows, macOS)
+## Install (CPU only)
+
+MiniBrain targets Linux, macOS and Windows on CPU. Linux is exercised by the test suite; **Windows is a support goal that is being checked in CI and has not been verified on real hardware yet.**
+
+**Name note:** the `minibrain` package on PyPI is an unrelated project, not this one. For now install from the GitHub repository (clone it, then run the commands below). The distribution name may change when the product name is final (the product name lives in `src/minibrain/brand.py`).
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[torch]"      # the extra adds numpy; it sees the CPU torch above and does not replace it
 ```
+
+(Building needs setuptools>=77. If you use `--no-build-isolation`, upgrade it first: `pip install -U "setuptools>=77"`.)
 
 (macOS: plain `pip install torch` already ships the CPU/MPS build. GPU users: install the CUDA build from pytorch.org instead.)
 
@@ -30,11 +35,15 @@ Explicit flags (`--preset`, `--batch-size`, ...) always override the tier defaul
 
 ```bash
 # low: 1 core, under 1 GB. The tiny `starter` corpus only supports a ~1300-token vocabulary (a 1.87M-param model);
-# wiki-ko with 120 articles reaches the tier's 2048 (2.02M params, verified).
+# wiki-ko (Wikipedia intro texts via the MediaWiki API) with 120 articles reaches the tier's 2048 (2.02M params, verified).
 python -m minibrain.data_prep --dataset wiki-ko --out data/wiki --vocab-size 2048 --wiki-articles 120
 python -m minibrain.train_torch --tier low --data-dir data/wiki --save runs/low.pt
 python -m minibrain.sft_torch  --tier low --load runs/low.pt --save runs/low_sft.pt
 python -m minibrain.grpo_torch --tier low --load runs/low_sft.pt --save runs/low_grpo.pt
+
+# low, fully offline smoke test (no downloads): measured about 40-45 s on one CPU core
+python -m minibrain.data_prep --dataset starter --out data/starter --vocab-size 2048
+python -m minibrain.train_torch --tier low --data-dir data/starter --save runs/low_starter.pt
 
 # mid: laptop (a vocab of 8192 needs a much larger corpus than 120 articles; check TIER_MODEL= for the real size)
 python -m minibrain.data_prep --dataset wiki-ko --out data/wiki --vocab-size 8192 --wiki-articles 600
@@ -57,6 +66,60 @@ Existing models and data were trained with `default`; use `compact` only for new
 `--kv-cache auto|on|off` (default: on under `--tier`, off otherwise) makes sampling and GRPO rollouts decode incrementally: 2x to 8x faster on one core.
 In fp32 (the CPU default) all equivalence tests give identical tokens and logits within ~1e-6; in bf16/fp16 a near-tie can sample a different token.
 Training is never affected.
+
+## License / Open core
+
+MiniBrain is released under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+
+**Free and open (this repository):** the whole core (tokenizer, model, training, SFT, GRPO, tier framework, Colab scripts) and the **low** tier, which is complete and is designed to run on a CPU-only machine with 2 GB of RAM. The `mid` and `high` tiers exist here as default size profiles only (no trained weights, no premium data).
+
+**Open core:** trained mid/high model weights, premium skills and auto-tuning can be shipped as a separate package that is not part of this repository. It plugs in through the entry-point group `minibrain.tiers` (see `src/minibrain/tiers.py`) without editing this code: it can replace the `mid` / `high` profiles, add new tiers and register extra resources. The `low` tier cannot be replaced by a plugin. There is no licence check in the core. A broken plugin is skipped with one warning and never stops the low tier.
+
+A minimal plugin (tested against `tiers.py`). `pyproject.toml` of the plugin package:
+
+```toml
+[project]
+name = "minibrain-pro"
+version = "0.1.0"
+# No "minibrain" dependency on purpose: install the core from the GitHub repository first
+# (the PyPI project named "minibrain" is a different, unrelated package).
+dependencies = []
+
+[project.entry-points."minibrain.tiers"]
+pro = "minibrain_pro:register"
+
+[tool.setuptools]
+py-modules = ["minibrain_pro"]
+```
+
+`minibrain_pro.py`:
+
+```python
+from dataclasses import replace
+
+from minibrain.tiers import CORE_PROFILES
+
+
+def register():
+    mid = CORE_PROFILES["mid"]
+    return {
+        # a profile named "mid" or "high" replaces the core default (one TIER_OVERRIDDEN= line is printed)
+        "profiles": {"mid": replace(mid, steps=4000, note="my mid profile")},
+        # any object; read it back with minibrain.tiers.get_resource("example_skill_pack")
+        "resources": {"example_skill_pack": {"version": 1}},
+    }
+```
+
+After `pip install .` of that package, `python -m minibrain.tiers --tier mid` prints `TIER_OVERRIDDEN=mid by pro` and `python -c "from minibrain.tiers import get_resource; print(get_resource('example_skill_pack'))"` prints `{'version': 1}`. Every profile is validated (known preset/attn/mlp/norm/pos/optim/amp, positive sizes); an invalid one skips the whole plugin with a `TIER_PLUGIN_SKIPPED=` line.
+
+## Third-party data and models
+
+This repository ships no model weights and no third-party datasets. The built-in `starter` corpus is generated from templates written by the project. Scripts can download things at run time, and those have their own licenses:
+
+- **Wikipedia text** (`--dataset wiki-ko` / `wiki-en`, which call `{lang}.wikipedia.org/w/api.php`, or `--dataset hf --hf-dataset wikimedia/wikipedia`) is CC BY-SA 4.0. You download it yourself; it is not redistributed here.
+- **Models downloaded by the Colab scripts differ in license.** According to their model-card metadata at the time of writing (the license texts were not reviewed), Qwen3.5-4B (the default on L4/A100) and Qwen2.5-0.5B/1.5B/7B-Instruct are Apache-2.0, but **Qwen2.5-3B-Instruct, which the script selects automatically on a T4, is under the Qwen Research License (non-commercial research; commercial use may not be allowed)**. This repository's code is Apache-2.0, the models you download follow their own licenses. Check the model card before use, and again for anything you publish or sell.
+
+Details are in [NOTICE](NOTICE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -145,12 +208,18 @@ Google Colab 실전 스케일업·GGUF 내보내기: `colab/MiniBrain_Step5_Cola
 
 ## 4. 자동 탐색 루프 & 단위 테스트
 
-실험 브랜치에서 기준선(`VAL_BPB`) 잠금:
+실험 브랜치에서 기준선(`VAL_BPB`) 잠금 (채점기 `experiment_loop.py`는 이 저장소에 포함되어 있지 않으므로 직접 경로를 지정하거나 환경변수 `MINIBRAIN_EXPERIMENT_LOOP`를 설정하세요):
 ```zsh
-git -C ~/mini-brain checkout -b exp/tune-sda && bash ~/mini-brain/scripts/init_experiment.sh --backend mlx --preset nano --time-budget 30 --data-dir data/starter
+git -C ~/mini-brain checkout -b exp/tune-sda && bash ~/mini-brain/scripts/init_experiment.sh --experiment-loop /path/to/experiment_loop.py --backend mlx --preset nano --time-budget 30 --data-dir data/starter
 ```
 
 단위 테스트 실행:
 ```zsh
 ~/mini-brain/.venv/bin/pytest -q ~/mini-brain/tests
 ```
+
+다른 체크아웃이 editable로 설치돼 있으면 엉뚱한 소스가 import될 수 있으니 `PYTHONPATH=src python -m pytest -q`로 실행하거나 새 가상환경에서 이 체크아웃을 `pip install -e .` 하세요.
+
+## 5. 라이선스
+
+Apache License 2.0 (`LICENSE`, `NOTICE`). 코어와 low 티어는 무료·공개이며, mid/high 학습 가중치·프리미엄 스킬·자동 튜닝은 별도 패키지가 `minibrain.tiers` 엔트리포인트로 붙을 수 있습니다(위 영문 "License / Open core" 참조). Wikipedia 등 학습 데이터와 Qwen 모델은 각자의 라이선스를 따르며 이 저장소에 포함되지 않습니다.

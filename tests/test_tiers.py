@@ -308,3 +308,28 @@ def test_report_model_explicit_flag_structure(capsys):
 def test_report_model_silent_when_matching(capsys):
     low = tiers.CORE_PROFILES["low"]
     assert "TIER_NOTE" not in _report(capsys, low, dict(preset="nano"), 2048, "load")
+
+
+def test_python_dash_m_tiers_loads_plugins(tmp_path):
+    """`python -m minibrain.tiers` runs the file as __main__; a plugin importing minibrain.tiers must still be accepted."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    (tmp_path / "plugdemo.py").write_text(
+        "from dataclasses import replace\n"
+        "from minibrain.tiers import CORE_PROFILES\n"
+        "def register():\n"
+        "    return {'profiles': {'mid': replace(CORE_PROFILES['mid'], steps=4321)}}\n"
+    )
+    info = tmp_path / "plugdemo-0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: plugdemo\nVersion: 0.1\n")
+    (info / "entry_points.txt").write_text("[minibrain.tiers]\ndemo = plugdemo:register\n")
+    src = str(Path(tiers.__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([src, str(tmp_path)]))
+    p = subprocess.run([sys.executable, "-m", "minibrain.tiers", "--tier", "mid"], env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert "TIER_OVERRIDDEN=mid by demo" in p.stderr
+    assert "TIER_PLUGIN_SKIPPED" not in p.stderr
