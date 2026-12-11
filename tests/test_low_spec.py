@@ -6,6 +6,7 @@ import copy
 import errno
 import io
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -271,7 +272,7 @@ def test_final_save_failure_exits_28_without_traceback(tmp_path, monkeypatch, ca
 
 
 def test_drive_writer_cleans_stage_on_disk_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(train_torch, "DRIVE_PREFIX", str(tmp_path / "drive") + "/")
+    monkeypatch.setattr(train_torch, "DRIVE_PREFIX", str(tmp_path / "drive") + os.sep)
     monkeypatch.setenv("MINIBRAIN_STAGE_DIR", str(tmp_path / "stage"))
     monkeypatch.setattr(torch, "save", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
     cfg = build_config("micro", 300)
@@ -691,7 +692,9 @@ def test_ram_backed_target_message_names_ram(tmp_path, monkeypatch):
     assert "RAM(tmpfs)" in ei.value.message and "RAM" in ei.value.message and "tmpfs" in ei.value.message
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="/proc/mounts paths are POSIX")
 def test_hw_mounts_octal_unescape(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "linux")  # is_ram_backed is Linux-only by design (macOS/Windows have no /proc/mounts)
     mnt = tmp_path / "my disk"
     mnt.mkdir()
     esc = str(mnt).replace(" ", "\\040")
@@ -941,6 +944,7 @@ def test_rc28_wording_differs_for_preflight_and_failed_final_save():
 
 
 def test_last_resort_slack_depends_on_cgroup(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")  # the cgroup branch is Linux-only by design; other OSes use the no-cgroup path
     gb = 2**30
     monkeypatch.setattr(hw, "cgroup_memory", lambda: (1 * gb, 0))
     monkeypatch.setattr(hw, "_host_available_bytes", lambda: 8 * gb)  # the cgroup is the smaller figure

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import types
 from pathlib import Path
@@ -145,12 +146,12 @@ def test_pr12_format_corpus_id_warns_and_reuses(tmp_path: Path, capsys) -> None:
 
 
 def test_code_corpus_identity_tracks_edits(tmp_path: Path) -> None:
-    (tmp_path / "x.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / "x.py").write_bytes(b"print(1)\n")  # bytes: text mode would write CRLF on Windows
     (tmp_path / "ignored.txt").write_text("not a code suffix", encoding="utf-8")
     a = data_prep.corpus_identity("code", tmp_path)
     assert a["n_files"] == 1 and a["total_size"] == 9 and "path" not in a and "newest_mtime_ns" not in a
     assert data_prep.corpus_identity("code", tmp_path) == a
-    (tmp_path / "x.py").write_text("print(22)\n", encoding="utf-8")
+    (tmp_path / "x.py").write_bytes(b"print(22)\n")
     assert data_prep.corpus_identity("code", tmp_path) != a
     assert data_prep.corpus_identity("starter", None) is None
 
@@ -405,7 +406,7 @@ def test_fresh_warns_about_overwritten_files(tmp_path: Path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert f"FRESH_OVERWRITES={ckpt}" in out and f"FRESH_OVERWRITES={best}" in out and "WARNING" in out
     assert "OVERWRITE" in out and "덮어씁니다" in out and "Ctrl+C" not in out
-    assert out.count("  mv ") == 2 and f"mv {ckpt} {ckpt}.bak" in out and f"mv {best} {best}.bak" in out
+    assert out.count("  mv ") == 2 and f"mv {shlex.quote(str(ckpt))} {shlex.quote(str(ckpt) + '.bak')}" in out and f"mv {shlex.quote(str(best))} {shlex.quote(str(best) + '.bak')}" in out
     assert ckpt.read_bytes() == b"ckpt" and best.read_bytes() == b"best"  # nothing deleted or renamed
     assert pc.main([*argv, "--dry-run"]) == 0  # without --fresh: no warning
     assert "FRESH_OVERWRITES" not in capsys.readouterr().out

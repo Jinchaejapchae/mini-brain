@@ -78,3 +78,21 @@ def build_arg_parser(description: str = "MiniBrain training CLI") -> argparse.Ar
     parser.add_argument("--resume", action="store_true", default=False, help="Restore optimizer & step state from --load")
     parser.add_argument("--max-val-tokens", type=int, default=0, help="Cap validation tokens per eval (0=full stream)")
     return parser
+
+
+def make_stdio_safe() -> None:
+    """Keep a CLI alive when stdout/stderr cannot encode what it prints (e.g. Korean text into a Windows cp1252 pipe).
+
+    Only the error handler changes (`errors="replace"`); the encoding is never touched, so output on a working UTF-8
+    terminal or pipe is byte-identical to before. Streams without `reconfigure` (replaced or wrapped) are left alone.
+    """
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except Exception:  # noqa: BLE001 - never let a cosmetic safeguard stop a CLI
+            pass
