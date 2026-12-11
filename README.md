@@ -50,6 +50,10 @@ python -m minibrain.tiers            # prints TIER=... and the size/budget numbe
 
 Flag note: argparse accepts abbreviations, so `--ti` is ambiguous with `--time-budget`; write `--tier` in full.
 
+System prompt option: `posttrain_data`, `sft_torch` and `grpo_torch` take `--system-prompt {default,compact,TEXT}` (default `default`). `compact` (232 bytes vs 234 for the default) is a shorter prompt for 1-4B models with ~4k context: role, system rules win, short answers, refusal format, say "needs checking" when unsure; it keeps the `<think>/<answer>` format. Only the exact names `default`/`compact` are presets (`Compact` is rejected); other text is used verbatim; empty text and text containing `<|im_start|>`/`<|im_end|>` are rejected.
+`default` means different things: `posttrain_data` writes the default prompt text; `sft_torch` leaves the data's own system untouched (any other value overwrites the system of every record, `--sft-data` files included); `grpo_torch` applies it to synthetic prompts only and errors when a non-`default` value is combined with `--grpo-data`. If you SFT with `compact`, give GRPO the same option or a `grpo_*.jsonl` made with `posttrain_data --system-prompt compact`.
+Existing models and data were trained with `default`; use `compact` only for new training/SFT (a train/inference prompt mismatch can hurt quality, and checkpoints do not store the system prompt).
+
 `--kv-cache auto|on|off` (default: on under `--tier`, off otherwise) makes sampling and GRPO rollouts decode incrementally: 2x to 8x faster on one core.
 In fp32 (the CPU default) all equivalence tests give identical tokens and logits within ~1e-6; in bf16/fp16 a near-tie can sample a different token.
 Training is never affected.
@@ -127,6 +131,10 @@ PyTorch SFT + GRPO 기초 체인 (로컬/Colab 공용):
 ```zsh
 ~/mini-brain/.venv/bin/python -m minibrain.sft_torch --preset micro --n-examples 80 --steps 40 --save ~/mini-brain/runs/sft_micro.pt && ~/mini-brain/.venv/bin/python -m minibrain.grpo_torch --load ~/mini-brain/runs/sft_micro.pt --steps 8 --group-size 4 --save ~/mini-brain/runs/grpo_micro.pt
 ```
+
+시스템 프롬프트 선택 옵션: `posttrain_data`(데이터 생성), `sft_torch`, `grpo_torch`가 `--system-prompt {default,compact,<텍스트>}`(기본 `default`)를 받습니다. `compact`(232바이트)는 기본 프롬프트(234바이트)보다 짧은 1~4B·4k 컨텍스트 모델용으로, 역할·규칙 우선·짧은 답·거절 형식·모르면 확인을 담고 `<think>/<answer>` 형식은 유지합니다. 프리셋 이름은 정확히 `default`/`compact`만 인정하고(`Compact` 등은 거부), 그 외 문자열은 그대로 쓰며 빈 값과 `<|im_start|>`/`<|im_end|>` 포함 텍스트는 거부합니다.
+`default`의 뜻은 도구마다 다릅니다: `posttrain_data`는 기본 프롬프트 텍스트를 기록하고, `sft_torch`는 데이터의 system을 그대로 둡니다(`default`가 아니면 `--sft-data` 파일 포함 모든 레코드의 system을 덮어씀). `grpo_torch`는 `--grpo-data` 없이 합성 프롬프트를 쓸 때만 적용되며 `default` 이외 값을 `--grpo-data`와 함께 쓰면 오류입니다. `compact`로 SFT 했다면 GRPO에도 같은 옵션을 주거나 `posttrain_data --system-prompt compact`로 만든 `grpo_*.jsonl`을 `--grpo-data`로 쓰세요.
+기존 모델·데이터는 모두 `default`로 학습됐으니 `compact`는 새로 학습/SFT 할 때만 쓰세요(학습과 추론의 시스템 프롬프트가 다르면 품질이 떨어질 수 있고, 체크포인트에는 시스템 프롬프트가 저장되지 않습니다).
 
 M4 맥북 16GB 로컬 `mlx-lm` LoRA SFT + Fuse (`--dry-run`으로 명령 먼저 확인):
 ```zsh
