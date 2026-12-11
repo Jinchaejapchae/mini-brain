@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# CWD-independent Step 3 autoresearch baseline initializer using Claude-config experiment_loop.py
+# CWD-independent Step 3 autoresearch baseline initializer. It needs an external, locked grader script
+# (experiment_loop.py) that is NOT shipped here: pass --experiment-loop PATH or set MINIBRAIN_EXPERIMENT_LOOP.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +14,7 @@ PRESET="nano"
 TIME_BUDGET="30"
 DATA_DIR="data/starter"
 VOCAB_SIZE="1024"
-EXP_LOOP=""
+EXP_LOOP="${MINIBRAIN_EXPERIMENT_LOOP:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,7 +23,9 @@ while [ $# -gt 0 ]; do
     --time-budget) TIME_BUDGET="${2:-}"; shift 2 ;;
     --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
     --vocab-size) VOCAB_SIZE="${2:-}"; shift 2 ;;
-    --experiment-loop) EXP_LOOP="${2:-}"; shift 2 ;;
+    --experiment-loop)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then echo "[오류] --experiment-loop 에는 experiment_loop.py 경로가 필요합니다." >&2; exit 1; fi
+      EXP_LOOP="$2"; shift 2 ;;
     -h|--help)
       echo "Usage: $0 [--backend mlx|torch] [--preset micro|nano|small] [--time-budget 30] [--data-dir data/starter] [--vocab-size 1024] [--experiment-loop PATH]"
       exit 0
@@ -40,8 +43,7 @@ fi
 
 if [ -z "$EXP_LOOP" ]; then
   for cand in \
-    "$HOME/claude-config/tools/eval-runner/experiment_loop.py" \
-    "$REPO_DIR/../Claude-config/tools/eval-runner/experiment_loop.py"; do
+    "$REPO_DIR/tools/experiment_loop.py"; do
     if [ -f "$cand" ]; then
       EXP_LOOP="$cand"
       break
@@ -49,7 +51,7 @@ if [ -z "$EXP_LOOP" ]; then
   done
 fi
 if [ -z "$EXP_LOOP" ] || [ ! -f "$EXP_LOOP" ]; then
-  echo "[오류] experiment_loop.py를 찾을 수 없습니다. --experiment-loop PATH로 지정하세요." >&2
+  echo "[오류] experiment_loop.py를 찾을 수 없습니다. --experiment-loop PATH 또는 환경변수 MINIBRAIN_EXPERIMENT_LOOP로 지정하세요." >&2
   exit 2
 fi
 

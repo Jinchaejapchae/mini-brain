@@ -657,4 +657,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # `python -m minibrain.tiers` runs this file as `__main__`, a second copy of the module: a plugin that imports
+    # `minibrain.tiers.TierProfile` would then fail the isinstance check. Delegate to the canonical module instead.
+    from minibrain.cli_common import make_stdio_safe
+    from minibrain.tiers import main as _main
+
+    make_stdio_safe()
+
+    raise SystemExit(_main())

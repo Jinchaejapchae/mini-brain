@@ -125,4 +125,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from .cli_common import make_stdio_safe
+
+    make_stdio_safe()
     sys.exit(main())

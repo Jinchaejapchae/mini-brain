@@ -68,6 +68,16 @@ WIKI_RETRY_CAP_SEC = 60.0  # never wait longer than this for one retry, whatever
 WIKI_REQUEST_DELAY_SEC = 0.5  # polite pause between two successful requests
 WIKI_MIN_USABLE_DOCS = 20  # keep a partial download only if at least this many lines were collected
 _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
+def _package_version() -> str:
+    """Installed distribution version (e.g. 0.5.0) for the User-Agent; "0.5" when the package is not installed."""
+    try:
+        from importlib import metadata
+
+        return metadata.version("minibrain")
+    except Exception:  # noqa: BLE001
+        return "0.5"
+
+
 _jitter = random.Random()  # private: never touches the global random state
 
 
@@ -172,7 +182,7 @@ def fetch_wikipedia_docs(
     seen_lines: set[str] = set()
     collected_articles = 0
     max_requests = max(8, (target_articles // 10) + 6)
-    headers = {"User-Agent": "MiniBrain-Research/0.4 (https://github.com/Jinchaejapchae/mini-brain)"}
+    headers = {"User-Agent": f"MiniBrain-Research/{_package_version()} (https://github.com/Jinchaejapchae/mini-brain)"}
     label = f"wiki-{lang}"
     failures = [0]
 
@@ -633,4 +643,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
+    from .cli_common import make_stdio_safe
+
+    make_stdio_safe()
     sys.exit(main())

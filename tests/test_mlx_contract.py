@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -61,7 +62,7 @@ def test_mlx_modules_ast_valid_and_cli_contract() -> None:
     if not MLX_AVAILABLE:
         proc = subprocess.run(
             [sys.executable, "-m", "minibrain.train_mlx", "--preset", "micro", "--steps", "1"],
-            cwd="/tmp",
+            cwd=tempfile.gettempdir(),
             capture_output=True,
             text=True,
             check=False,
@@ -78,7 +79,7 @@ def test_train_mlx_does_not_import_torch() -> None:
             "import sys, minibrain.cli_common, minibrain.model_mlx, minibrain.train_mlx; "
             "assert 'torch' not in sys.modules, 'train_mlx unexpectedly imported torch!'",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,

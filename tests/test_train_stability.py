@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -262,7 +263,7 @@ def test_cli_flags_defaults_and_passthrough(tmp_path: Path) -> None:
     def dry(*extra: str) -> list[str]:
         p = subprocess.run(
             [sys.executable, str(PRETRAIN_PY), "--dry-run", "--drive-dir", str(tmp_path / "d"), "--preset", "small", *extra],
-            cwd="/tmp", capture_output=True, text=True, check=False,
+            cwd=tempfile.gettempdir(), capture_output=True, text=True, check=False,
         )
         assert p.returncode == 0, p.stderr
         line = next(ln for ln in p.stdout.splitlines() if ln.startswith("PRETRAIN_PLAN_JSON="))

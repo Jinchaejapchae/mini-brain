@@ -1511,4 +1511,7 @@ def _main_run(args: Any) -> int:
 
 
 if __name__ == "__main__":
+    from .cli_common import make_stdio_safe
+
+    make_stdio_safe()
     sys.exit(main())
