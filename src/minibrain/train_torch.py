@@ -451,6 +451,7 @@ class AsyncCheckpointWriter:
         self._recovered: list[str] = []  # destinations whose earlier failed copy was later superseded by a success
         self._failed: dict[Path, tuple[Path, str]] = {}  # dest -> (newest kept stage file, error) of a standing failure
         self._consecutive_failures = 0
+        self._active = 0  # 1 while the worker is copying a job it has already taken off the queue
 
     @staticmethod
     def _unlink(p: Path) -> None:
@@ -461,7 +462,9 @@ class AsyncCheckpointWriter:
 
     def pending_count(self) -> int:
         with self._lock:
-            return len(self._queue) + (1 if self._worker is not None else 0)
+            # a started-but-not-yet-scheduled worker has taken nothing yet: its job is still in the queue (counting the worker
+            # too reported 2 for a single copy right after save())
+            return len(self._queue) + self._active
 
     def _start_worker_locked(self) -> None:
         self._worker = threading.Thread(target=self._run, name="ckpt-drive-copy")  # non-daemon: finishes at exit
@@ -477,11 +480,15 @@ class AsyncCheckpointWriter:
                         self._worker = None
                         return
                     stage, dest = self._queue.popleft()
+                    self._active = 1
                 try:
                     self._copy(stage, dest)
                 except BaseException as e:  # noqa: BLE001 - never let the worker die with jobs queued
                     with self._lock:
                         self._fatal.append(f"{dest} (worker error {e!r}); local copy kept at {stage}")
+                finally:
+                    with self._lock:
+                        self._active = 0
         finally:
             # Only abnormal exits get here with work left (the normal idle exit already cleared `_worker`).
             with self._lock:
