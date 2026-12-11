@@ -237,6 +237,9 @@ def _grpo_update(
     model.train()
     for _ in range(max(1, ppo_epochs)):
         while True:  # one PPO epoch: forward + backward may be redone; the optimizer step below runs exactly once
+            # NOTE: a retried epoch re-runs the forward pass, so any dropout masks are drawn again (and the global RNG advances).
+            # GRPO trains with dropout 0 (see run_grpo_torch), so in practice this changes nothing; with dropout > 0 a retried
+            # epoch would use different masks than the failed attempt.
             try:
                 optimizer.zero_grad(set_to_none=True)
                 if state.chunk >= group:

@@ -89,7 +89,20 @@ def needed_bytes_for(payload_bytes: int) -> int:
     return int(payload_bytes * (1.0 + CHECKPOINT_MARGIN_FRAC)) + CHECKPOINT_MARGIN_BYTES
 
 
-def effective_free_bytes(parent: Path, ram_available: int | None = None) -> tuple[int | None, bool]:
+LAST_RESORT_RAM_SLACK = 8 * MB  # inside a memory cgroup the limit is hard and the kernel reclaims page cache first (probed OK)
+LAST_RESORT_RAM_SLACK_NO_CGROUP = 64 * MB  # no cgroup limit: using ~all of MemAvailable can wake the global OOM killer
+
+
+def last_resort_slack() -> int:
+    """RAM kept free when the weights-only save is allowed to use (nearly) all available RAM."""
+    limit = hw.cgroup_memory()[0] if sys.platform.startswith("linux") else None
+    if limit is not None:
+        return LAST_RESORT_RAM_SLACK
+    total = hw.total_ram_bytes()
+    return max(LAST_RESORT_RAM_SLACK_NO_CGROUP, int(total * 0.03) if total else 0)
+
+
+def effective_free_bytes(parent: Path, ram_available: int | None = None, last_resort: bool = False) -> tuple[int | None, bool]:
     """(usable bytes for a new file in `parent`, limited_by_ram). On tmpfs/ramfs the file lives in RAM, so the limit is
     half of the available RAM (serialization buffers + the process itself) when that is below the filesystem's free space."""
     free = hw.free_disk_bytes(parent)
@@ -98,9 +111,11 @@ def effective_free_bytes(parent: Path, ram_available: int | None = None) -> tupl
     ram = hw.available_ram_bytes() if ram_available is None else ram_available
     if ram is None:
         return free, False
-    half = max(0, ram) // 2
-    if free is None or half < free:
-        return half, True
+    # normal saves keep half the RAM as headroom (serialization buffers + the process itself); the LAST-RESORT save of
+    # the trained weights may use nearly all of it: refusing would throw the whole run away
+    usable = max(0, ram - last_resort_slack()) if last_resort else max(0, ram) // 2
+    if free is None or usable < free:
+        return usable, True
     return free, False
 
 
@@ -113,21 +128,37 @@ def _limit_note(ram_backed: bool) -> tuple[str, str]:
     )
 
 
-def checkpoint_disk_message(path: Path, free: int | None, needed: int, final: bool, cause: str = "", ram_backed: bool = False) -> str:
+def checkpoint_disk_message(
+    path: Path, free: int | None, needed: int, final: bool, cause: str = "", ram_backed: bool = False, phase: str = "final"
+) -> str:
+    """`phase` (only for final=True): "preflight" = refused BEFORE training, nothing was trained or lost; "final" = the save at the
+    end of training failed, so the trained weights were NOT saved."""
     free_s = "unknown" if free is None else f"{free / MB:.1f} MB"
     cause_s = f" ({cause})" if cause else ""
     note_ko, note_en = _limit_note(ram_backed)
     what_ko = "RAM" if ram_backed else "디스크"
     what_en = "RAM" if ram_backed else "disk"
+    if ram_backed:
+        fix_ko = "다른 프로그램을 닫아 RAM을 확보하거나(--batch-size/--preset 축소), --save 를 tmpfs가 아닌 실제 디스크 경로로 바꾼"
+        fix_en = "free RAM (close other programs, lower --batch-size/--preset) or point --save at a real disk path instead of tmpfs"
+    else:
+        fix_ko = "디스크를 비우거나 --save 를 여유 있는 드라이브로 바꾼"
+        fix_en = "free up disk space or point --save at a drive with room"
     if final:
+        if phase == "preflight":
+            eff_ko = "학습을 시작하기 전에 중단했습니다 (아직 아무것도 학습·삭제되지 않았습니다)."
+            eff_en = "Stopped BEFORE training started (nothing was trained or deleted)."
+        else:
+            eff_ko = "이번에 학습한 가중치는 저장되지 못했습니다 (이미 있던 이전 파일은 그대로입니다)."
+            eff_en = "The weights trained in this run were NOT saved (any file that existed before is untouched)."
         return (
             f"[오류] 체크포인트를 저장할 {what_ko} 공간이 부족합니다{cause_s}: {path}\n"
-            f"       남은 공간 {free_s}, 필요한 공간 약 {needed / MB:.1f} MB.{note_ko} 이전 체크포인트는 그대로 보존되었습니다. "
-            f"해결: 디스크를 비우거나 --save 를 여유 있는 드라이브로 바꾼 뒤 다시 실행하세요 "
+            f"       남은 공간 {free_s}, 필요한 공간 약 {needed / MB:.1f} MB.{note_ko} {eff_ko} "
+            f"해결: {fix_ko} 뒤 다시 실행하세요 "
             f"(종료 코드 {EXIT_DISK_FULL}).\n"
             f"[ERROR] Not enough {what_en} space to save the checkpoint{cause_s}: {path}\n"
-            f"        free {free_s}, need about {needed / MB:.1f} MB.{note_en} The previous checkpoint is untouched. "
-            f"Fix: free up disk space or point --save at a drive with room, then rerun (exit code {EXIT_DISK_FULL})."
+            f"        free {free_s}, need about {needed / MB:.1f} MB.{note_en} {eff_en} "
+            f"Fix: {fix_en}, then rerun (exit code {EXIT_DISK_FULL})."
         )
     return (
         f"CHECKPOINT_SKIPPED_DISK={path} free={free_s} needed={needed / MB:.1f}MB "
@@ -136,7 +167,7 @@ def checkpoint_disk_message(path: Path, free: int | None, needed: int, final: bo
     )
 
 
-def atomic_torch_save(payload: dict[str, Any], out: Path, final: bool = False) -> Path:
+def atomic_torch_save(payload: dict[str, Any], out: Path, final: bool = False, last_resort: bool = False) -> Path:
     """`torch.save(payload)` to `out` via `<out>.tmp` + os.replace, safe on a nearly full disk.
 
     - A stale `<out>.tmp` from a crashed run is removed first (it would hold space the new file needs).
@@ -151,7 +182,7 @@ def atomic_torch_save(payload: dict[str, Any], out: Path, final: bool = False) -
     with contextlib.suppress(OSError):
         tmp.unlink()
     needed = needed_bytes_for(tensor_bytes(payload))
-    free, ram_backed = effective_free_bytes(out.parent)  # tmpfs "disk": the file occupies RAM, often scarcer than the fs size
+    free, ram_backed = effective_free_bytes(out.parent, last_resort=last_resort)  # tmpfs "disk": the file occupies RAM, often scarcer than the fs size
     if free is not None and free < needed:
         raise CheckpointDiskError(checkpoint_disk_message(out, free, needed, final, ram_backed=ram_backed), out, free, needed)
     try:
@@ -161,7 +192,7 @@ def atomic_torch_save(payload: dict[str, Any], out: Path, final: bool = False) -
         with contextlib.suppress(OSError):
             tmp.unlink()
         if isinstance(exc, Exception) and is_disk_error(exc):
-            free_now, ram_now = effective_free_bytes(out.parent)
+            free_now, ram_now = effective_free_bytes(out.parent, last_resort=last_resort)
             raise CheckpointDiskError(
                 checkpoint_disk_message(out, free_now, needed, final, cause=type(exc).__name__, ram_backed=ram_now), out, free_now, needed
             ) from exc
@@ -186,27 +217,39 @@ BUILD_DIR_RE = re.compile(r"^\.build-(\d+)$")  # only directories named exactly 
 STALE_BUILD_MAX_AGE_SEC = 24 * 3600  # PID reuse guard: a build dir this old is stale even if its PID is alive now
 
 
+def _win_pid_alive(pid: int, ctypes_mod: Any = None) -> bool:
+    """Windows: OpenProcess + GetExitCodeProcess through a private WinDLL (own last-error slot, typed handle)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ct = ctypes_mod or ctypes
+        k32 = ct.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ct.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ct.get_last_error() == 5  # ERROR_ACCESS_DENIED: the process exists
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ct.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - unknown: be conservative, the age rule still applies
+        return True
+
+
 def pid_alive(pid: int) -> bool:
     """Cross-platform "is this process running?" (POSIX: kill(pid, 0); Windows: OpenProcess + GetExitCodeProcess)."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        try:
-            import ctypes
-
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                return ctypes.GetLastError() == 5  # access denied: it exists
-            try:
-                code = ctypes.c_ulong()
-                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                    return True
-                return code.value == 259  # STILL_ACTIVE
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:  # noqa: BLE001 - unknown: be conservative, the age rule still applies
-            return True
+        return _win_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -233,8 +276,9 @@ def list_build_dirs(out: Path, include_self: bool = False) -> list[Path]:
 
 
 def sweep_stale_builds(out: Path, force: bool = False) -> list[Path]:
-    """Delete leftover `.build-<pid>` dirs of killed runs: PID not alive, or older than 24 h. `force` removes all of them
-    (for callers that know no build is running). Returns the removed paths. Never touches anything else."""
+    """Delete leftover `.build-<pid>` dirs of killed runs: PID not alive, or untouched for over 24 h (PID-reuse guard).
+    A live, recently touched build is NEVER removed, also with `force` (kept as a parameter for callers; it no longer
+    widens the sweep, so a concurrent data_prep into the same dir cannot lose its build). Returns the removed paths."""
     removed: list[Path] = []
     now = time.time()
     for d in list_build_dirs(out):
@@ -243,7 +287,7 @@ def sweep_stale_builds(out: Path, force: bool = False) -> list[Path]:
             age = now - d.stat().st_mtime
         except OSError:
             continue
-        if force or not pid_alive(pid) or age > STALE_BUILD_MAX_AGE_SEC:
+        if not pid_alive(pid) or age > STALE_BUILD_MAX_AGE_SEC:
             shutil.rmtree(d, ignore_errors=True)
             if not d.exists():
                 removed.append(d)

@@ -614,8 +614,11 @@ def test_exit28_message_and_colab_clear_cache_mention_build_dirs(tmp_path, monke
     import importlib
 
     pc = importlib.import_module("pretrain_colab")
+    dead = out / ".build-999999"
+    dead.mkdir()
     pc.clear_cache_files(out)
-    assert not live.exists()
+    assert not dead.exists()  # dead PID: swept
+    assert live.exists()  # a live build (concurrent data_prep) is never removed, not even by force
 
 
 def test_wiki_incomplete_read_is_retried(monkeypatch):
@@ -669,7 +672,7 @@ def test_final_save_preflight_tight_warns_and_falls_back_to_weights_only(tmp_pat
     save = tmp_path / "o" / "m.pt"
     monkeypatch.setattr(torch, "save", picky)
     # tight: fits weights-only (~1.3 MB) + margin but not weights*3
-    monkeypatch.setattr(safeio, "effective_free_bytes", lambda parent, ram=None: (3_000_000, False))
+    monkeypatch.setattr(safeio, "effective_free_bytes", lambda parent, ram=None, last_resort=False: (3_000_000, False))
     rc = train_torch.main(["--data-dir", str(d), "--steps", "2", "--device", "cpu", "--amp", "none", "--samples", "0", "--save", str(save)])
     out = capsys.readouterr().out
     assert rc == 0 and "WARNING_FINAL_CHECKPOINT_TIGHT" in out and "CHECKPOINT_SAVED_WEIGHTS_ONLY" in out
@@ -709,3 +712,240 @@ def test_estimate_covers_checker_measurements():
     for preset, v, b, eb, mb in [("micro", 512, 16, 32, 162), ("nano", 4096, 8, 32, 243), ("small", 1024, 4, 8, 991), ("small", 1024, 16, 8, 2796), ("base", 1024, 2, 4, 2335)]:
         cfg, p = _cfg(preset, v)
         assert mem_plan.estimate_bytes(cfg, p, b, eb) / 2**20 >= mb
+
+
+# ----------------------------------------------------------------------------------------------- final-save round 7
+def _tmpfs_env(monkeypatch, avail_mb: float):
+    monkeypatch.setattr(hw, "is_ram_backed", lambda p: True)
+    monkeypatch.setattr(hw, "available_ram_bytes", lambda: int(avail_mb * 2**20))
+    monkeypatch.setattr(hw, "free_disk_bytes", lambda p: 10**12)
+
+
+def test_preflight_ram_target_uses_ram_left_at_save_time_not_training_peak(tmp_path, monkeypatch, capsys):
+    model = ModernGPT(build_config("micro", 300))
+    w = safeio.tensor_bytes(model.state_dict()) / 2**20
+    # plenty at save time (activations are freed): old logic subtracted the whole training peak and refused this
+    _tmpfs_env(monkeypatch, 300 * w)
+    train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    assert capsys.readouterr().out == ""
+    # only the weights fit (full checkpoint needs 3x): loud warning, no refusal
+    monkeypatch.setattr(safeio, "last_resort_slack", lambda: 0)  # tiny test model: fixed slacks would dwarf it
+    monkeypatch.setattr(train_torch, "PREFLIGHT_RAM_UNCERTAINTY_MIN", 0)
+    _tmpfs_env(monkeypatch, 7.6 * w)
+    train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    assert "WARNING_FINAL_CHECKPOINT_TIGHT" in capsys.readouterr().out
+
+
+def test_preflight_refuses_when_ram_really_is_insufficient_with_ram_message(tmp_path, monkeypatch):
+    model = ModernGPT(build_config("micro", 300))
+    w = safeio.tensor_bytes(model.state_dict()) / 2**20
+    _tmpfs_env(monkeypatch, 1.5 * w)  # after grads (== weights) almost nothing is left
+    with pytest.raises(safeio.CheckpointDiskError) as ei:
+        train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    m = ei.value.message
+    assert "RAM(tmpfs)" in m and "RAM을 확보" in m and "free RAM" in m and "free up disk space" not in m and "디스크를 비우" not in m
+
+
+def test_disk_message_still_says_disk_when_not_ram_backed():
+    m = safeio.checkpoint_disk_message(Path("/x/y.pt"), 1, 10**7, True)
+    assert "디스크를 비우" in m and "free up disk space" in m
+
+
+def _full_ckpt(tmp_path, name="m.pt"):
+    cfg = build_config("micro", 300)
+    tok = ByteBPETokenizer.train("hello world " * 50, vocab_size=300)
+    model = ModernGPT(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    model(torch.randint(0, 300, (2, 8)), torch.randint(0, 300, (2, 8)))[1].backward()
+    opt.step()
+    return cfg, tok, model, opt, tmp_path / name
+
+
+def _optimizer_never_fits(monkeypatch):
+    real = torch.save
+
+    def picky(obj, path, *a, **k):
+        if isinstance(obj, dict) and obj.get("optimizer") is not None:
+            Path(path).write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(obj, path, *a, **k)
+
+    monkeypatch.setattr(torch, "save", picky)
+    return real
+
+
+def test_weights_only_fallback_keeps_existing_resumable_file(tmp_path, monkeypatch, capsys):
+    cfg, tok, model, opt, path = _full_ckpt(tmp_path)
+    train_torch.save_torch_checkpoint(path, cfg, tok, model, optimizer=opt, train_state={"step_idx": 10})
+    before = path.read_bytes()
+    assert train_torch.has_resumable_state(path)
+    real = _optimizer_never_fits(monkeypatch)
+    out, weights_only = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 20})
+    assert weights_only and out == tmp_path / "m.weights.pt" and path.read_bytes() == before  # resumable file untouched
+    monkeypatch.setattr(torch, "save", real)
+    assert "optimizer" not in torch.load(out, weights_only=True)
+    cap = capsys.readouterr()
+    assert str(path) in cap.err and str(out) in cap.err and "CHECKPOINT_SAVED_WEIGHTS_ONLY=" in cap.out and "--resume" in cap.out
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_weights_only_fallback_takes_path_when_nothing_resumable_exists(tmp_path, monkeypatch):
+    cfg, tok, model, opt, path = _full_ckpt(tmp_path)
+    _optimizer_never_fits(monkeypatch)
+    out, weights_only = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 5})
+    assert weights_only and out == path
+    # a weights-only file already at `path` does not count as resumable either
+    assert not train_torch.has_resumable_state(path)
+
+
+def test_resume_from_weights_only_file_clean_message_and_exit_code(tmp_path, capsys):
+    d = _tiny_data(tmp_path)
+    full = tmp_path / "m.pt"
+    _train(tmp_path, steps=2, save_path=full, save_every=1)
+    cfg, tok = None, None
+    ck = torch.load(full, weights_only=True)
+    wo = tmp_path / "m.weights.pt"
+    torch.save({k: v for k, v in ck.items() if k not in ("optimizer",)}, wo)
+    assert train_torch.has_resumable_state(full)
+    with pytest.raises(SystemExit) as ei:
+        train_torch.main(["--data-dir", str(d), "--load", str(wo), "--resume", "--steps", "3", "--device", "cpu", "--amp", "none", "--samples", "0"])
+    cap = capsys.readouterr()
+    assert ei.value.code == train_torch.EXIT_RESUME_NO_STATE == 3
+    assert "Traceback" not in cap.err and str(full) in cap.err and "[오류]" in cap.err and "[ERROR]" in cap.err
+    # no resumable sibling: says so
+    lonely = tmp_path / "x.weights.pt"
+    torch.save({k: v for k, v in ck.items() if k != "optimizer"}, lonely)
+    with pytest.raises(SystemExit):
+        train_torch.main(["--data-dir", str(d), "--load", str(lonely), "--resume", "--steps", "3", "--device", "cpu", "--amp", "none", "--samples", "0"])
+    assert "No resumable full checkpoint" in capsys.readouterr().err
+
+
+def test_sft_final_save_falls_back_beside_resumable_file(tmp_path, monkeypatch):
+    cfg, tok, model, opt, path = _full_ckpt(tmp_path, "sft.pt")
+    train_torch.save_torch_checkpoint(path, cfg, tok, model, optimizer=opt, train_state={})
+    _optimizer_never_fits(monkeypatch)
+    out, wo = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"stage": "sft"})
+    assert wo and out.name == "sft.weights.pt"
+
+
+class _Fn:
+    """Stands in for a WinDLL function: lets the code set .restype/.argtypes and records nothing else."""
+
+    def __init__(self, f):
+        self._f, self.restype, self.argtypes = f, None, None
+
+    def __call__(self, *a):
+        return self._f(*a)
+
+
+def _fake_ctypes(open_handle, last_error, exit_code):
+    import ctypes
+    import types
+
+    closed = []
+    dll = types.SimpleNamespace(
+        OpenProcess=_Fn(lambda *a: open_handle),
+        GetExitCodeProcess=_Fn(lambda h, ref: (setattr(ref._obj, "value", exit_code), True)[1]),
+        CloseHandle=_Fn(lambda h: closed.append(h)),
+    )
+    ct = types.SimpleNamespace(
+        WinDLL=lambda name, use_last_error=False: dll, get_last_error=lambda: last_error, POINTER=ctypes.POINTER, byref=ctypes.byref
+    )
+    return ct, closed
+
+
+def test_windows_pid_alive_with_mocked_ctypes():
+    ct, closed = _fake_ctypes(1234, 0, 259)  # STILL_ACTIVE
+    assert safeio._win_pid_alive(1, ct) is True and closed
+    assert safeio._win_pid_alive(1, _fake_ctypes(1234, 0, 0)[0]) is False  # exited
+    assert safeio._win_pid_alive(1, _fake_ctypes(0, 5, 0)[0]) is True  # access denied: it exists
+    assert safeio._win_pid_alive(1, _fake_ctypes(0, 87, 0)[0]) is False  # invalid parameter: gone
+
+
+def test_preflight_margin_warns_tight_with_checker_numbers(tmp_path, monkeypatch, capsys):
+    """Checker measurement: 86 MB of weights, 778 MB available at preflight, only ~443 MB left at save time (the old estimate said
+    520 MB and stayed silent, then the full save was refused). Now: TIGHT up front. Plenty of RAM: still silent."""
+    model = ModernGPT(build_config("micro", 300))
+    monkeypatch.setattr(safeio, "tensor_bytes", lambda sd: 86 * 2**20)
+    monkeypatch.setattr(safeio, "last_resort_slack", lambda: 8 * 2**20)
+    _tmpfs_env(monkeypatch, 778)
+    train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    out = capsys.readouterr().out
+    assert "WARNING_FINAL_CHECKPOINT_TIGHT" in out and "RAM(tmpfs)" in out and "RAM (tmpfs)" in out
+    _tmpfs_env(monkeypatch, 1500)
+    train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    assert capsys.readouterr().out == ""
+
+
+def test_tight_warning_label_matches_the_number_shown(tmp_path, monkeypatch, capsys):
+    model = ModernGPT(build_config("micro", 300))
+    w = safeio.tensor_bytes(model.state_dict())
+    # plain disk: tight on disk, so the label says disk (not RAM) and the number is the disk figure
+    monkeypatch.setattr(hw, "is_ram_backed", lambda p: False)
+    monkeypatch.setattr(hw, "available_ram_bytes", lambda: 10**12)
+    monkeypatch.setattr(hw, "free_disk_bytes", lambda p: int(3 * w))
+    train_torch.preflight_final_save(tmp_path / "m.pt", model)
+    out = capsys.readouterr().out
+    assert "WARNING_FINAL_CHECKPOINT_TIGHT" in out and "디스크" in out and "RAM(tmpfs)" not in out
+
+
+def test_final_save_hands_memory_back_before_first_save_on_tmpfs_only(tmp_path, monkeypatch):
+    cfg, tok, model, opt, path = _full_ckpt(tmp_path)
+    calls = []
+    monkeypatch.setattr(mem_plan, "release_memory", lambda: calls.append("release"))
+    real_save = train_torch.save_torch_checkpoint
+
+    def spy(*a, **k):
+        calls.append("save")
+        return real_save(*a, **k)
+
+    monkeypatch.setattr(train_torch, "save_torch_checkpoint", spy)
+    monkeypatch.setattr(hw, "is_ram_backed", lambda p: True)
+    train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 1})
+    assert calls[:2] == ["release", "save"]
+    calls.clear()
+    monkeypatch.setattr(hw, "is_ram_backed", lambda p: False)
+    train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 2})
+    assert calls == ["save"]
+
+
+def test_weights_only_fallback_never_overwrites_a_users_weights_file(tmp_path, monkeypatch):
+    cfg, tok, model, opt, path = _full_ckpt(tmp_path)
+    train_torch.save_torch_checkpoint(path, cfg, tok, model, optimizer=opt, train_state={"step_idx": 10})
+    mine = tmp_path / "m.weights.pt"
+    mine.write_bytes(b"user data, not a checkpoint")
+    _optimizer_never_fits(monkeypatch)
+    out, wo = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 20})
+    assert wo and out == tmp_path / "m.weights.1.pt" and mine.read_bytes() == b"user data, not a checkpoint"
+    # our own earlier fallback file (marker, no optimizer) is replaced in place
+    out2, _ = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 30})
+    assert out2 == out
+    out3, _ = train_torch.save_final_checkpoint(path, cfg, tok, model, opt, {"step_idx": 40})
+    assert out3 == out
+    # a user's checkpoint-looking file without our marker is also kept
+    monkeypatch.undo()
+    other = tmp_path / "n.pt"
+    train_torch.save_torch_checkpoint(other, cfg, tok, model, optimizer=opt, train_state={})
+    train_torch.save_torch_checkpoint(tmp_path / "n.weights.pt", cfg, tok, model, optimizer=None, train_state={})
+    assert train_torch.weights_only_path(other) == tmp_path / "n.weights.1.pt"
+    # and --resume advice still finds the real file from a numbered fallback name
+    err = train_torch.ResumeStateMissingError(tmp_path / "m.weights.1.pt")
+    assert str(path) in err.message
+
+
+def test_rc28_wording_differs_for_preflight_and_failed_final_save():
+    pre = safeio.checkpoint_disk_message(Path("/x/y.pt"), 1, 10**7, True, phase="preflight")
+    fin = safeio.checkpoint_disk_message(Path("/x/y.pt"), 1, 10**7, True)
+    assert "시작하기 전" in pre and "BEFORE training" in pre and "previous checkpoint is untouched" not in pre
+    assert "저장되지 못했습니다" in fin and "NOT saved" in fin and "BEFORE training" not in fin
+
+
+def test_last_resort_slack_depends_on_cgroup(monkeypatch):
+    gb = 2**30
+    monkeypatch.setattr(hw, "cgroup_memory", lambda: (1 * gb, 0))
+    assert safeio.last_resort_slack() == 8 * 2**20
+    monkeypatch.setattr(hw, "cgroup_memory", lambda: (None, None))
+    monkeypatch.setattr(hw, "total_ram_bytes", lambda: 16 * gb)
+    assert safeio.last_resort_slack() == int(16 * gb * 0.03)
+    monkeypatch.setattr(hw, "total_ram_bytes", lambda: 1 * gb)
+    assert safeio.last_resort_slack() == 64 * 2**20
