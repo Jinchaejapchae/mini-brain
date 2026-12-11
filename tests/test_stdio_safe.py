@@ -35,7 +35,8 @@ def test_utf8_output_is_byte_identical(tmp_path):
     env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
     a = subprocess.run([sys.executable, "-c", code, "0"], env=env, capture_output=True, cwd=tempfile.gettempdir())
     b = subprocess.run([sys.executable, "-c", code, "1"], env=env, capture_output=True, cwd=tempfile.gettempdir())
-    assert a.returncode == b.returncode == 0 and a.stdout == b.stdout == "한글 ok ✓\n".encode()
+    assert a.returncode == b.returncode == 0 and a.stdout == b.stdout
+    assert a.stdout.replace(b"\r\n", b"\n") == "한글 ok ✓\n".encode()  # Windows prints CRLF
 
 
 def test_data_prep_cli_survives_cp1252_stdout(tmp_path):

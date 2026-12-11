@@ -552,7 +552,8 @@ def _split_records(
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     lines = [json.dumps(r, ensure_ascii=False) for r in rows]
-    path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:  # LF on every OS (Windows text mode would write CRLF)
+        fh.write(("\n".join(lines) + "\n") if lines else "")
 
 
 _GRPO_KEYS = ("id", "task_type", "system", "prompt", "answer", "response")

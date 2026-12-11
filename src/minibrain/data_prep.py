@@ -465,7 +465,7 @@ def prepare_dataset(
     try:
         build.mkdir(parents=True)
         _check_free(out, raw_bytes + 4 * raw_bytes // 2, "raw_corpus")  # rough early check (raw text + ~0.5 tokens/byte)
-        with open(build / "raw_corpus.txt", "w", encoding="utf-8") as fh:  # streamed: no joined copy of the corpus
+        with open(build / "raw_corpus.txt", "w", encoding="utf-8", newline="\n") as fh:  # streamed: no joined copy of the corpus
             for d in docs:
                 fh.write(d)
                 fh.write("\n")
