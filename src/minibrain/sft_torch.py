@@ -25,6 +25,9 @@ from .posttrain_data import (
     DEFAULT_SYSTEM_PROMPT,
     format_chat_prompt,
     generate_reasoning_dataset,
+    validate_system_text,
+    resolve_system_prompt,
+    system_prompt_arg,
 )
 from .safeio import CheckpointDiskError, exit_for_disk_error
 from .train_torch import (
@@ -154,6 +157,22 @@ def load_sft_records(
     val_data: Path | None = None,
     n_examples: int = 120,
     seed: int = 42,
+    system_prompt: str | None = None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """`system_prompt` (None = leave records as they are) replaces the system text of every train/valid record."""
+    train, val = _load_sft_records(sft_data, val_data, n_examples, seed)
+    if system_prompt is not None:
+        validate_system_text(system_prompt)
+        train = [{**r, "system": system_prompt} for r in train]
+        val = [{**r, "system": system_prompt} for r in val]
+    return train, val
+
+
+def _load_sft_records(
+    sft_data: Path | None,
+    val_data: Path | None,
+    n_examples: int,
+    seed: int,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     if sft_data is not None:
         all_train = _read_jsonl_records(sft_data)
@@ -267,6 +286,7 @@ def run_sft_torch(
     dropout: float | None = None,
     skip_memory_check: bool = False,
     tier_profile: Any = None,
+    system_prompt: str | None = None,
 ) -> dict[str, Any]:
     if dropout is not None and not (0.0 <= float(dropout) < 1.0):
         raise ValueError(f"--dropout must satisfy 0 <= dropout < 1 (got {dropout})")
@@ -280,6 +300,7 @@ def run_sft_torch(
         val_data=val_data,
         n_examples=n_examples,
         seed=seed,
+        system_prompt=system_prompt,
     )
     check_sft_counts(len(train_recs), len(val_recs), str(sft_data) if sft_data is not None else f"--n-examples {n_examples}")
 
@@ -449,6 +470,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Dropout in [0,1). Omitted: inherit the checkpoint's (0.0 for a fresh run); explicit value overrides",
     )
     parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
+    parser.add_argument(
+        "--system-prompt",
+        type=system_prompt_arg,
+        default="default",
+        metavar="{default,compact,TEXT}",
+        help="Replace the system prompt of all SFT records: 'default' keeps the data as is, 'compact' is short (for "
+        "1-4B/4k models), anything else is literal text. Use only when training anew; old models were trained with default",
+    )
     tiers.add_tier_args(parser)
     args = parser.parse_args(argv)
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
@@ -484,6 +513,7 @@ def _main_run(args: Any) -> int:
         verbose=True,
         skip_memory_check=args.skip_memory_check,
         tier_profile=args.tier_profile,
+        system_prompt=None if args.system_prompt == "default" else resolve_system_prompt(args.system_prompt),
     )
 
     print(f"STEPS_RUN={res['steps_run']}")

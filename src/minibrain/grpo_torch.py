@@ -25,7 +25,9 @@ from .posttrain_data import (
     DEFAULT_SYSTEM_PROMPT,
     format_chat_prompt,
     generate_reasoning_dataset,
+    resolve_system_prompt,
     score_reasoning_response,
+    system_prompt_arg,
 )
 from .safeio import CheckpointDiskError, exit_for_disk_error
 from .train_torch import resolve_device, save_final_checkpoint, save_torch_checkpoint
@@ -128,7 +130,9 @@ def load_grpo_records(
     grpo_data: Path | None = None,
     n_examples: int = 32,
     seed: int = 42,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> list[dict[str, str]]:
+    """`system_prompt` applies to the synthetic records only; --grpo-data rows keep their own system field."""
     if grpo_data is not None:
         out: list[dict[str, str]] = []
         for line in grpo_data.resolve().read_text(encoding="utf-8").splitlines():
@@ -150,7 +154,7 @@ def load_grpo_records(
         return out
 
     # stays easy on purpose: hard tasks are far beyond a ~25M model (zero-std will be high either way)
-    raw = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    raw = generate_reasoning_dataset(n_examples=n_examples, seed=seed, system_prompt=system_prompt)
     return [
         {
             "system": r["system"],
@@ -321,11 +325,14 @@ def run_grpo_torch(
     skip_memory_check: bool = False,
     kv_cache: bool = False,
     tier_profile: Any = None,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
-    records = load_grpo_records(grpo_data=grpo_data, n_examples=n_examples, seed=seed)
+    records = load_grpo_records(
+        grpo_data=grpo_data, n_examples=n_examples, seed=seed, system_prompt=system_prompt
+    )
 
     if load_path is not None:
         ckpt = torch.load(load_path.resolve(), map_location="cpu", weights_only=True)
@@ -485,8 +492,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save", type=Path, default=None)
     parser.add_argument("--skip-memory-check", action="store_true", default=False, help="Skip the pre-flight RAM estimate")
+    parser.add_argument(
+        "--system-prompt",
+        type=system_prompt_arg,
+        default="default",
+        metavar="{default,compact,TEXT}",
+        help="System prompt of the synthetic prompts (no --grpo-data): 'default' (unchanged), 'compact' (short, for "
+        "1-4B/4k models) or literal text. With --grpo-data the file's own system field is used",
+    )
     tiers.add_tier_args(parser)
     args = parser.parse_args(argv)
+    if args.system_prompt != "default" and args.grpo_data is not None:
+        parser.error("--system-prompt only applies to synthetic prompts; with --grpo-data write the system into the file "
+                     "(posttrain_data --system-prompt ...)")
     tiers.apply_tier(args, parser, argv, tiers.GRPO_MAPPING)  # no --tier: nothing changes
     try:
         return _main_run(args)
@@ -518,6 +536,7 @@ def _main_run(args: argparse.Namespace) -> int:
         save_path=args.save,
         verbose=True,
         skip_memory_check=args.skip_memory_check,
+        system_prompt=resolve_system_prompt(args.system_prompt),
         kv_cache=args.kv_cache_on,
         tier_profile=args.tier_profile,
     )

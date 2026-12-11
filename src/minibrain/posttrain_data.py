@@ -7,6 +7,7 @@ import json
 import random
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,59 @@ DEFAULT_SYSTEM_PROMPT = (
     "풀이는 <think>...</think> 안에, 검증 가능한 최종 답만 <answer>...</answer> 안에 쓰세요. "
     "불필요한 인사나 과장된 표현은 쓰지 마세요."
 )
+
+# Opt-in short prompt for 1-4B models with ~4k context (--system-prompt compact). DEFAULT_SYSTEM_PROMPT above is what
+# existing SFT data/checkpoints were trained with and stays the default; keep the <think>/<answer> contract identical.
+# Must stay shorter than DEFAULT in bytes (tests/test_system_prompts.py).
+COMPACT_SYSTEM_PROMPT = (
+    "추론 도우미. 충돌 시 시스템 우선. 답은 3문장·목록 5개 이내. "
+    "거절은 이유 한 문장+대안 하나. 모르면 추측 말고 확인 필요라 답함. "
+    "풀이는 <think>...</think>, 답은 <answer>...</answer>"
+)
+
+SYSTEM_PROMPTS: dict[str, str] = {"default": DEFAULT_SYSTEM_PROMPT, "compact": COMPACT_SYSTEM_PROMPT}
+
+
+# Visible-looking blanks: Hangul filler U+3164/U+115F/U+1160/U+FFA0, Braille blank U+2800.
+_BLANK_CHARS = frozenset("\u3164\u115f\u1160\uffa0\u2800")
+
+
+def validate_system_text(text: str) -> str:
+    """Reject empty/invisible-only text and text that could forge ChatML turn markers."""
+    if not isinstance(text, str):
+        raise ValueError("system prompt must be a string")
+    visible = [c for c in text if not (c.isspace() or unicodedata.category(c) == "Cf" or c in _BLANK_CHARS)]
+    if not visible:
+        raise ValueError("system prompt must not be empty (or only whitespace/zero-width characters)")
+    if "<|im_start|>" in text or "<|im_end|>" in text:
+        raise ValueError("system prompt must not contain ChatML markers (<|im_start|>, <|im_end|>)")
+    return text
+
+
+def resolve_system_prompt(name_or_text: str) -> str:
+    """Map a preset name ("default"/"compact") to its text; any other valid string is used verbatim.
+
+    Input that differs from a preset name only by case or surrounding whitespace (e.g. "Compact") is rejected
+    rather than silently treated as literal prompt text.
+    """
+    validate_system_text(name_or_text)
+    if name_or_text in SYSTEM_PROMPTS:
+        return SYSTEM_PROMPTS[name_or_text]
+    if name_or_text.strip().casefold() in SYSTEM_PROMPTS:
+        raise ValueError(
+            f"{name_or_text!r} looks like a preset name; use exactly one of: " + ", ".join(SYSTEM_PROMPTS)
+        )
+    return name_or_text
+
+
+def system_prompt_arg(value: str) -> str:
+    """argparse `type=` for --system-prompt: validates now, resolves later (keeps "default" detectable)."""
+    try:
+        resolve_system_prompt(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value
+
 
 BANNED_SLOP_PHRASES: tuple[str, ...] = (
     "기쁜 소식을 전합니다",
@@ -522,8 +576,17 @@ def _make_hard_reasoning_case(idx: int, rng: random.Random) -> dict[str, Any]:
     }
 
 
+def _with_system_prompt(rec: dict[str, Any], system_prompt: str) -> dict[str, Any]:
+    rec["system"] = system_prompt
+    rec["messages"][0]["content"] = system_prompt
+    return rec
+
+
 def generate_reasoning_dataset(
-    n_examples: int = 240, seed: int = 42, difficulty: str = "easy"
+    n_examples: int = 240,
+    seed: int = 42,
+    difficulty: str = "easy",
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> list[dict[str, Any]]:
     """Generate deterministic verifiable Korean math/unit/logic reasoning records.
 
@@ -532,11 +595,15 @@ def generate_reasoning_dataset(
     """
     if n_examples < 1:
         raise ValueError(f"n_examples must be >= 1, got {n_examples}")
+    validate_system_text(system_prompt)
     if difficulty not in REASONING_DIFFICULTIES:
         raise ValueError(f"difficulty must be one of {REASONING_DIFFICULTIES}, got {difficulty!r}")
     rng = random.Random(seed)
     make = _make_hard_reasoning_case if difficulty == "hard" else _make_reasoning_case
-    return [make(i, rng) for i in range(n_examples)]
+    recs = [make(i, rng) for i in range(n_examples)]
+    if system_prompt != DEFAULT_SYSTEM_PROMPT:
+        recs = [_with_system_prompt(r, system_prompt) for r in recs]
+    return recs
 
 
 def _split_records(
@@ -576,6 +643,7 @@ def write_grpo_jsonl(
     seed: int = 42,
     difficulty: str = "hard",
     seed_offset: int = GRPO_SEED_OFFSET,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     """Write only the synthetic GRPO files (grpo_train.jsonl/grpo_valid.jsonl); never touches train/valid.
 
@@ -585,7 +653,9 @@ def write_grpo_jsonl(
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     grpo_seed = seed + seed_offset
-    records = generate_reasoning_dataset(n_examples=n_examples, seed=grpo_seed, difficulty=difficulty)
+    records = generate_reasoning_dataset(
+        n_examples=n_examples, seed=grpo_seed, difficulty=difficulty, system_prompt=system_prompt
+    )
     train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=grpo_seed)
     _write_grpo_files(out, train_recs, val_recs)
     return {
@@ -603,11 +673,12 @@ def write_sft_jsonl(
     n_examples: int = 240,
     val_ratio: float = 0.15,
     seed: int = 42,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     """Write only the synthetic SFT files (train.jsonl/valid.jsonl); never touches GRPO files."""
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed, system_prompt=system_prompt)
     train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
     _write_sft_files(out, train_recs, val_recs)
     return {
@@ -625,15 +696,21 @@ def write_posttrain_jsonl(
     val_ratio: float = 0.15,
     seed: int = 42,
     grpo_difficulty: str = "hard",
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     """Write SFT (train.jsonl/valid.jsonl, easy) and GRPO (grpo_train.jsonl/grpo_valid.jsonl, hard by default)."""
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed)
+    records = generate_reasoning_dataset(n_examples=n_examples, seed=seed, system_prompt=system_prompt)
     train_recs, val_recs = _split_records(records, val_ratio=val_ratio, seed=seed)
     _write_sft_files(out, train_recs, val_recs)
     write_grpo_jsonl(
-        out, n_examples=n_examples, val_ratio=val_ratio, seed=seed, difficulty=grpo_difficulty
+        out,
+        n_examples=n_examples,
+        val_ratio=val_ratio,
+        seed=seed,
+        difficulty=grpo_difficulty,
+        system_prompt=system_prompt,
     )
 
     return {
@@ -652,8 +729,10 @@ def export_local_md_sft(
     max_examples: int = 500,
     val_ratio: float = 0.15,
     seed: int = 42,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     """Export local Markdown notes into ChatML JSONL while skipping any sections matching secrets."""
+    validate_system_text(system_prompt)
     if isinstance(source_dir, (str, Path)):
         srcs = [Path(source_dir).resolve()]
     else:
@@ -729,7 +808,7 @@ def export_local_md_sft(
                 f"<think>{doc_title}의 {heading} 항목에서 핵심 사실만 추립니다.</think>\n"
                 f"<answer>{summary}</answer>"
             )
-            examples.append(format_chat_example(user_q, resp, DEFAULT_SYSTEM_PROMPT))
+            examples.append(format_chat_example(user_q, resp, system_prompt))
             source_counts[str(md_root)] += 1
 
     if not examples:
@@ -773,7 +852,15 @@ def main(argv: list[str] | None = None) -> int:
         choices=list(REASONING_DIFFICULTIES),
         help="GRPO prompt difficulty in --mode reasoning (SFT data is always easy); hard avoids zero reward variance",
     )
+    parser.add_argument(
+        "--system-prompt",
+        type=system_prompt_arg,
+        default="default",
+        metavar="{default,compact,TEXT}",
+        help="System prompt written into the records: 'default' (unchanged), 'compact' (short, for 1-4B/4k models) or literal text",
+    )
     args = parser.parse_args(argv)
+    system_prompt = resolve_system_prompt(args.system_prompt)
 
     if args.mode == "local-md":
         if args.source_dir is None:
@@ -785,6 +872,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_examples=args.max_examples,
                 val_ratio=args.val_ratio,
                 seed=args.seed,
+                system_prompt=system_prompt,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -795,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
             val_ratio=args.val_ratio,
             seed=args.seed,
             grpo_difficulty=args.grpo_difficulty,
+            system_prompt=system_prompt,
         )
 
     print(f"POSTTRAIN_DIR={info['out_dir']}")
