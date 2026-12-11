@@ -10,6 +10,7 @@ MiniBrain is a small LLM built from scratch (own tokenizer, own transformer, SFT
 
 Sizes are for the tier's nominal vocabulary (low 2048, mid 8192, high 16384). With `--data-dir` the tokenizer's real vocabulary decides the model size, so a small corpus gives a smaller model; the run prints `TIER_MODEL=` (actual vocab and params) and a `TIER_NOTE=` when it differs. "Q4" figures are pure Q4_0 weight bytes (2-D tensors at 4.5 bits, norms in fp32), without GGUF metadata or a separate output tensor; see "Run on a phone (own model)" below for the GGUF export. A tier's model size is fixed. Skills are added later as data or merged LoRA weights, so a tier never gets slower. `tests/test_tier_budgets.py`
 enforces this (parameters, training RAM, Q4 size, FLOPs per token, KV-cache bytes). `python scripts/tier_report.py` prints the measured table.
+Plugin warnings (`TIER_PLUGIN_SKIPPED`, `TIER_OVERRIDDEN`) are printed once per process: calling `main()` again in the same notebook or process does not repeat them, and a plugin that failed is not retried in that process (`tiers.reset_registry_cache()` starts over).
 
 Licensing and the open-core plugin hook are described in [License / Open core](#license--open-core) below.
 

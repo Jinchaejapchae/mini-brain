@@ -601,9 +601,15 @@ def test_single_transient_failure_does_not_stop_training(tmp_path: Path, monkeyp
 def test_interrupt_prints_pending_copy_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     drive, _ = _writer_env(tmp_path, monkeypatch)
     real = train_torch.shutil.copyfile
-    gate = threading.Event()
-    threading.Timer(1.0, gate.set).start()
-    monkeypatch.setattr(train_torch.shutil, "copyfile", lambda s, d: (gate.wait(10), real(s, d))[1])
+    gate = threading.Event()  # the copy stays blocked until the interrupt handler calls wait(): no timers, no timing races
+    monkeypatch.setattr(train_torch.shutil, "copyfile", lambda s, d: (gate.wait(30), real(s, d))[1])
+    real_wait = train_torch.AsyncCheckpointWriter.wait
+
+    def open_gate_then_wait(self):  # type: ignore[no-untyped-def]
+        gate.set()  # the pending-copies notice is printed BEFORE wait() is called
+        return real_wait(self)
+
+    monkeypatch.setattr(train_torch.AsyncCheckpointWriter, "wait", open_gate_then_wait)
     orig = train_torch._sample_batch
     n = {"i": 0}
 
@@ -621,6 +627,24 @@ def test_interrupt_prints_pending_copy_notice(tmp_path: Path, monkeypatch: pytes
         )
     assert "waiting for 1 pending Drive copies" in capsys.readouterr().out
     assert (drive / "t.pt").is_file()
+
+
+def test_pending_count_is_one_for_one_copy_even_before_the_worker_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: right after save() the worker thread may not have taken its job yet; the job was counted twice (queue + worker)."""
+    drive, _ = _writer_env(tmp_path, monkeypatch)
+    cfg, tok, model = _model_bits()
+    real = train_torch.shutil.copyfile
+    gate = threading.Event()
+    monkeypatch.setattr(train_torch.shutil, "copyfile", lambda s, d: (gate.wait(30), real(s, d))[1])
+    w = AsyncCheckpointWriter()
+    w._start_worker_locked = lambda: None  # type: ignore[method-assign]  # worker "started" but never scheduled yet
+    w.save(drive / "a.pt", cfg, tok, model)
+    w._worker = threading.Thread(target=w._run)  # now let a real worker exist (as after Thread.start() but before it ran)
+    assert w.pending_count() == 1
+    w._worker.start()
+    gate.set()
+    w.wait()
+    assert w.pending_count() == 0 and (drive / "a.pt").is_file()
 
 
 # ---- fused flag on resume ---------------------------------------------------------------------------------------------

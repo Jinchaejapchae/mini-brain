@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import copy
 import math
+import platform
 import sys
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
@@ -45,6 +46,7 @@ PROTECTED_TIER = "low"  # the open-source tier: plugins may not replace it
 MB = 1024 * 1024
 GIB = 1024**3
 TORCH_BASELINE_MB = 220  # interpreter + torch import, measured; mem_plan.estimate_bytes excludes it (see mem_plan docstring)
+LOW_FLOOR_RAM_GB = 1.0  # NOT the recommendation (low.min_device says 2 GB): the floor under which even nano's <1 GB training barely fits; below it `auto` adds a TIER_NOTE
 Q4_0_BYTES_PER_32 = 18  # ggml Q4_0: 32 weights = 16 bytes of nibbles + one fp16 scale
 
 
@@ -251,16 +253,54 @@ def _normalise_plugin(obj: Any) -> tuple[dict[str, TierProfile], dict[str, Any]]
     return profiles, resources
 
 
+_REGISTRY_CACHE: dict[tuple, tuple[dict[str, TierProfile], dict[str, Any]]] = {}
+
+
+def _copy_resources(resources: dict[str, Any]) -> dict[str, Any]:
+    """Deep copy per key so a caller cannot change what the cache holds; only a resource that cannot be copied (a lock, a
+    handle) is shared as is, the others are still copied."""
+    out: dict[str, Any] = {}
+    for k, v in resources.items():
+        try:
+            out[k] = copy.deepcopy(v)
+        except Exception:  # noqa: BLE001
+            out[k] = v
+    return out
+
+
+def reset_registry_cache() -> None:
+    """Forget the cached registry (tests, or a long-lived process that installs a plugin at run time)."""
+    _REGISTRY_CACHE.clear()
+
+
+def _registry_key(eps: list[Any]) -> tuple:
+    """Cache key: the entry point OBJECTS themselves (the cache keeps them alive, so a freed object's id can never be reused and
+    hit a stale entry) plus the current contents of CORE_PROFILES (patching it later is noticed)."""
+    return (tuple(eps), tuple(CORE_PROFILES.items()))
+
+
 def load_registry() -> tuple[dict[str, TierProfile], dict[str, Any]]:
     """(profiles by name, resources by name): the core profiles, then every plugin's additions on top.
+
+    Cached per process, keyed on the set of installed entry points, so the TIER_PLUGIN_SKIPPED / TIER_OVERRIDDEN lines are
+    printed once per process rather than once per call; `reset_registry_cache()` clears it. Callers get copies.
+    A plugin that failed (TIER_PLUGIN_SKIPPED) is not retried within the process either, until `reset_registry_cache()`.
 
     Policy: the open-source ``low`` tier is protected: a plugin that tries to replace it is rejected as a whole
     (TIER_PLUGIN_SKIPPED with the reason). ``mid``/``high`` are default size profiles meant to be replaced by a private
     package: that works and prints one ``TIER_OVERRIDDEN=<name> by <plugin>`` line. New names simply add tiers.
     """
+    eps = list(_iter_entry_points())
+    key: tuple | None = _registry_key(eps)
+    try:
+        hit = _REGISTRY_CACHE.get(key)  # type: ignore[arg-type]
+    except TypeError:  # an unhashable entry point: no caching, the old behaviour
+        key, hit = None, None
+    if hit is not None:
+        return dict(hit[0]), _copy_resources(hit[1])
     profiles = dict(CORE_PROFILES)
     resources: dict[str, Any] = {}
-    for ep in _iter_entry_points():
+    for ep in eps:
         ep_name = getattr(ep, "name", "?")
         try:
             add_p, add_r = _normalise_plugin(ep.load())
@@ -276,6 +316,8 @@ def load_registry() -> tuple[dict[str, TierProfile], dict[str, Any]]:
                 print(f"TIER_OVERRIDDEN={name} by {ep_name}", file=sys.stderr, flush=True)
         profiles.update(add_p)
         resources.update(add_r)
+    if key is not None:
+        _REGISTRY_CACHE[key] = (dict(profiles), _copy_resources(resources))
     return profiles, resources
 
 
@@ -295,6 +337,17 @@ class DeviceInfo:
     cpus: int
     accelerator: str
     vram_bytes: int | None = None
+    machine: str | None = None  # platform.machine(); None = not known (hand-built DeviceInfo): the mps check then trusts the accelerator
+
+
+APPLE_SILICON_MACHINES = frozenset({"arm64", "aarch64"})
+
+
+def _is_apple_silicon(dev: DeviceInfo) -> bool:
+    """MPS alone does not mean an M chip: Intel Macs with a Metal GPU report it too (and are slow, few-core machines)."""
+    if dev.accelerator != "mps":
+        return False
+    return dev.machine is None or dev.machine.lower() in APPLE_SILICON_MACHINES
 
 
 def probe_device() -> DeviceInfo:
@@ -307,7 +360,7 @@ def probe_device() -> DeviceInfo:
             vram = int(torch.cuda.get_device_properties(0).total_memory)
         except Exception:  # noqa: BLE001
             vram = None
-    return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram)
+    return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram, platform.machine())
 
 
 def unmet(profile: TierProfile, dev: DeviceInfo) -> list[str]:
@@ -323,7 +376,7 @@ def unmet(profile: TierProfile, dev: DeviceInfo) -> list[str]:
             out.append("no CUDA GPU")
         elif dev.vram_bytes < profile.min_vram_gb * GIB:
             out.append(f"GPU {dev.vram_bytes / GIB:.1f} GiB < {profile.min_vram_gb:g} GiB")
-    elif dev.cpus < profile.min_cpus and not (profile.apple_ok and dev.accelerator == "mps"):
+    elif dev.cpus < profile.min_cpus and not (profile.apple_ok and _is_apple_silicon(dev)):
         out.append(f"{dev.cpus} CPU < {profile.min_cpus}")
     return out
 
@@ -361,7 +414,25 @@ def resolve_tier(name_or_auto: str = "auto", *, dev: DeviceInfo | None = None, v
     if verbose:
         extra = f"; not {', '.join(skipped)}" if skipped and chosen is not ranked[0] else ""
         print(f"TIER={chosen.name} (auto: {describe_device(dev)}{extra})", flush=True)
+        _note_below_minimum(chosen, ranked[-1], dev)
     return chosen
+
+
+def _note_below_minimum(chosen: TierProfile, lowest: TierProfile, dev: DeviceInfo) -> None:
+    """After `auto`: a one-line TIER_NOTE when this machine is too small for the tier it got. Never refuses.
+    - the CORE `low` tier was chosen and RAM is under LOW_FLOOR_RAM_GB: training barely fits at all;
+    - the lowest tier (a plugin may add one below `low`) was chosen although it fails its own gate."""
+    if chosen is lowest:
+        why = unmet(lowest, dev)
+        if why:
+            print(f"TIER_NOTE=this machine does not meet the {lowest.name} tier's minimum ({'; '.join(why)}); using {lowest.name} anyway, it may not fit", flush=True)
+            return
+    if chosen is CORE_PROFILES.get(PROTECTED_TIER) and dev.total_ram is not None and dev.total_ram < LOW_FLOOR_RAM_GB * GIB:
+        print(
+            f"TIER_NOTE=RAM {math.floor(dev.total_ram / GIB * 100) / 100:.2f} GiB is below the minimum recommended for {chosen.name} (about 2 GB recommended; "
+            f"under {LOW_FLOOR_RAM_GB:g} GiB training barely fits at all); using {chosen.name} anyway, it may not fit",
+            flush=True,
+        )
 
 
 # ----------------------------------------------------------------------------------------------- budgets
