@@ -236,6 +236,12 @@ def release_memory() -> None:
     import gc
 
     gc.collect()
+    try:  # glibc keeps freed heap pages in the process; hand them back so e.g. a tmpfs checkpoint write has the RAM
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - not glibc / not Linux
+        pass
     try:
         import torch
 

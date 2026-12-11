@@ -7,6 +7,7 @@ import contextlib
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -35,7 +36,7 @@ from .data import encode_stream, load_corpus, split_docs
 from .data_prep import CacheIncompleteError, load_cached_dataset
 from .model_torch import ModernGPT
 from .optim_torch import build_optimizer, can_use_fused_adamw, set_optimizer_lr
-from . import safeio
+from . import hw, safeio
 from .safeio import CheckpointDiskError, atomic_torch_save, exit_for_disk_error
 
 TokenStream = list[int] | np.ndarray
@@ -140,6 +141,7 @@ def save_torch_checkpoint(
     optimizer: torch.optim.Optimizer | None = None,
     train_state: dict[str, Any] | None = None,
     final: bool = False,
+    last_resort: bool = False,
 ) -> Path:
     """Atomically save a weights_only=True compatible MiniBrain checkpoint.
 
@@ -157,7 +159,87 @@ def save_torch_checkpoint(
         payload["optimizer"] = optimizer.state_dict()
     if train_state is not None:
         payload["train_state"] = dict(train_state)
-    return atomic_torch_save(payload, out, final=final)
+    return atomic_torch_save(payload, out, final=final, last_resort=last_resort)
+
+
+def has_resumable_state(path: Path) -> bool:
+    """True if `path` is a readable checkpoint that holds optimizer state (what `--resume` needs). Uses mmap when available so
+    a big file is not read into RAM; any read problem counts as "not resumable"."""
+    if not Path(path).is_file():
+        return False
+    try:
+        try:
+            ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except (TypeError, RuntimeError):  # old torch without mmap / file not mmap-able
+            ck = torch.load(path, map_location="cpu", weights_only=True)
+        return isinstance(ck, dict) and ck.get("optimizer") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+PREFLIGHT_RAM_UNCERTAINTY_MIN = 64 * 1024 * 1024
+WEIGHTS_ONLY_MARKER = "weights_only_fallback"  # key in train_state of every weights-only file this code writes
+
+
+def is_our_weights_only(path: Path) -> bool:
+    """True if `path` is a weights-only checkpoint written by the final-save fallback (marker set, no optimizer state)."""
+    try:
+        try:
+            ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except Exception:  # noqa: BLE001 - old torch / zip without mmap support
+            ck = torch.load(path, map_location="cpu", weights_only=True)
+        return isinstance(ck, dict) and ck.get("optimizer") is None and (ck.get("train_state") or {}).get(WEIGHTS_ONLY_MARKER) is True
+    except Exception:  # noqa: BLE001 - unreadable / not ours
+        return False
+
+
+def weights_only_path(path: Path) -> Path:
+    """Sibling used for a weights-only save when `path` holds a resumable checkpoint: `<stem>.weights<suffix>`. A file already
+    there that is NOT one of our weights-only files (a user's own file) is never overwritten: `<stem>.weights.1<suffix>`,
+    `.2`, ... is used instead."""
+    for n in range(0, 50):
+        cand = path.with_name(f"{path.stem}.weights{'' if n == 0 else '.' + str(n)}{path.suffix}")
+        if not cand.exists() or is_our_weights_only(cand):
+            return cand
+    return path.with_name(f"{path.stem}.weights.{os.getpid()}{path.suffix}")
+
+
+EXIT_RESUME_NO_STATE = 3  # --resume given, but the checkpoint is weights-only
+
+
+class ResumeStateMissingError(ValueError):
+    """`--resume` from a checkpoint without optimizer state (.best.pt or a weights-only fallback file)."""
+
+    def __init__(self, load_path: Path) -> None:
+        self.load_path = Path(load_path)
+        real = self._real_resumable()
+        self.message = (
+            f"[오류] --resume 에는 옵티마이저 상태가 필요한데 {load_path} 에는 없습니다 (.best.pt 또는 공간 부족으로 가중치만 저장된 파일). "
+            + (
+                f"이어 학습할 수 있는 체크포인트: {real} — 이 경로로 --load 하세요. "
+                if real
+                else "이어 학습할 수 있는 전체 체크포인트가 없습니다. "
+            )
+            + "이 가중치로 새로 학습하려면 --resume 을 빼세요.\n"
+            f"[ERROR] --resume needs optimizer state, but {load_path} has none (a .best.pt, or a weights-only file saved because "
+            f"space ran out). "
+            + (f"Resumable checkpoint: {real} - use it with --load. " if real else "No resumable full checkpoint was found. ")
+            + "Drop --resume to start a new run from these weights."
+        )
+        super().__init__(self.message)
+
+    def _real_resumable(self) -> Path | None:
+        p = self.load_path
+        cands = []
+        m = re.match(r"^(.*)\.weights(\.\d+)?$", p.stem)
+        if m:
+            cands.append(p.with_name(m.group(1) + p.suffix))
+        if p.stem.endswith(".best"):
+            cands.append(p.with_name(p.stem[: -len(".best")] + p.suffix))
+        for c in cands:
+            if has_resumable_state(c):
+                return c
+        return None
 
 
 def save_final_checkpoint(
@@ -171,24 +253,46 @@ def save_final_checkpoint(
 ) -> tuple[Path, bool]:
     """Final save that must not lose the trained weights. Tries the full checkpoint first; if it does not fit (disk, or RAM on
     a tmpfs target) it frees the optimizer state + gradients and saves WEIGHTS ONLY (config, tokenizer, weights: usable by
-    --load / sft / grpo / generation, but `--resume` is no longer possible) over the same path. Returns (path, weights_only).
-    Raises CheckpointDiskError only when even the weights do not fit."""
+    --load / sft / grpo / generation, but NOT `--resume`). Where it goes:
+      - a resumable checkpoint already exists at `path` (e.g. a periodic save): the weights-only file is written to the sibling
+        `<stem>.weights<suffix>` and the resumable file is left untouched (the space needed is the same either way, since
+        the atomic write keeps the old file until os.replace);
+      - no resumable file at `path`: the weights-only file takes `path` itself.
+    Returns (written path, weights_only). Raises CheckpointDiskError only when even the weights do not fit."""
     save = writer.save if writer is not None else save_torch_checkpoint
+    if hw.is_ram_backed(Path(path).parent):
+        # training garbage (activations, freed batches) still sits in the heap; on a tmpfs target the checkpoint needs that RAM
+        import gc
+
+        gc.collect()
+        mem_plan.release_memory()
     try:
         return save(path, cfg, tok, model, optimizer=optimizer, train_state=train_state, final=True), False
     except CheckpointDiskError as full_err:
         if optimizer is None:
             raise
+        keep_old = has_resumable_state(path)
+        target = weights_only_path(path) if keep_old else path
         mb = 1024 * 1024
         free_s = "unknown" if full_err.free is None else f"{full_err.free / mb:.1f} MB"
         need_s = "unknown" if full_err.needed is None else f"{full_err.needed / mb:.1f} MB"
+        where_ko = (
+            f"기존 이어학습 가능 체크포인트 {path} 는 그대로 두고, 가중치만 저장한 파일을 {target} 에 씁니다"
+            if keep_old
+            else f"가중치만 저장한 파일이 {path} 를 대신합니다 (이 경로에는 이어학습 가능한 파일이 없었습니다)"
+        )
+        where_en = (
+            f"the existing resumable checkpoint {path} is kept and a weights-only file is written to {target}"
+            if keep_old
+            else f"a weights-only file takes {path} (no resumable file existed there)"
+        )
         print(
             f"[경고] 전체 체크포인트(옵티마이저 포함)를 저장할 공간이 부족합니다: {path} (남은 공간 {free_s}, 필요 약 {need_s}). "
-            f"대신 가중치만 저장한 파일이 이 경로의 기존 체크포인트를 대체합니다. 그 파일은 --resume 으로 이어 학습할 수 없습니다. "
-            f"전체 체크포인트를 얻으려면 공간을 확보하거나 --save 를 실제 디스크 경로로 바꿔 다시 실행하세요.\n"
-            f"[WARNING] Not enough space for the full checkpoint (with optimizer) at {path} (free {free_s}, need about {need_s}). "
-            f"A weights-only file will replace the existing checkpoint there and cannot be used with --resume. "
-            f"To get a full checkpoint, free up space or rerun with --save on a real disk.",
+            f"{where_ko}. 가중치만 있는 파일은 --resume 으로 이어 학습할 수 없습니다. "
+            f"전체 체크포인트를 얻으려면 공간(디스크 또는 RAM)을 확보하거나 --save 를 실제 디스크 경로로 바꿔 다시 실행하세요.\n"
+            f"[WARNING] Not enough space for the full checkpoint (with optimizer) at {path} (free {free_s}, need about {need_s}): "
+            f"{where_en}. A weights-only file cannot be used with --resume. "
+            f"To get a full checkpoint, free up space (disk or RAM) or rerun with --save on a real disk.",
             file=sys.stderr,
             flush=True,
         )
@@ -197,47 +301,68 @@ def save_final_checkpoint(
         import gc
 
         gc.collect()
-        out = save(path, cfg, tok, model, optimizer=None, train_state=train_state, final=True)  # may raise: nothing fits
+        mem_plan.release_memory()  # give freed heap back to the OS: on tmpfs the file needs that RAM
+        marked_state = dict(train_state or {})
+        marked_state[WEIGHTS_ONLY_MARKER] = True  # lets a later run tell our fallback file from a user's own `.weights` file
+        out = save(target, cfg, tok, model, optimizer=None, train_state=marked_state, final=True, last_resort=True)  # may raise
+        resume_hint_ko = f"이어 학습은 {path} 로 하세요" if keep_old else "이어 학습용 전체 체크포인트는 없습니다"
+        resume_hint_en = f"resume from {path}" if keep_old else "there is no full checkpoint to resume from"
         print(
             f"CHECKPOINT_SAVED_WEIGHTS_ONLY={out} "
-            f"[경고] 공간이 부족해 옵티마이저 상태 없이 가중치만 저장했습니다. 이 파일로는 --resume 이어 학습을 할 수 없고, "
-            f"--load / SFT / GRPO / 생성에는 쓸 수 있습니다 (이전 체크포인트를 대체했습니다) "
-            f"/ WARNING: not enough space for the full checkpoint; saved WEIGHTS ONLY (no optimizer state). Usable for --load, "
-            f"SFT, GRPO and generation, but NOT for --resume. It replaced the previous checkpoint at this path.",
+            f"[경고] 공간이 부족해 옵티마이저 상태 없이 가중치만 저장했습니다: {out}. --load / SFT / GRPO / 생성에는 쓸 수 있고 "
+            f"--resume 에는 못 씁니다 ({resume_hint_ko}) "
+            f"/ WARNING: saved WEIGHTS ONLY (no optimizer state) to {out}: fine for --load, SFT, GRPO and generation, NOT for "
+            f"--resume ({resume_hint_en}).",
             flush=True,
         )
         return out, True
 
 
-def preflight_final_save(save_path: Path, raw_model: ModernGPT, ram_left: int | None = None) -> None:
+def preflight_final_save(save_path: Path, raw_model: ModernGPT) -> None:
     """Before training starts: is there room for the final checkpoint? Full checkpoint fits: silent. Only weights fit: loud
     WARNING (the final save will fall back to weights only, no --resume). Not even weights fit: raise CheckpointDiskError
-    now, because training for the whole budget and then failing to save would throw all of it away."""
+    now, because training for the whole budget and then failing to save would throw all of it away.
+
+    On a RAM-backed target (tmpfs) the free RAM AT SAVE TIME is estimated, not at the training peak: activations are gone by
+    then, so what remains is available RAM now minus the gradients (4 bytes/param, == weights) that stay allocated; a full
+    checkpoint is also written while the optimizer state (2x weights) is alive, the weights-only fallback after it is freed."""
     if is_drive_path(save_path):
         return  # staged on local disk first; the stage save does its own check
     out = save_path.resolve()
-    free, ram_backed = safeio.effective_free_bytes(out.parent, ram_left)
-    if free is None:
-        return
     weights = safeio.tensor_bytes(raw_model.state_dict())
+    ram_now = hw.available_ram_bytes()
+    # The prediction is made before training; heap fragmentation and allocator caches make the real figure lower (measured:
+    # 520 MB predicted vs 443 MB real after gc + malloc_trim for 86 MB of weights), so keep a safety margin.
+    unsure = max(PREFLIGHT_RAM_UNCERTAINTY_MIN, weights)
+    ram_w = None if ram_now is None else ram_now - weights - unsure  # weights-only save: grads still held
+    ram_full = None if ram_now is None else ram_now - 3 * weights - unsure  # full save: grads + AdamW m, v held
+    free_w, ram_backed_w = safeio.effective_free_bytes(out.parent, ram_w, last_resort=True)
+    free_full, ram_backed = safeio.effective_free_bytes(out.parent, ram_full)  # label and number come from this same call
+    if free_w is None:
+        return
     need_full = safeio.needed_bytes_for(weights * 3)  # weights + AdamW m, v
     need_w = safeio.needed_bytes_for(weights)
-    if free >= need_full:
+    # on RAM-backed targets the estimate stays uncertain: a full save that fits only barely is reported as TIGHT too
+    comfortable = need_full * (1.15 if ram_backed else 1.0)
+    if free_full is not None and free_full >= comfortable:
         return
-    if free >= need_w:
+    if free_w >= need_w:
         mb = 1024 * 1024
         where_ko = "RAM(tmpfs)" if ram_backed else "디스크"
         where_en = "RAM (tmpfs)" if ram_backed else "disk"
+        shown = free_full if free_full is not None else free_w
+        if free_full is None:
+            where_ko, where_en = ("RAM(tmpfs)", "RAM (tmpfs)") if ram_backed_w else ("디스크", "disk")
         print(
-            f"WARNING_FINAL_CHECKPOINT_TIGHT={out} free={free / mb:.1f}MB full_needs={need_full / mb:.1f}MB weights_only_needs={need_w / mb:.1f}MB "
-            f"[경고] {where_ko} 여유({free / mb:.1f} MB)가 전체 체크포인트({need_full / mb:.1f} MB)에는 부족하고 가중치만({need_w / mb:.1f} MB)은 들어갑니다. "
-            f"학습 끝에 옵티마이저 없이 가중치만 저장되며 --resume 은 못 합니다. 공간을 확보하면 전체가 저장됩니다 "
-            f"/ WARNING: free {where_en} ({free / mb:.1f} MB) fits weights only ({need_w / mb:.1f} MB), not the full checkpoint "
+            f"WARNING_FINAL_CHECKPOINT_TIGHT={out} free={shown / mb:.1f}MB full_needs={need_full / mb:.1f}MB weights_only_needs={need_w / mb:.1f}MB "
+            f"[경고] {where_ko} 여유({shown / mb:.1f} MB)가 전체 체크포인트({need_full / mb:.1f} MB)에는 부족하고 가중치만({need_w / mb:.1f} MB)은 들어갑니다. "
+            f"학습 끝에 옵티마이저 없이 가중치만 저장되며(이어학습 가능한 파일이 이미 있으면 그 옆 .weights 파일로) --resume 은 못 합니다 "
+            f"/ WARNING: free {where_en} ({shown / mb:.1f} MB) fits weights only ({need_w / mb:.1f} MB), not the full checkpoint "
             f"({need_full / mb:.1f} MB): the final save will drop the optimizer state (no --resume). Free some space to get the full file.",
             flush=True,
         )
         return
-    raise CheckpointDiskError(safeio.checkpoint_disk_message(out, free, need_w, True, ram_backed=ram_backed), out, free, need_w)
+    raise CheckpointDiskError(safeio.checkpoint_disk_message(out, free_w, need_w, True, ram_backed=ram_backed_w, phase="preflight"), out, free_w, need_w)
 
 
 def is_drive_path(path: Path) -> bool:
@@ -384,9 +509,12 @@ class AsyncCheckpointWriter:
         optimizer: torch.optim.Optimizer | None = None,
         train_state: dict[str, Any] | None = None,
         final: bool = False,
+        last_resort: bool = False,
     ) -> Path:
         if not is_drive_path(path):
-            return save_torch_checkpoint(path, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final)
+            return save_torch_checkpoint(
+                path, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final, last_resort=last_resort
+            )
         with self._lock:
             if self._consecutive_failures >= MAX_CONSECUTIVE_COPY_FAILURES:
                 kept = ", ".join(f"{d} <- {st}" for d, (st, _) in self._failed.items())
@@ -403,7 +531,9 @@ class AsyncCheckpointWriter:
         stage = Path(stage_name)
         try:
             # local, synchronous; a full local disk raises CheckpointDiskError here (no partial .tmp, no empty stage file)
-            save_torch_checkpoint(stage, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final)
+            save_torch_checkpoint(
+                stage, cfg, tok, raw_model, optimizer=optimizer, train_state=train_state, final=final, last_resort=last_resort
+            )
         except BaseException:
             self._unlink(stage)
             raise
@@ -651,10 +781,7 @@ def run_training_torch(
     if load_path is not None:
         ckpt = torch.load(load_path.resolve(), map_location="cpu", weights_only=True)  # cpu: never hold weights twice on a GPU
         if resume and ckpt.get("optimizer") is None:
-            raise ValueError(
-                f"--resume needs optimizer state, but {load_path} has none (a .best.pt keeps weights only). "
-                "Resume from the periodic checkpoint (.pt) instead, or drop --resume to start a new run from these weights."
-            )
+            raise ResumeStateMissingError(load_path)
         tok = ByteBPETokenizer.from_dict(ckpt["tokenizer"])
         cfg = ModelConfig.from_dict(ckpt["config"])
         if dropout is not None:
@@ -704,7 +831,6 @@ def run_training_torch(
 
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     param_count = raw_model.count_parameters()
-    ram_left_at_end: int | None = None  # RAM expected to remain once training has reached its peak (for tmpfs targets)
     if device.type in ("cpu", "mps"):  # pre-flight RAM check before grads / optimizer state / activations are allocated
         plan = mem_plan.plan_batch(
             cfg,
@@ -722,10 +848,8 @@ def run_training_torch(
         if plan.changed:
             print(plan.note, flush=True)
             batch_size, grad_accum, eval_batch_size = plan.batch, plan.grad_accum, plan.eval_batch
-        if plan.available_bytes is not None and not skip_memory_check:
-            ram_left_at_end = max(0, plan.available_bytes + 4 * param_count - plan.estimate_bytes)
     if save_path is not None and not skip_disk_check:
-        preflight_final_save(save_path, raw_model, ram_left_at_end)  # stop NOW if even the weights could not be saved later
+        preflight_final_save(save_path, raw_model)  # stop NOW if even the weights could not be saved later
     if verbose:
         print(
             f"MiniBrain PyTorch | device={device} | amp={amp_label} | preset={preset} | params={param_count:,} "
@@ -1263,6 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
         exit_for_disk_error(err)
     except CacheIncompleteError as err:
         mem_plan.fail_exit(str(err), 2)
+    except ResumeStateMissingError as err:
+        mem_plan.fail_exit(err.message, EXIT_RESUME_NO_STATE)
     return 1  # pragma: no cover
 
 
