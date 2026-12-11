@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -100,7 +102,7 @@ def test_train_torch_cached_time_budget_and_grad_accum(tmp_path: Path) -> None:
             "--top-k",
             "20",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -114,9 +116,10 @@ def test_train_torch_cached_time_budget_and_grad_accum(tmp_path: Path) -> None:
 
 
 def test_experiment_loop_end_to_end_with_minibrain(tmp_path: Path) -> None:
-    exp_loop = Path(__file__).resolve().parents[2] / "Claude-config" / "tools" / "eval-runner" / "experiment_loop.py"
+    # the external grader is not part of this repository: point MINIBRAIN_EXPERIMENT_LOOP at it to run this test
+    exp_loop = Path(os.environ.get("MINIBRAIN_EXPERIMENT_LOOP", "experiment_loop.py"))
     if not exp_loop.is_file():
-        pytest.skip(f"experiment_loop.py not found at {exp_loop}")
+        pytest.skip("set MINIBRAIN_EXPERIMENT_LOOP to the path of experiment_loop.py to run this test")
 
     repo = tmp_path / "exp_repo"
     repo.mkdir()

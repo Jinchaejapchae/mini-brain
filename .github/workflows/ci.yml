@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:  # manual run: also enforces the full-history audit
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # Windows is a support goal that has not been verified on real hardware yet: its result is informational for now.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install CPU-only PyTorch (Linux, Windows)
+        if: runner.os != 'macOS'
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install PyTorch (macOS wheels are CPU/MPS builds)
+        if: runner.os == 'macOS'
+        run: python -m pip install torch
+
+      - name: Install MiniBrain
+        run: python -m pip install -e ".[torch,dev]"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  audit:
+    name: privacy / secret audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the history audit needs every commit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit tracked files
+        run: python scripts/audit_public.py
+      # History audit. The original private repository has e-mail addresses in its history and is expected to fail a
+      # FULL history audit; a fresh public repository (one squashed commit, no personal author metadata) must pass it.
+      # So what is checked depends on the event:
+      #   workflow_dispatch (manual)  -> the whole history, every ref
+      #   pull_request                -> only the PR's own commits (base branch..PR head), always enforced
+      #   push, repository has <= 1 commit -> the whole history (the initial squashed commit)
+      #   push, otherwise             -> only the commits of this push (before..after)
+      - name: Audit history
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            python scripts/audit_public.py --history
+          elif [ "$EVENT" = "pull_request" ]; then
+            python scripts/audit_public.py --history-range "origin/${BASE_REF}..${PR_HEAD_SHA}"
+          elif [ "$(git rev-list --count HEAD)" -le 1 ]; then
+            python scripts/audit_public.py --history
+          elif [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            python scripts/audit_public.py --history-range "${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            # new branch or force-push: the previous tip is unknown, check the newest commit only
+            python scripts/audit_public.py --history-range "${PUSH_AFTER}^..${PUSH_AFTER}"
+          fi

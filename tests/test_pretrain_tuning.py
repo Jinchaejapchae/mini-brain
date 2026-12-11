@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -88,7 +89,7 @@ def test_train_torch_cli_parses_new_flags(tmp_path: Path) -> None:
 def _dry(tmp_path: Path, *extra: str) -> dict:
     p = subprocess.run(
         [sys.executable, str(PRETRAIN_PY), "--dry-run", "--drive-dir", str(tmp_path / "d"), *extra],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,

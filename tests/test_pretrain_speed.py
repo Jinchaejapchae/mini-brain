@@ -296,7 +296,7 @@ def _writer_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
     drive = tmp_path / "content" / "drive"
     stage = tmp_path / "stage"
     drive.mkdir(parents=True)
-    monkeypatch.setattr(train_torch, "DRIVE_PREFIX", str(drive) + "/")
+    monkeypatch.setattr(train_torch, "DRIVE_PREFIX", str(drive) + os.sep)
     monkeypatch.setenv("MINIBRAIN_STAGE_DIR", str(stage))
     return drive, stage
 
@@ -718,6 +718,9 @@ def test_idle_worker_exit_race_does_not_drop_jobs(tmp_path: Path, monkeypatch: p
             if n == 0 and threading.current_thread().name == "ckpt-drive-copy":
                 state["empty_checked"] = True
             return n
+
+        def __bool__(self) -> bool:  # CPython 3.10 truth-tests a deque subclass without calling the overridden __len__
+            return self.__len__() > 0
 
     class GapLock:
         """Lock that, right after the worker's empty-queue check releases it, stalls the worker to widen the race."""

@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -129,7 +130,7 @@ def test_train_torch_amp_helper_and_resume_atomic_checkpoints(
             "--max-val-tokens",
             "256",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -161,7 +162,7 @@ def test_train_torch_amp_helper_and_resume_atomic_checkpoints(
             "--samples",
             "0",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -178,7 +179,7 @@ def test_posttrain_data_rewards_and_secret_filter(tmp_path: Path) -> None:
             "-c",
             "import sys, minibrain.posttrain_data; assert 'torch' not in sys.modules",
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -282,7 +283,7 @@ def test_sft_torch_assistant_only_masking_and_cli(tmp_path: Path) -> None:
             "--save",
             str(sft_ckpt),
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -333,7 +334,7 @@ def test_grpo_torch_advantages_kl_and_e2e_cli(tmp_path: Path) -> None:
             "--save",
             str(grpo_ckpt),
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -378,7 +379,7 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
             "--drive-dir",
             str(tmp_path / "drive_pretrain"),
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -401,7 +402,7 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
             "--out-dir",
             str(tmp_path / "ft_out"),
         ],
-        cwd="/tmp",
+        cwd=tempfile.gettempdir(),
         capture_output=True,
         text=True,
         check=False,
@@ -416,8 +417,24 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
     nb_raw = nb_path.read_text(encoding="utf-8")
     nb = json.loads(nb_raw)
     nb_code = "\n".join("".join(c["source"]) for c in nb["cells"])
-    assert "https://x-access-token@github.com/Jinchaejapchae/mini-brain.git" in nb_code
+    # clone is anonymous-first and token-optional; the repo URL is one easy-to-edit variable
+    assert 'REPO_URL = "https://github.com/Jinchaejapchae/mini-brain.git"' in nb_code
+    anon_at = nb_code.index('["git", "clone", REPO_URL')
+    token_at = nb_code.index('"https://x-access-token@" + REPO_URL.strip()[len("https://"):]')
+    assert anon_at < token_at, "anonymous clone must be tried before the token"
+    assert "if rc != 0 and gh_token and url_ok:" in nb_code, "token is used only when the anonymous clone failed and a token exists"
     assert "github.com/x-access-token@" not in nb_code
+    # token is read lazily (only after the anonymous clone failed) and only for a plain https:// REPO_URL
+    assert "def get_gh_token" in nb_code and nb_code.index("def get_gh_token") < anon_at
+    assert nb_code.index("gh_token = get_gh_token() if rc != 0 else None") > anon_at
+    assert 'parts.scheme == "https" and "@" not in parts.netloc' in nb_code
+    # a CPU-only runtime has no nvidia-smi: must not crash
+    assert 'if shutil.which("nvidia-smi"):' in nb_code
+    assert 'run_live(["nvidia-smi"], check=False)\nrun' not in nb_code
+    assert "drive_repo" in nb_code, "Drive-folder fallback is kept"
+    assert "GIT_TERMINAL_PROMPT" in nb_code
+    for ln in nb_code.splitlines():  # the token (and the URL built from it) is never printed
+        assert not ("print(" in ln and ("gh_token" in ln or "token_url" in ln)), ln
     assert "run_live" in nb_code
     assert "PYTHONUNBUFFERED" in nb_code
     assert "flush=True" in nb_code
@@ -435,16 +452,17 @@ def test_colab_scripts_notebook_and_mlx_script_contracts(tmp_path: Path) -> None
             ]
             ast.parse("\n".join(lines), filename=f"notebook_cell_{idx}")
 
-    mlx_sh = REPO_ROOT / "scripts" / "finetune_mlx_mac.sh"
-    p_sh_syntax = subprocess.run(["bash", "-n", str(mlx_sh)], capture_output=True, text=True, check=False)
-    assert p_sh_syntax.returncode == 0, p_sh_syntax.stderr
+    if sys.platform != "win32":  # the Mac fine-tune helper is a bash script
+        mlx_sh = REPO_ROOT / "scripts" / "finetune_mlx_mac.sh"
+        p_sh_syntax = subprocess.run(["bash", "-n", str(mlx_sh)], capture_output=True, text=True, check=False)
+        assert p_sh_syntax.returncode == 0, p_sh_syntax.stderr
 
-    p_sh_dry = subprocess.run(
-        ["bash", str(mlx_sh), "--dry-run", "--install-qwen-app"],
-        cwd="/tmp",
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert p_sh_dry.returncode == 0, p_sh_dry.stderr
-    assert _extract_val(p_sh_dry.stdout, "DRY_RUN_OK") == "1"
+        p_sh_dry = subprocess.run(
+            ["bash", str(mlx_sh), "--dry-run", "--install-qwen-app"],
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_sh_dry.returncode == 0, p_sh_dry.stderr
+        assert _extract_val(p_sh_dry.stdout, "DRY_RUN_OK") == "1"
