@@ -1,3 +1,61 @@
+# MiniBrain: hardware tiers, quick start
+
+MiniBrain is a small LLM built from scratch (own tokenizer, own transformer, SFT and GRPO). One codebase, three fixed model sizes:
+
+| Tier | For | Hardware | Model (Q4 file) | What you get |
+|---|---|---|---|---|
+| **low** | old phones, small laptops, no GPU | 1-2 CPU cores, 2-4 GB RAM (phone: 3-4 GB RAM, ~2 GB app limit) | `nano`, 2.0 M params (Q4_0 weights ~1.1 MB) | Trains on one core in under 1 GB (0.43 GB peak measured), generates ~660 tok/s on one core. Meant to be open source. |
+| **mid** | everyday laptop or desktop | 8-16 GB RAM, 4+ cores or an Apple M chip | `small`, 26 M params (Q4_0 weights ~14 MB) | The same pipeline at 13x the size. Default size profile in the open core; trained weights and premium data are not included. |
+| **high** | GPU users, Colab | CUDA GPU with 16 GB+ | `base`, 88 M params (Q4_0 weights ~47 MB) | Same as mid, sized for a GPU. Default size profile only. |
+
+Sizes are for the tier's nominal vocabulary (low 2048, mid 8192, high 16384). With `--data-dir` the tokenizer's real vocabulary decides the model size, so a small corpus gives a smaller model; the run prints `TIER_MODEL=` (actual vocab and params) and a `TIER_NOTE=` when it differs. "Q4" figures are pure Q4_0 weight bytes (2-D tensors at 4.5 bits, norms in fp32), without GGUF metadata or a separate output tensor; exporting these models to GGUF is not implemented yet. A tier's model size is fixed. Skills are added later as data or merged LoRA weights, so a tier never gets slower. `tests/test_tier_budgets.py`
+enforces this (parameters, training RAM, Q4 size, FLOPs per token, KV-cache bytes). `python scripts/tier_report.py` prints the measured table.
+
+Open core (planned licensing: core + low tier under Apache-2.0; no LICENSE file is added by this change): a separate private package can add or replace mid/high profiles and resources through
+the entry-point group `minibrain.tiers`; see the `minibrain.tiers` docstring (no licence checks are built in).
+
+## Install (CPU only: Linux, Windows, macOS)
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[torch]"      # the extra adds numpy; it sees the CPU torch above and does not replace it
+```
+
+(macOS: plain `pip install torch` already ships the CPU/MPS build. GPU users: install the CUDA build from pytorch.org instead.)
+
+## Quick start per tier
+
+`--tier low|mid|high|auto` works on `train_torch`, `sft_torch` and `grpo_torch`. `auto` picks the largest tier that fits the machine and prints a `TIER=...` line with the reason.
+Explicit flags (`--preset`, `--batch-size`, ...) always override the tier defaults. Without `--tier` nothing changes. The RAM pre-flight still runs on top.
+
+```bash
+# low: 1 core, under 1 GB. The tiny `starter` corpus only supports a ~1300-token vocabulary (a 1.87M-param model);
+# wiki-ko with 120 articles reaches the tier's 2048 (2.02M params, verified).
+python -m minibrain.data_prep --dataset wiki-ko --out data/wiki --vocab-size 2048 --wiki-articles 120
+python -m minibrain.train_torch --tier low --data-dir data/wiki --save runs/low.pt
+python -m minibrain.sft_torch  --tier low --load runs/low.pt --save runs/low_sft.pt
+python -m minibrain.grpo_torch --tier low --load runs/low_sft.pt --save runs/low_grpo.pt
+
+# mid: laptop (a vocab of 8192 needs a much larger corpus than 120 articles; check TIER_MODEL= for the real size)
+python -m minibrain.data_prep --dataset wiki-ko --out data/wiki --vocab-size 8192 --wiki-articles 600
+python -m minibrain.train_torch --tier mid --data-dir data/wiki --save runs/mid.pt
+
+# high: GPU (vocab 16384)
+python -m minibrain.data_prep --dataset wiki-ko --out data/wiki16k --vocab-size 16384 --wiki-articles 2000
+python -m minibrain.train_torch --tier high --data-dir data/wiki16k --save runs/high.pt
+
+# let the machine decide
+python -m minibrain.tiers            # prints TIER=... and the size/budget numbers
+```
+
+Flag note: argparse accepts abbreviations, so `--ti` is ambiguous with `--time-budget`; write `--tier` in full.
+
+`--kv-cache auto|on|off` (default: on under `--tier`, off otherwise) makes sampling and GRPO rollouts decode incrementally: 2x to 8x faster on one core.
+In fp32 (the CPU default) all equivalence tests give identical tokens and logits within ~1e-6; in bf16/fp16 a near-tie can sample a different token.
+Training is never affected.
+
+---
+
 # MiniBrain — 바닥부터 만드는 현대식 미니 LLM (`PyTorch` + `Apple MLX`)
 
 바닥부터 **Byte-Level BPE 토크나이저**, 현대 트랜스포머 블록(`RMSNorm`, `RoPE`, `SwiGLU`, `GQA`, `Muon`), **바이너리 토큰 캐시(`data_prep`)**, **고정 시간 예산 학습(`--time-budget`)**, 그리고 Upstage 논문 **Solar Delta Attention (`SDA`)** · **Hybrid `SDA+GQA`** · **Top-2 MoE**를 직접 구현해 `VAL_BPB`로 실험하는 저장소입니다.
