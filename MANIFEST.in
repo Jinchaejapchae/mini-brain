@@ -1,0 +1,5 @@
+include LICENSE NOTICE README.md CONTRIBUTING.md SECURITY.md setup_mac.sh
+graft scripts
+graft colab
+graft tests
+global-exclude __pycache__ *.py[cod] .DS_Store

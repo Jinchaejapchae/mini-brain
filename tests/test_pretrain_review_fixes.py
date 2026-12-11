@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -97,7 +98,7 @@ def test_train_torch_cli_dropout_default_none_and_range() -> None:
 def _dry(tmp_path: Path, *extra: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(PRETRAIN_PY), "--dry-run", "--drive-dir", str(tmp_path / "d"), *extra],
-        cwd="/tmp", capture_output=True, text=True, check=False,
+        cwd=tempfile.gettempdir(), capture_output=True, text=True, check=False,
     )
 
 
