@@ -371,9 +371,33 @@ def _sample_bpe_text(train_docs: list[str], bpe_sample_bytes: int) -> str:
 _U32_CODE = "I" if array.array("I").itemsize == 4 else "L"
 
 
-def _encode_stream_compact(docs: list[str], tok: ByteBPETokenizer) -> tuple[array.array, int]:
+def _encode_stream_compact(
+    docs: list[str],
+    tok: ByteBPETokenizer,
+    *,
+    backend: str = "auto",
+) -> tuple[array.array, int]:
     """Same stream as `data.encode_stream` (BOS-separated docs) but kept in a compact uint32 array('I') instead of a
     Python list (~4 bytes/token instead of ~36), with the target byte length summed per doc (no full-stream copy)."""
+    if backend not in ("auto", "python", "rust"):
+        raise ValueError(f"backend must be 'auto', 'python', or 'rust', got {backend!r}")
+    if backend == "rust":
+        from .rust_bpe import encode_docs_rust
+
+        return encode_docs_rust(docs, tok)
+    if backend == "auto" and docs and type(tok) is ByteBPETokenizer:
+        from .rust_bpe import RUST_ENCODE_MIN_BYTES, encode_docs_rust, find_rust_binary
+
+        exe = find_rust_binary()
+        if exe is not None:
+            approx_chars = 0
+            for d in docs:
+                approx_chars += len(d)
+                if approx_chars >= RUST_ENCODE_MIN_BYTES:
+                    try:
+                        return encode_docs_rust(docs, tok, bin_path=exe)
+                    except (OSError, RuntimeError):
+                        break
     stream = array.array(_U32_CODE)
     nbytes = 0
     for doc in docs:

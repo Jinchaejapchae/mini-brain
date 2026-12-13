@@ -121,11 +121,43 @@ class ByteBPETokenizer:
         self._encode_cache: dict[bytes, tuple[int, ...]] = {}
 
     @classmethod
-    def train(cls, text: str, vocab_size: int = 512, min_freq: int = 2, pretok: str = "legacy") -> ByteBPETokenizer:
+    def train(
+        cls,
+        text: str,
+        vocab_size: int = 512,
+        min_freq: int = 2,
+        pretok: str = "legacy",
+        *,
+        backend: str = "auto",
+    ) -> ByteBPETokenizer:
         if pretok not in PRETOK_KINDS:
             raise ValueError(f"pretok must be one of {PRETOK_KINDS}, got {pretok!r}")
         if vocab_size < FIRST_MERGE_ID:
             raise ValueError(f"vocab_size must be >= {FIRST_MERGE_ID}, got {vocab_size}")
+        if backend not in ("auto", "python", "rust"):
+            raise ValueError(f"backend must be 'auto', 'python', or 'rust', got {backend!r}")
+        if backend == "rust":
+            from .rust_bpe import train_bpe_rust
+
+            merges = train_bpe_rust(text, vocab_size=vocab_size, min_freq=min_freq, pretok=pretok)
+            return cls(merges, pretok=pretok)
+        if backend == "auto":
+            from .rust_bpe import RUST_TRAIN_MIN_CHARS, find_rust_binary, train_bpe_rust
+
+            if len(text) >= RUST_TRAIN_MIN_CHARS:
+                exe = find_rust_binary()
+                if exe is not None:
+                    try:
+                        merges = train_bpe_rust(
+                            text,
+                            vocab_size=vocab_size,
+                            min_freq=min_freq,
+                            pretok=pretok,
+                            bin_path=exe,
+                        )
+                        return cls(merges, pretok=pretok)
+                    except (OSError, RuntimeError):
+                        pass
         target_merges = vocab_size - FIRST_MERGE_ID
 
         chunk_counts: Counter[tuple[int, ...]] = Counter()
