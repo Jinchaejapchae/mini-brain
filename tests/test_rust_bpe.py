@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -55,10 +56,11 @@ def test_rust_bpe_has_no_torch_or_numpy_dependency() -> None:
         "import sys; import minibrain.rust_bpe, minibrain.bpe, minibrain.data_prep; "
         "assert 'torch' not in sys.modules and 'numpy' not in sys.modules"
     )
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     res = subprocess.run(
         [sys.executable, "-c", code],
         cwd=ROOT,
-        env={"PYTHONPATH": str(ROOT / "src")},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
