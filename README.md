@@ -80,29 +80,33 @@ Training is never affected.
 `minibrain.gguf_export` writes the project's own model (not a Qwen fine-tune) as a llama.cpp GGUF (`general.architecture = "llama"`), so llama.cpp-based apps such as PocketPal AI / llama.rn can load it. It needs no llama.cpp checkout and no extra package (torch + numpy only).
 
 ```bash
-# 1. train with the GPT-2 pre-tokenizer so llama.cpp tokenizes exactly like training (new flag, default stays "legacy")
+# 1. train with the GPT-2 pre-tokenizer so llama.cpp / minibrain-rs tokenize exactly like training (new flag, default stays "legacy")
 python -m minibrain.data_prep --dataset wiki-ko --out data/wiki --vocab-size 2048 --wiki-articles 120 --pretok gpt2
 python -m minibrain.train_torch --tier low --data-dir data/wiki --save runs/low.pt
-# 2. export (f16 default; f32 and q8_0 also available)
+# 2. export (f16 default; f32, q8_0 and q4_0 are built in — no llama-quantize needed for Q4_0)
 python -m minibrain.gguf_export --load runs/low.pt --out runs/low-f16.gguf
 python -m minibrain.gguf_export --load runs/low.pt --out runs/low-q8.gguf --quant q8_0
-# 3. optional 4-bit, with llama.cpp's own tool (build llama.cpp once: cmake -B build && cmake --build build --target llama-quantize)
-llama-quantize runs/low-f16.gguf runs/low-q4_0.gguf Q4_0
-# 4. copy the .gguf to the phone and load it in the app (see the context-length note below)
+python -m minibrain.gguf_export --load runs/low.pt --out runs/low-q4.gguf --quant q4_0
+# 3. run directly on CPU with the zero-dependency Rust runtime (no Python/PyTorch needed at inference time)
+bash scripts/build_rust.sh release
+./rust/target/release/minibrain-rs run --model runs/low-q4.gguf --prompt "안녕하세요" --max-tokens 64 --stats
+# 4. or copy the .gguf to a phone (PocketPal AI / llama.rn; see the context-length note below)
+#    for K-quants (Q4_K_M etc.), run llama.cpp's llama-quantize on the f16/f32 file
 # the exporter refuses to overwrite an existing file without --force, and never the --load file
 ```
 
 Only the plain Llama-style variant is exportable (`norm=rms`, `pos=rope`, `mlp=swiglu`, `attn=gqa`, dense: what the tiers use by default). Checkpoints with layernorm, learned positions, relu/moe MLPs or sda/hybrid attention are refused with a bilingual message.
 
-What was verified (llama.cpp built from source, plus llama-cpp-python 0.3.38 in a scratch venv; CPU only):
+What was verified (llama.cpp built from source, llama-cpp-python 0.3.38 in a scratch venv, and the built-in `minibrain-rs` Rust runtime; CPU only):
 - The file loads in llama.cpp (source build, commit 2fff9e6) and in llama-cpp-python 0.3.38. With f32 weights, f32 KV cache and flash attention off, logits match PyTorch to 6e-5 absolute (3e-6 relative) on a trained nano model and to 4e-4 absolute (4e-5 relative) on a random-init one with enlarged weights, including Korean text and a 300-token sequence (longer than `block_size` 128; the PyTorch reference then uses an extended RoPE table). With llama.cpp's defaults (f16 KV cache, flash attention) the difference is up to about 4e-3 relative; f16 weights are similar, q8_0 weights up to about 2e-2 relative on the trained nano; other models can reach about 3e-2, and small-width models store many tensors as f16 instead of q8_0 (the exporter says so).
+- The zero-dependency Rust runtime (`rust/`, `minibrain-rs`, ~700 KB release binary) loads MiniBrain's `f32`/`f16`/`q8_0`/`q4_0` GGUFs directly on CPU (~10 MB peak RSS, ~268 tok/s on `nano` `q8_0`) and matches PyTorch logits (`< 2e-4` in f32, exact greedy token parity, exact `gpt2` tokenizer parity; see `tests/test_rust_inference.py`).
 - Greedy decoding gives identical token ids to PyTorch: 100 tokens for f32 and f16 and for q8_0 on this particular model and these three prompts (q8_0 can split at a near-tie on other models or prompts), and 220 tokens for f32, on the trained nano model. The 220-token run goes past `block_size`; there the PyTorch reference is a single forward over absolute positions with an extended RoPE table, which is what llama.cpp does. It is NOT the project's own `generate`, which slides a window and recomputes: that often diverges from llama.cpp once past `block_size` (some prompts did not diverge within 120 tokens; independent measurement: first differing absolute positions 67 and 71 for block_size 64, 63/66/60 for 48, 33/34/70 for 32).
 - llama.cpp's `llama` architecture rotates consecutive pairs of head values, ModernGPT rotates halves: the exporter permutes the q/k rows accordingly (without it, logits are wrong by O(1); there is a test for that).
 - Tokenizer: with `--pretok gpt2` llama.cpp's token ids equal `ByteBPETokenizer.encode` on 44 paragraphs and 400 random strings with unusual unicode/whitespace.
 
 Limitations, stated plainly:
 - Tokenizer mismatch for existing models: models trained before `--pretok gpt2` exist use the legacy chunker (a word keeps its punctuation and trailing spaces), which llama.cpp cannot express. They load, but llama.cpp splits text differently from training (only 2 of 44 README paragraphs tokenized identically, about 40% more tokens), so output quality suffers. The exporter warns (`--strict-tokenizer` refuses). Retrain with `--pretok gpt2`.
-- Q4: K-quants need every weight row to be a multiple of 256. Nano (width 192) is not, so `Q4_K_M` falls back to mostly `Q5_0` (about 1.6 MB for a 2 M-parameter, 2048-token-vocab model). `Q4_0` is about 1.4 MB, but not pure: the tied embedding is stored as `Q8_0` (tensor types F32:9, Q8_0:1, Q4_0:28). Width 256 does not fix it either (FFN width 704), only widths like 768 do. Measured with `llama-quantize` on random-init models of the same shapes.
+- Q4: built-in `--quant q4_0` encodes every 2-D tensor whose row length is a multiple of 32 directly as ggml `Q4_0` (~1.2 MB for `nano` v2048, falling back to `f16` if a row length is not a multiple of 32). K-quants (`Q4_K_M` etc.) need every weight row to be a multiple of 256, so `llama-quantize` on `nano` (width 192) falls back to mostly `Q5_0` (~1.6 MB) and its `Q4_0` keeps the tied embedding as `Q8_0` (~1.4 MB). Width 256 does not fix K-quants either (FFN width 704); only widths like 768 do.
 - Not verified here: loading in PocketPal AI / llama.rn, any phone (ARM) run, memory use on a 3-4 GB device, GPU backends. Context length: llama.cpp rounds the context up to a multiple of 256 (`GGML_PAD` in `llama-context.cpp`), so a nano model trained with `block_size` 128 can never be limited to 128 from an app. Anything past `block_size` (up to at least 256 tokens) is generated with extrapolated RoPE, which the model was not trained for, and quality degrades there; llama.cpp has no sliding-window recompute like `generate`, and an app's context shift (dropping old tokens and re-positioning the cache) is not what the model saw in training either. Keep conversations short. The exporter prints a NOTE about this.
 - No chat template is written. An app may inject its own template, which can differ from the plain ChatML text used by `sft_torch`.
 - Character classes (letter/number) in the `gpt2` splitter follow the running Python's `unicodedata`; another Python version can disagree with llama.cpp only for recently added characters. Older MiniBrain code silently ignores the `pretok` key in `bpe.json`/checkpoints (it would tokenize with the legacy chunker), so use this version to load such files.

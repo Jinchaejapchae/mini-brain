@@ -110,7 +110,7 @@ def test_untied_embeddings_write_output_tensor(tmp_path):
     assert not np.array_equal(ts["output.weight"][2], ts["token_embd.weight"][2])
 
 
-@pytest.mark.parametrize("quant,tol", [("f16", 2e-3), ("q8_0", 2e-2)])
+@pytest.mark.parametrize("quant,tol", [("f16", 2e-3), ("q8_0", 2e-2), ("q4_0", 0.16)])
 def test_quantized_weights_roundtrip(tmp_path, quant, tol):
     tok = _tok()
     cfg = _cfg(tok)
@@ -119,20 +119,23 @@ def test_quantized_weights_roundtrip(tmp_path, quant, tol):
     kv, ts = ge.read_back(out)
     assert kv["general.file_type"] == ge.FTYPE[quant]
     assert all(t[1] == ge.GGML_F32 for n, t in ts.items() if n.endswith("norm.weight"))  # 1-D stays f32
-    want = ge.GGML_F16 if quant == "f16" else ge.GGML_Q8_0
+    want = {"f16": ge.GGML_F16, "q8_0": ge.GGML_Q8_0, "q4_0": ge.GGML_Q4_0}[quant]
     assert ts["blk.0.ffn_up.weight"][1] == want
     w = m.state_dict()["blocks.0.mlp.w_up.weight"].numpy()
     got = ts["blk.0.ffn_up.weight"][2]
     assert np.abs(got - w).max() <= tol * np.abs(w).max()
 
 
-def test_q8_0_falls_back_to_f16_when_row_not_multiple_of_32(tmp_path):
+@pytest.mark.parametrize("quant", ["q8_0", "q4_0"])
+def test_block_quant_falls_back_to_f16_when_row_not_multiple_of_32(tmp_path, quant):
     tok = _tok()
     cfg = _cfg(tok, n_embd=48, n_head=4, n_kv_head=2)  # 48 % 32 != 0
     m = _model(cfg)
-    _, rep = _export(tmp_path, cfg, tok, m, "q8_0")
+    out, rep = _export(tmp_path, cfg, tok, m, quant)
     assert rep["tensor_types"]["blk.0.attn_q.weight"] == "f16"
-    assert any("not a multiple of 32" in w for w in rep["warnings"])
+    assert len(rep["warnings"]) == 1
+    assert "not a multiple of 32" in rep["warnings"][0] and quant in rep["warnings"][0]
+    assert ge.read_back(out)[0]["general.file_type"] == ge.FTYPE["f16"]
 
 
 def test_q8_0_block_format():
@@ -144,6 +147,27 @@ def test_q8_0_block_format():
     assert np.abs(back - w).max() <= np.abs(w).max() / 127 * 0.51 + 1e-3
     d = np.frombuffer(raw[:2], dtype="<f2")[0]
     assert float(d) == pytest.approx(np.abs(w[0, :32]).max() / 127, rel=1e-3)
+
+
+def test_q4_0_block_format_and_zero_block():
+    rng = np.random.default_rng(1)
+    w = rng.normal(size=(3, 64)).astype(np.float32)
+    w[2, :32] = 0.0  # zero block must stay exact zero without NaN/Inf
+    raw = ge.quantize_q4_0(w)
+    assert len(raw) == 3 * 2 * 18
+    back = ge.dequantize_q4_0(raw, w.size).reshape(w.shape)
+    assert np.all(back[2, :32] == 0.0)
+    assert np.isfinite(back).all()
+    for blk_idx in range(4):
+        row, col = divmod(blk_idx, 2)
+        orig_blk = w[row, col * 32 : (col + 1) * 32]
+        got_blk = back[row, col * 32 : (col + 1) * 32]
+        max_idx = int(np.argmax(np.abs(orig_blk)))
+        expected_d = float(orig_blk[max_idx] / -8.0)
+        d = float(np.frombuffer(raw[blk_idx * 18 : blk_idx * 18 + 2], dtype="<f2")[0])
+        assert d == pytest.approx(expected_d, rel=2e-3, abs=1e-4)
+        # Every element within ~0.55 quantization step (and dominant extreme exact up to f16 scale rounding)
+        assert np.abs(got_blk - orig_blk).max() <= abs(expected_d) * 1.05 + 1e-3
 
 
 # ------------------------------------------------------------------------------------------ refusals
@@ -187,6 +211,10 @@ def test_cli_exports_checkpoint(tmp_path, capsys):
     assert ge.main(["--load", str(ck), "--out", str(tmp_path / "o.gguf"), "--quant", "f16"]) == 0
     out = capsys.readouterr().out
     assert "GGUF_OUT=" in out and (tmp_path / "o.gguf").stat().st_size > 0
+    assert ge.main(["--load", str(ck), "--out", str(tmp_path / "q4.gguf"), "--quant", "q4_0"]) == 0
+    q4_out = capsys.readouterr().out
+    assert "GGUF_OUT=" in q4_out and "'q4_0'" in q4_out
+    assert (tmp_path / "q4.gguf").stat().st_size < (tmp_path / "o.gguf").stat().st_size
     assert ge.main(["--load", str(tmp_path / "missing.pt"), "--out", str(tmp_path / "p.gguf")]) == 1
 
 
