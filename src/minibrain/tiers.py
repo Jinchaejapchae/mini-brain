@@ -101,6 +101,13 @@ class TierProfile:
     budget: TierBudget
     note: str = ""
     resources: dict[str, Any] = field(default_factory=dict, compare=False)
+    # LR schedule shape (pretraining): fraction of the run spent warming up, and the floor of the cosine decay as a fraction of
+    # `lr`. Defaults are the schedule every tier used before these fields existed; only `low` overrides them (see _LOW).
+    warmup_ratio: float = 0.1
+    min_lr_ratio: float = 0.1
+    # Optional step-count-dependent recipe: anchors (steps, lr, warmup_ratio, min_lr_ratio) with strictly increasing steps. A run of N
+    # steps uses the anchors interpolated linearly in log(N), clamped at both ends (see `recipe_for_steps`). Empty = the fixed fields above.
+    recipe_by_steps: tuple[tuple[int, float, float, float], ...] = ()
 
     @property
     def block_size(self) -> int:
@@ -122,6 +129,10 @@ class TierProfile:
 #   nano  v2048  2.0 M params  train ~460-540 MB RSS @ b8, ~5-7k tok/s, decode ~350 tok/s, Q4 ~1.1 MB
 #   small v8192 26.4 M params  b8 est ~2.4 GB (b2 measured 0.87-0.93 GB), decode ~44 tok/s on 1 core, Q4 ~14 MB
 #   base  v16384 88 M params  b16 est ~8 GB VRAM (fp16 activations), decode 12 tok/s on 1 core, Q4 ~47 MB
+# low recipe: lr 2e-3 with a long warmup (40%) and a 30% LR floor. The old lr 3e-3 / warmup 10% / floor 10% was unstable on a 2M model
+# (one of three seeds regularly lagged by up to 0.09 val BPB); on a fixed Korean-wiki validation set the new recipe is ~0.2 BPB
+# lower at 300-600 steps. A single fixed recipe is WORSE than the old one at 2400 steps (still under-trained: wants the higher lr),
+# so `recipe_by_steps` moves from the short recipe to exactly the old one by 1800 steps (no gain beyond that) (journal: quality/journal.md).
 # low = nano: the only preset that trains on ONE core in well under 1 GB (small needs 780+ MB for batch 1 alone, 612 tok/s)
 # and it leaves the phone budget (3-4 GB RAM, ~2 GB app limit, Q4 well under 150 MB) almost untouched, so skills (LoRA/data)
 # can be added without leaving the tier. mid = small (8-16 GB RAM, 4+ cores / Apple M). high = base (16 GB+ GPU).
@@ -130,11 +141,14 @@ _LOW = TierProfile(
     min_device="1 CPU core, 2 GB RAM (train < 1 GB; phone: 3-4 GB RAM, ~2 GB app limit)",
     min_ram_gb=0.0, min_cpus=1, min_vram_gb=0.0, apple_ok=True,
     preset="nano", vocab_size=2048, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
-    optim="adamw", amp="none", lr=3e-3, batch_size=8, grad_accum=1, steps=300, time_budget=0.0,
+    optim="adamw", amp="none", lr=2e-3, batch_size=8, grad_accum=1, steps=300, time_budget=0.0,
     eval_every=100, eval_batch_size=4, max_val_tokens=8192,
     sft_steps=60, sft_batch_size=4, grpo_steps=6, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
     budget=TierBudget(max_params=2_100_000, max_train_ram_mb=580, max_q4_mb=1.2, max_gflops_per_token=0.0049, max_kv_cache_kb=420),
     note="Fixed 2M-parameter model; fits any phone. Skills are added as data or merged LoRA.",
+    warmup_ratio=0.4, min_lr_ratio=0.3,
+    # short runs want a gentle lr and a long warmup; from 1800 steps on the recipe IS the old one (3e-3 / 0.1 / 0.1): no measured gain there
+    recipe_by_steps=((600, 2e-3, 0.4, 0.3), (1200, 2.5e-3, 0.2, 0.2), (1800, 3e-3, 0.1, 0.1)),
 )
 _MID = TierProfile(
     name="mid", rank=1, title="Mid", audience="Laptop or desktop: 8-16 GB RAM, 4+ cores or an Apple M chip",
@@ -186,6 +200,23 @@ def _is_num(v: Any, *, positive: bool = False) -> bool:
     return v > 0 if positive else v >= 0
 
 
+def recipe_for_steps(profile: TierProfile, steps: int) -> tuple[float, float, float]:
+    """(lr, warmup_ratio, min_lr_ratio) for a run of `steps` optimizer steps: the profile's `recipe_by_steps` anchors interpolated
+    linearly in log(steps), clamped to the first/last anchor; a profile without anchors returns its fixed fields."""
+    pts = profile.recipe_by_steps
+    if not pts:
+        return profile.lr, profile.warmup_ratio, profile.min_lr_ratio
+    if steps <= pts[0][0]:
+        return pts[0][1:]
+    if steps >= pts[-1][0]:
+        return pts[-1][1:]
+    for (s0, *v0), (s1, *v1) in zip(pts, pts[1:]):
+        if s0 <= steps <= s1:
+            t = math.log(steps / s0) / math.log(s1 / s0)
+            return (v0[0] * (v1[0] / v0[0]) ** t, v0[1] + (v1[1] - v0[1]) * t, v0[2] + (v1[2] - v0[2]) * t)
+    return pts[-1][1:]  # pragma: no cover
+
+
 def validate_profile(p: TierProfile) -> TierProfile:
     """Return `p` with a lower-cased name, or raise ValueError/TypeError for an unusable profile (strict types: no bool/str/nan)."""
     if not isinstance(p, TierProfile):
@@ -212,6 +243,23 @@ def validate_profile(p: TierProfile) -> TierProfile:
             raise bad(f"{field_name} must be a finite number >= 0, got {getattr(p, field_name)!r}")
     if not _is_num(p.lr, positive=True):
         raise bad(f"lr must be a finite number > 0, got {p.lr!r}")
+    if not (_is_num(p.warmup_ratio) and p.warmup_ratio < 1.0):
+        raise bad(f"warmup_ratio must be a finite number in [0, 1), got {p.warmup_ratio!r}")
+    if not (_is_num(p.min_lr_ratio) and p.min_lr_ratio <= 1.0):
+        raise bad(f"min_lr_ratio must be a finite number in [0, 1], got {p.min_lr_ratio!r}")
+    if not isinstance(p.recipe_by_steps, tuple):
+        raise bad("recipe_by_steps must be a tuple of (steps, lr, warmup_ratio, min_lr_ratio)")
+    prev = 0
+    for anchor in p.recipe_by_steps:
+        if not (isinstance(anchor, tuple) and len(anchor) == 4 and _is_int(anchor[0], prev + 1) and _is_num(anchor[1], positive=True)
+                and _is_num(anchor[2]) and anchor[2] < 1.0 and _is_num(anchor[3]) and anchor[3] <= 1.0):
+            raise bad(f"bad recipe_by_steps anchor {anchor!r}: need (steps strictly increasing, lr > 0, warmup in [0,1), min_lr in [0,1])")
+        prev = anchor[0]
+    if p.recipe_by_steps and (p.lr, p.warmup_ratio, p.min_lr_ratio) != tuple(p.recipe_by_steps[0][1:]):
+        # the fixed fields are the first anchor's values; if they differ (e.g. a plugin did replace(low, lr=...)) the anchors would
+        # silently override what the plugin asked for
+        raise bad("lr / warmup_ratio / min_lr_ratio differ from the first recipe_by_steps anchor, which would override them: "
+                  "set recipe_by_steps=() (fixed recipe) or change the anchors too")
     for field_name in ("apple_ok", "kv_cache"):
         if not isinstance(getattr(p, field_name), bool):
             raise bad(f"{field_name} must be a bool, got {getattr(p, field_name)!r}")
@@ -709,7 +757,7 @@ PRETRAIN_MAPPING = {
     "preset": "preset", "vocab_size": "vocab_size", "attn": "attn", "mlp": "mlp", "norm": "norm", "pos": "pos",
     "optim": "optim", "amp": "amp", "lr": "lr", "batch_size": "batch_size", "grad_accum": "grad_accum", "steps": "steps",
     "time_budget": "time_budget", "eval_every": "eval_every", "eval_batch_size": "eval_batch_size",
-    "max_val_tokens": "max_val_tokens",
+    "max_val_tokens": "max_val_tokens", "warmup_ratio": "warmup_ratio", "min_lr_ratio": "min_lr_ratio",
 }
 SFT_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "sft_steps", "batch_size": "sft_batch_size", "amp": "amp"}
 GRPO_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "grpo_steps", "group_size": "grpo_group_size",

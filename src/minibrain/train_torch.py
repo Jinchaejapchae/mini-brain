@@ -835,6 +835,8 @@ def run_training_torch(
     skip_disk_check: bool = False,
     kv_cache: bool = False,
     tier_profile: Any = None,
+    warmup_ratio: float = 0.1,
+    min_lr_ratio: float = 0.1,
 ) -> dict[str, Any]:
     validate_dropout(dropout)
     torch.manual_seed(seed)
@@ -1120,11 +1122,11 @@ def run_training_torch(
                 elapsed_now = sched_elapsed()
                 if steps_run_session > 0 and elapsed_now >= time_budget:
                     break
-                lr_t = cosine_lr_progress(elapsed_now / time_budget, lr)
+                lr_t = cosine_lr_progress(elapsed_now / time_budget, lr, min_lr_ratio, warmup_ratio)
             else:
                 if step_idx >= steps:
                     break
-                lr_t = cosine_lr(step_idx, max(1, steps), lr)
+                lr_t = cosine_lr(step_idx, max(1, steps), lr, min_lr_ratio, warmup_ratio)
 
             step_t0 = _clock()
             perf_step0 = _perf()
@@ -1395,6 +1397,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Model dropout in [0,1). Omitted: keep the checkpoint's on --load (0.0 for a fresh run); explicit value (incl. 0.0) overrides",
     )
     parser.add_argument("--weight-decay", type=float, default=0.01, help="Optimizer weight decay")
+    parser.add_argument("--warmup-ratio", type=float, default=0.1, help="Fraction of the run spent on LR warmup, in [0,1). Default 0.1 (a --tier sets its own)")
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1, help="Floor of the cosine LR decay as a fraction of --lr, in [0,1]. Default 0.1 (a --tier sets its own)")
     parser.add_argument(
         "--eval-batch-size",
         type=int,
@@ -1452,6 +1456,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.dropout is not None and not (0.0 <= args.dropout < 1.0):
         parser.error(f"--dropout must satisfy 0 <= dropout < 1 (got {args.dropout})")
     tiers.apply_tier(args, parser, argv, tiers.PRETRAIN_MAPPING)  # no --tier: nothing changes
+    if args.tier_profile is not None and args.tier_profile.recipe_by_steps and args.time_budget <= 0:
+        # a step-count dependent recipe: fill lr / warmup / floor from the number of steps unless the user set them. (With
+        # --time-budget the step count is unknown, so the profile's fixed short-run values stay.)
+        given = tiers.explicit_dests(parser, argv)
+        for dest, value in zip(("lr", "warmup_ratio", "min_lr_ratio"), tiers.recipe_for_steps(args.tier_profile, args.steps)):
+            if dest not in given:
+                setattr(args, dest, value)
+    if not (0.0 <= args.warmup_ratio < 1.0):
+        parser.error(f"--warmup-ratio must satisfy 0 <= ratio < 1 (got {args.warmup_ratio})")
+    if not (0.0 <= args.min_lr_ratio <= 1.0):
+        parser.error(f"--min-lr-ratio must satisfy 0 <= ratio <= 1 (got {args.min_lr_ratio})")
+    if args.tier_profile is not None:  # TIER_DEFAULTS (printed earlier) shows the profile's fixed values; this is what the run really uses
+        steps_txt = "time-budget: short-run recipe" if args.time_budget > 0 else f"steps={args.steps}"
+        print(f"TIER_RECIPE={args.tier_profile.name} {steps_txt} lr={args.lr:g} warmup_ratio={args.warmup_ratio:g} min_lr_ratio={args.min_lr_ratio:g}", flush=True)
+    if args.resume:
+        print(
+            f"NOTE: --resume does not restore lr/warmup/min-lr (not stored in the checkpoint): this run uses lr={args.lr:g} "
+            f"warmup_ratio={args.warmup_ratio:g} min_lr_ratio={args.min_lr_ratio:g}; pass the original run's values to continue the same schedule "
+            "/ [안내] --resume 은 lr/warmup/min-lr 을 복원하지 않습니다(체크포인트에 없음). 같은 스케줄로 이어가려면 처음 값을 다시 지정하세요.",
+            flush=True,
+        )
     try:
         return _main_run(args)
     except mem_plan.MemoryPlanError as err:
@@ -1512,6 +1537,8 @@ def _main_run(args: Any) -> int:
         skip_disk_check=args.skip_disk_check,
         kv_cache=args.kv_cache_on,
         tier_profile=args.tier_profile,
+        warmup_ratio=args.warmup_ratio,
+        min_lr_ratio=args.min_lr_ratio,
     )
 
     cfg: ModelConfig = res["config"]
