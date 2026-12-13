@@ -105,8 +105,36 @@ def _encode_tensor_torch(t: torch.Tensor, quant: str) -> tuple[int, bytes]:
         for scale_bits, row_q in zip(d_i16, q_rows):
             out.extend(struct.pack("<h32b", scale_bits, *row_q))
         return 8, bytes(out)
+    if quant == "q4_0" and a.shape[-1] % 32 == 0:
+        flat = a.reshape(-1, 32)
+        idx = flat.abs().argmax(dim=1)
+        max_v = flat[torch.arange(flat.shape[0]), idx]
+        d = max_v / -8.0
+        inv = torch.where(d != 0, 1.0 / torch.where(d != 0, d, 1.0), 0.0)
+        q = torch.clamp(torch.floor(flat * inv[:, None] + 8.5), 0, 15).to(torch.uint8)
+        qs = (q[:, :16] | (q[:, 16:] << 4)).tolist()
+        d_i16 = d.to(torch.float16).view(torch.int16).tolist()
+        out = bytearray()
+        for scale_bits, row_qs in zip(d_i16, qs):
+            out.extend(struct.pack("<h16B", scale_bits, *row_qs))
+        return 2, bytes(out)
     vals_i16 = a.to(torch.float16).view(torch.int16).reshape(-1).tolist()
     return 1, struct.pack(f"<{len(vals_i16)}h", *vals_i16)
+
+
+def _dequantize_q4_0_torch(t: torch.Tensor) -> torch.Tensor:
+    """Apply the exact Q4_0 quantize -> dequantize roundtrip on a 2-D tensor (for exact Rust parity checks)."""
+    a = t.detach().to("cpu", dtype=torch.float32).contiguous()
+    if a.ndim == 1 or a.shape[-1] % 32 != 0:
+        return a
+    flat = a.reshape(-1, 32)
+    idx = flat.abs().argmax(dim=1)
+    max_v = flat[torch.arange(flat.shape[0]), idx]
+    d = max_v / -8.0
+    inv = torch.where(d != 0, 1.0 / torch.where(d != 0, d, 1.0), 0.0)
+    q = torch.clamp(torch.floor(flat * inv[:, None] + 8.5), 0, 15).to(torch.int32)
+    d_f16 = d.to(torch.float16).to(torch.float32)[:, None]
+    return ((q - 8).to(torch.float32) * d_f16).reshape(a.shape)
 
 
 def _export_torch_gguf(
@@ -392,20 +420,68 @@ def test_rust_low_tier_nano_smoke(tmp_path: Path, rust_bin: Path) -> None:
     assert "DECODE_TOK_PER_SEC=" in run.stderr
 
 
-def test_rust_official_gguf_export_parity(tmp_path: Path, rust_bin: Path) -> None:
+def test_rust_q4_0_exact_dequant_parity_and_nano_size(tmp_path: Path, rust_bin: Path) -> None:
+    tok, cfg, model = _make_tok_and_model(seed=9)
+    gguf_path = tmp_path / "model_q4_0.gguf"
+    _export_torch_gguf(cfg, tok, model, gguf_path, quant="q4_0")
+
+    # Build a PyTorch model holding the exact dequantized Q4_0 weights: Rust Q4_0 must match it within < 2e-4
+    deq_model = ModernGPT(cfg).eval()
+    with torch.no_grad():
+        src_sd = model.state_dict()
+        deq_sd = {k: _dequantize_q4_0_torch(v) for k, v in src_sd.items()}
+        deq_model.load_state_dict(deq_sd)
+
+    prompt = "Hello, world! 안녕하세요 Q4_0"
+    ids = tok.encode(prompt, add_bos=True)
+    with torch.no_grad():
+        ref = deq_model(torch.tensor([ids]))[0][0, -1].tolist()
+    rs = _run_rust_json(rust_bin, "run", "--model", str(gguf_path), "--prompt", prompt, "--threads", "2", "--dump-logits-json")
+    assert rs["ids"] == ids
+    max_diff = max(abs(a - b) for a, b in zip(rs["last_logits"], ref))
+    assert max_diff < 2e-4, f"q4_0 Rust vs dequantized PyTorch max_diff={max_diff}"
+    assert rs["argmax"] == max(range(len(ref)), key=lambda i: ref[i])
+
+    # Low-tier nano (vocab 2048, ~2.02M params) exported as pure Q4_0 must fit under 1.3 MB
+    nano_tok = ByteBPETokenizer.train(CORPUS, vocab_size=512, min_freq=2, pretok="gpt2")
+    nano_cfg = build_config("nano", vocab_size=2048)
+    torch.manual_seed(13)
+    nano_model = ModernGPT(nano_cfg).eval()
+    nano_q4 = tmp_path / "nano_q4_0.gguf"
+    _export_torch_gguf(nano_cfg, nano_tok, nano_model, nano_q4, quant="q4_0")
+    assert nano_q4.stat().st_size < 1_300_000
+    insp = subprocess.run([str(rust_bin), "inspect", "--model", str(nano_q4)], capture_output=True, text=True, check=True)
+    assert "q4_0:" in insp.stdout
+
+
+@pytest.mark.parametrize("quant", ["f16", "q8_0", "q4_0"])
+def test_rust_official_gguf_export_parity(tmp_path: Path, rust_bin: Path, quant: str) -> None:
     pytest.importorskip("numpy", reason="numpy is required by minibrain.gguf_export")
     from minibrain.gguf_export import build_gguf
 
     tok, cfg, model = _make_tok_and_model(seed=5, block_size=96)
-    out = tmp_path / "official.gguf"
-    build_gguf(cfg, tok, model.state_dict(), out, quant="f16")
+    out = tmp_path / f"official_{quant}.gguf"
+    rep = build_gguf(cfg, tok, model.state_dict(), out, quant=quant)
+    assert rep["warnings"] == []
 
     prompt = "안녕하세요 MiniBrain"
     ids = tok.encode(prompt, add_bos=True)
-    with torch.no_grad():
-        ref = model(torch.tensor([ids]))[0][0, -1].tolist()
     rs = _run_rust_json(rust_bin, "run", "--model", str(out), "--prompt", prompt, "--dump-logits-json")
     assert rs["ids"] == ids
-    max_diff = max(abs(a - b) for a, b in zip(rs["last_logits"], ref))
-    assert max_diff < 0.1
-    assert rs["argmax"] == max(range(len(ref)), key=lambda i: ref[i])
+
+    if quant == "q4_0":
+        deq_model = ModernGPT(cfg).eval()
+        with torch.no_grad():
+            deq_model.load_state_dict({k: _dequantize_q4_0_torch(v) for k, v in model.state_dict().items()})
+            ref = deq_model(torch.tensor([ids]))[0][0, -1].tolist()
+        max_diff = max(abs(a - b) for a, b in zip(rs["last_logits"], ref))
+        assert max_diff < 2e-4
+        assert rs["argmax"] == max(range(len(ref)), key=lambda i: ref[i])
+    else:
+        with torch.no_grad():
+            ref = model(torch.tensor([ids]))[0][0, -1].tolist()
+        max_diff = max(abs(a - b) for a, b in zip(rs["last_logits"], ref))
+        tol = 0.1 if quant == "f16" else 1.0
+        assert max_diff < tol
+        if quant == "f16":
+            assert rs["argmax"] == max(range(len(ref)), key=lambda i: ref[i])

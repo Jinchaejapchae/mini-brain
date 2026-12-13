@@ -54,8 +54,9 @@ training for almost all multi-word text (see README). A tokenizer trained with `
 unchanged) is split by the GPT-2 regex and matches llama.cpp. The exporter warns for legacy tokenizers
 (``--strict-tokenizer`` turns the warning into a refusal).
 
-Quantization: ``f32``, ``f16`` (default) and ``q8_0`` (block of 32: f16 scale + 32 int8; needs row length % 32 == 0,
-other tensors fall back to f16). 1-D norm weights are always f32. Q4_K and friends are NOT written here: run
+Quantization: ``f32``, ``f16`` (default), ``q8_0`` (block of 32: f16 scale + 32 int8) and ``q4_0`` (block of 32: f16
+scale + 16 packed nibble bytes, ggml split-half layout). Both ``q8_0`` and ``q4_0`` need row length % 32 == 0, and
+other 2-D tensors fall back to f16. 1-D norm weights are always f32. Q4_K and friends are NOT written here: run
 llama.cpp's ``llama-quantize`` on the f16/f32 file (K-quants need row length % 256).
 """
 
@@ -84,13 +85,13 @@ RMS_EPS = 1e-6  # model_torch.RMSNorm default (ModelConfig has no eps field)
 # gguf value types
 T_UINT32, T_INT32, T_FLOAT32, T_BOOL, T_STRING, T_ARRAY = 4, 5, 6, 7, 8, 9
 # ggml tensor types
-GGML_F32, GGML_F16, GGML_Q8_0 = 0, 1, 8
+GGML_F32, GGML_F16, GGML_Q4_0, GGML_Q8_0 = 0, 1, 2, 8
 # llama_ftype for general.file_type
-FTYPE = {"f32": 0, "f16": 1, "q8_0": 7}
+FTYPE = {"f32": 0, "f16": 1, "q4_0": 2, "q8_0": 7}
 # tokenizer.ggml.token_type
 TOK_NORMAL, TOK_CONTROL, TOK_UNUSED = 1, 3, 5
 
-QUANTS = ("f16", "f32", "q8_0")
+QUANTS = ("f16", "f32", "q8_0", "q4_0")
 BOS_TEXT = "<|endoftext|>"  # a name llama.cpp recognises as end-of-generation (any other text makes it warn at every load)
 
 
@@ -213,6 +214,31 @@ def dequantize_q8_0(raw: bytes, n_elems: int) -> np.ndarray:
     return (blk["q"].astype(np.float32) * blk["d"].astype(np.float32)[:, None]).reshape(-1)
 
 
+def quantize_q4_0(w: np.ndarray) -> bytes:
+    """ggml Q4_0: per block of 32 values an f16 scale d = signed_max / -8 and 16 packed nibble bytes (split-half layout,
+    row-major, row length % 32 == 0). Matches llama.cpp's ``quantize_row_q4_0_ref``."""
+    flat = np.ascontiguousarray(w, dtype=np.float32).reshape(-1, 32)
+    idx = np.argmax(np.abs(flat), axis=1)
+    max_v = flat[np.arange(flat.shape[0]), idx]
+    d = (max_v / -8.0).astype(np.float32)
+    inv = np.where(d != 0, 1.0 / np.where(d != 0, d, 1.0), 0.0).astype(np.float32)
+    q = np.clip(np.floor(flat * inv[:, None] + 8.5), 0, 15).astype(np.uint8)
+    qs = (q[:, :16] | (q[:, 16:] << 4)).astype(np.uint8)
+    out = np.empty(flat.shape[0], dtype=np.dtype([("d", "<f2"), ("qs", "u1", (16,))]))
+    out["d"] = d.astype(np.float16)
+    out["qs"] = qs
+    return out.tobytes()
+
+
+def dequantize_q4_0(raw: bytes, n_elems: int) -> np.ndarray:
+    blk = np.frombuffer(raw, dtype=np.dtype([("d", "<f2"), ("qs", "u1", (16,))]), count=n_elems // 32)
+    d = blk["d"].astype(np.float32)[:, None]
+    qs = blk["qs"]
+    lo = ((qs & 0x0F).astype(np.int32) - 8).astype(np.float32) * d
+    hi = ((qs >> 4).astype(np.int32) - 8).astype(np.float32) * d
+    return np.concatenate([lo, hi], axis=1).reshape(-1)
+
+
 def _encode_tensor(arr: np.ndarray, quant: str) -> tuple[int, bytes, str]:
     """(ggml type, bytes, effective quant name). 1-D tensors are always f32."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
@@ -220,6 +246,8 @@ def _encode_tensor(arr: np.ndarray, quant: str) -> tuple[int, bytes, str]:
         return GGML_F32, a.tobytes(), "f32"
     if quant == "q8_0" and a.shape[-1] % 32 == 0:
         return GGML_Q8_0, quantize_q8_0(a), "q8_0"
+    if quant == "q4_0" and a.shape[-1] % 32 == 0:
+        return GGML_Q4_0, quantize_q4_0(a), "q4_0"
     return GGML_F16, a.astype("<f2").tobytes(), "f16"
 
 
@@ -360,17 +388,17 @@ def build_gguf(
     fallback: list[str] = []
     for tname, arr in plan:
         gtype, raw, eff = _encode_tensor(arr, quant)
-        if quant == "q8_0" and arr.ndim == 2 and eff != "q8_0":
+        if quant in ("q8_0", "q4_0") and arr.ndim == 2 and eff != quant:
             fallback.append(tname)
         types_used[tname] = eff
         tensors.append((tname, tuple(arr.shape), gtype, raw))
     if fallback:
         warnings.append(
-            f"q8_0 requested but {len(fallback)} tensors (e.g. {fallback[0]}, row length not a multiple of 32) are stored as f16; "
+            f"{quant} requested but {len(fallback)} tensors (e.g. {fallback[0]}, row length not a multiple of 32) are stored as f16; "
             f"general.file_type is recorded as MOSTLY_F16"
         )
     present = set(types_used.values()) - {"f32"} or {"f32"}
-    file_type = FTYPE[quant] if present == {quant} or quant == "f32" else FTYPE["f16"]  # honest label for a q8_0 request with f16 fallbacks
+    file_type = FTYPE[quant] if present == {quant} or quant == "f32" else FTYPE["f16"]  # honest label for a q8_0/q4_0 request with f16 fallbacks
     kvs: list[bytes] = [
         kv_str("general.architecture", "llama"),
         kv_str("general.name", name),
@@ -430,7 +458,7 @@ _FIXED = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<B"
 
 def read_back(path: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], int, np.ndarray]]]:
     """Parse a GGUF this module (or llama.cpp) wrote: (kv dict, {tensor name: (numpy shape, ggml type, float32 values)}).
-    Understands F32/F16/Q8_0 only; independent of the writer code path above (a read-only parser for tests)."""
+    Understands F32/F16/Q8_0/Q4_0 only; independent of the writer code path above (a read-only parser for tests)."""
     buf = Path(path).read_bytes()
     pos = 0
 
@@ -485,6 +513,8 @@ def read_back(path: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ..
             arr = np.frombuffer(buf, dtype="<f2", count=n, offset=start).astype(np.float32)
         elif gtype == GGML_Q8_0:
             arr = dequantize_q8_0(buf[start : start + n // 32 * 34], n)
+        elif gtype == GGML_Q4_0:
+            arr = dequantize_q4_0(buf[start : start + n // 32 * 18], n)
         else:
             raise ValueError(f"tensor {name}: unsupported ggml type {gtype}")
         out[name] = (shape, gtype, arr.reshape(shape))
@@ -498,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--load", required=True, type=Path, help="checkpoint .pt (weights_only) / 체크포인트")
     p.add_argument("--out", required=True, type=Path, help="output .gguf / 출력 파일")
-    p.add_argument("--quant", choices=QUANTS, default="f16", help="weight type (default f16); Q4 via llama-quantize afterwards")
+    p.add_argument("--quant", choices=QUANTS, default="f16", help="weight type (default f16; f32, q8_0, q4_0 built in; K-quants via llama-quantize)")
     p.add_argument("--pre", default="gpt-2", help='tokenizer.ggml.pre written to the file (default "gpt-2")')
     p.add_argument("--name", default="minibrain", help="general.name")
     p.add_argument("--force", action="store_true", help="replace --out if it already exists (never allowed to be the --load file)")
