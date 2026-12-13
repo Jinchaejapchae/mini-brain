@@ -88,6 +88,7 @@ def _commit(repo: Path, files: dict[str, str], msg: str = "c") -> None:
         (f"path {HOME_LINUX}", "home-path"),
         (f"path {HOME_MAC}", "home-path"),
         (f"path {HOME_WIN}", "home-path"),
+        ("contact someone" + "@" + "github.com", "email"),
     ],
 )
 def test_scan_text_detects(text, kind):
@@ -101,6 +102,7 @@ def test_scan_text_detects(text, kind):
         "someone@mail.example.com",
         "someone@build.example.org",
         "Co-Authored-By: Claude <noreply@anthropic.com>",
+        "GitHub <noreply@github.com>",
         "12345+someone@users.noreply.github.com",
         "~/mini-brain/.venv/bin/python and /home/you/x and /Users/you/x",
         "ghp_[A-Za-z0-9]{20,} is a regex, not a token",

@@ -56,8 +56,8 @@ HOME_PATH_RES = [
     re.compile(r"(?<![\w.~-])(/root)(?=/)"),  # root's home
 ]
 
-# Generic placeholders are not personal data.
-ALLOW_EMAILS = {"test@example.com", "noreply@anthropic.com"}
+# Generic placeholders and platform system noreply addresses are not personal data.
+ALLOW_EMAILS = {"test@example.com", "noreply@anthropic.com", "noreply@github.com"}
 ALLOW_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "users.noreply.github.com")  # and their subdomains
 ALLOW_EMAIL_SUFFIXES = (".invalid", ".test", ".localhost", ".example")
 ALLOW_HOME_NAMES = {"you", "yourname", "username", "name"}  # obvious placeholders only; a real-looking name is a finding
