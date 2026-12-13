@@ -496,9 +496,5 @@ fn apply_rope_interleaved(
 
 #[inline]
 fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        sum += x * y;
-    }
-    sum
+    crate::quant::dot_f32_slice(a, b)
 }
