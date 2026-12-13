@@ -43,7 +43,7 @@ SAFETY = 1.25
 # checkpoint save, whole-process VmHWM minus the RSS at the moment `plan_batch` runs, plus the weights (that is what the pre-flight
 # must cover). 39 (config, fp32/bf16) points, 2-10 repeats each, from three measurement sessions on 1 and 4 threads,
 # small and base, vocab 1024..16384, micro-batch 1..16, eval batch 2..48. The constants below keep the estimate above the largest
-# repeat of every point: ratio 1.13-1.42, 1.7-1.8 only for the unrealistic eval batch 48 (min 1.13, on base b3 e16 fp32 and a few bf16 points; the sessions differ by up to ~8% on
+# repeat of every point: ratio 1.13-1.45, 1.7-1.8 only for the unrealistic eval batch 48 (min 1.13, on base b3 e16 fp32 and a few bf16 points; the sessions differ by up to ~8% on
 # the same config, so unseen configs may sit about 9% closer to the estimate than the fitted ones, still above 1.0), the tests pin >= 1.10;
 # tests/test_cpu_tiers.py pins the table; journal has the data). The legacy constants (kept for micro/nano, the low tier)
 # underestimated these runs by 1-21% (up to 0.79x) because a first step alone does not show the memory the allocator keeps after later steps.

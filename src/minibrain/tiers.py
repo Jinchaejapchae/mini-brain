@@ -112,6 +112,13 @@ class TierProfile:
     # (AMX / AVX512-BF16 + a short matmul check); without it a 49 M-token run takes 17 h+ in fp32 and phones/ARM boards must
     # stay below. `--tier <name>` by hand always works.
     needs_fast_bf16_cpu: bool = False
+    # LR schedule shape (pretraining): fraction of the run spent warming up, and the floor of the cosine decay as a fraction of
+    # `lr`. Defaults are the schedule every tier used before these fields existed; only `low` overrides them (see _LOW).
+    warmup_ratio: float = 0.1
+    min_lr_ratio: float = 0.1
+    # Optional step-count-dependent recipe: anchors (steps, lr, warmup_ratio, min_lr_ratio) with strictly increasing steps. A run of N
+    # steps uses the anchors interpolated linearly in log(N), clamped at both ends (see `recipe_for_steps`). Empty = the fixed fields above.
+    recipe_by_steps: tuple[tuple[int, float, float, float], ...] = ()
 
     @property
     def block_size(self) -> int:
@@ -136,6 +143,10 @@ class TierProfile:
 # CPU-only update (mid/high no longer need a GPU; measured on a 4-core AMX CPU, torch 2.15, adamw, 2 repeats; journal in the PR text):
 #   small b8 4 cores: fp32 2400 tok/s, bf16 autocast 4700-5300 tok/s, whole-CLI RSS 1.8 GB (bf16) / 2.1 GB (fp32); base b4 4 cores bf16 1500-1850 tok/s, RSS 4.2 GB
 #   (fp32 base b4 ~700 tok/s); muon costs -55..-67% tok/s on CPU, so high uses adamw.
+# low recipe: lr 2e-3 with a long warmup (40%) and a 30% LR floor. The old lr 3e-3 / warmup 10% / floor 10% was unstable on a 2M model
+# (one of three seeds regularly lagged by up to 0.09 val BPB); on a fixed Korean-wiki validation set the new recipe is ~0.2 BPB
+# lower at 300-600 steps. A single fixed recipe is WORSE than the old one at 2400 steps (still under-trained: wants the higher lr),
+# so `recipe_by_steps` moves from the short recipe to exactly the old one by 1800 steps (no gain beyond that) (journal: quality/journal.md).
 # low = nano: the only preset that trains on ONE core in well under 1 GB (small needs 780+ MB for batch 1 alone, 612 tok/s)
 # and it leaves the phone budget (3-4 GB RAM, ~2 GB app limit, Q4 well under 150 MB) almost untouched, so skills (LoRA/data)
 # can be added without leaving the tier. mid = small (4+ GB RAM, 4+ cores / Apple M). high = base (8+ GB RAM, 4+ cores; CPU-only since the CPU update above).
@@ -144,11 +155,14 @@ _LOW = TierProfile(
     min_device="1 CPU core, 2 GB RAM (train < 1 GB; phone: 3-4 GB RAM, ~2 GB app limit)",
     min_ram_gb=0.0, min_cpus=1, min_vram_gb=0.0, apple_ok=True,
     preset="nano", vocab_size=2048, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
-    optim="adamw", amp="none", lr=3e-3, batch_size=8, grad_accum=1, steps=300, time_budget=0.0,
+    optim="adamw", amp="none", lr=2e-3, batch_size=8, grad_accum=1, steps=300, time_budget=0.0,
     eval_every=100, eval_batch_size=4, max_val_tokens=8192,
     sft_steps=60, sft_batch_size=4, grpo_steps=6, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
     budget=TierBudget(max_params=2_100_000, max_train_ram_mb=580, max_q4_mb=1.2, max_gflops_per_token=0.0049, max_kv_cache_kb=420),
     note="Fixed 2M-parameter model; fits any phone. Skills are added as data or merged LoRA.",
+    warmup_ratio=0.4, min_lr_ratio=0.3,
+    # short runs want a gentle lr and a long warmup; from 1800 steps on the recipe IS the old one (3e-3 / 0.1 / 0.1): no measured gain there
+    recipe_by_steps=((600, 2e-3, 0.4, 0.3), (1200, 2.5e-3, 0.2, 0.2), (1800, 3e-3, 0.1, 0.1)),
 )
 _MID = TierProfile(
     name="mid", rank=1, title="Mid", audience="Laptop or desktop, no GPU needed: 8-16 GB RAM, 4+ cores or an Apple M chip",
@@ -158,7 +172,7 @@ _MID = TierProfile(
     optim="adamw", amp="auto", lr=1e-3, batch_size=8, grad_accum=2, steps=1000, time_budget=0.0,
     eval_every=200, eval_batch_size=16, max_val_tokens=32768,
     sft_steps=100, sft_batch_size=8, grpo_steps=10, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
-    # budget 2600->2800 MB: steady-state recalibration (mem_plan large fit, incl. the independent verifier points): estimate (fp32, b8, eval 16, +220 MB torch) is ~2650 MB, whole-CLI RSS measured 1.77 GB (bf16) .. 2.10 GB (fp32), i.e. the budget has >= 33% headroom over the measured worst case
+    # budget 2600->2900 MB: steady-state recalibration (mem_plan large fit, incl. the independent verifier points): estimate (fp32, b8, eval 16, +220 MB torch) is ~2650 MB, whole-CLI RSS measured 1.77 GB (bf16) .. 2.10 GB (fp32), i.e. the budget has >= 33% headroom over the measured worst case
     budget=TierBudget(max_params=27_500_000, max_train_ram_mb=2900, max_q4_mb=15.5, max_gflops_per_token=0.063, max_kv_cache_kb=2250),
     note="Default size profile only: no trained weights or premium data in the core.",
 )
@@ -166,12 +180,12 @@ _HIGH = TierProfile(
     name="high", rank=2, title="High", audience="Desktop or laptop CPU, no GPU needed: 13+ GB RAM, 4+ cores (a GPU, e.g. Colab, only makes it faster)",
     min_device="12.5 GiB RAM for auto (train ~5 GB RSS; `--tier high` by hand works from ~8 GiB), 4 CPU cores (AMX/AVX512-BF16 recommended: bf16 is ~2x faster); no GPU. A CUDA GPU with 14 GiB+ also counts without the core minimum",
     # auto gate 12.5 GiB keeps 12 GB phones (~11 GiB visible) on mid; a 12 GB laptop also stays mid in auto (user may relax; manual --tier high always works)
-    min_ram_gb=12.5, min_cpus=4, min_vram_gb=0.0, apple_ok=False, gpu_bypass_vram_gb=14.0, gpu_bypass_ram_gb=7.0, gpu_small_vram_gb=8.0, needs_fast_bf16_cpu=True,
+    min_ram_gb=12.5, min_cpus=4, min_vram_gb=0.0, apple_ok=False, gpu_bypass_vram_gb=14.0, gpu_bypass_ram_gb=7.0, gpu_small_vram_gb=7.5, needs_fast_bf16_cpu=True,
     preset="base", vocab_size=16384, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
     optim="adamw", amp="auto", lr=6e-4, batch_size=4, grad_accum=8, steps=3000, time_budget=0.0,
     eval_every=250, eval_batch_size=8, max_val_tokens=32768,
     sft_steps=200, sft_batch_size=16, grpo_steps=20, grpo_group_size=8, grpo_max_new_tokens=64, kv_cache=True,
-    # budget 8900->6400 MB: high is CPU-only now (b4 x accum 8, eval 8, adamw): estimate ~6070 MB (fp32), whole-CLI RSS measured 4.15-4.19 GB (bf16) / 4.87 GB (fp32): >= 31% headroom (was a 16 GB VRAM profile)
+    # budget 8900->6650 MB: high is CPU-only now (b4 x accum 8, eval 8, adamw): estimate ~6070 MB (fp32), whole-CLI RSS measured 4.15-4.19 GB (bf16) / 4.87 GB (fp32): >= 31% headroom (was a 16 GB VRAM profile)
     budget=TierBudget(max_params=92_500_000, max_train_ram_mb=6650, max_q4_mb=52.0, max_gflops_per_token=0.215, max_kv_cache_kb=13500),
     note="Default size profile only: no trained weights or premium data in the core.",
 )
@@ -203,6 +217,23 @@ def _is_num(v: Any, *, positive: bool = False) -> bool:
     return v > 0 if positive else v >= 0
 
 
+def recipe_for_steps(profile: TierProfile, steps: int) -> tuple[float, float, float]:
+    """(lr, warmup_ratio, min_lr_ratio) for a run of `steps` optimizer steps: the profile's `recipe_by_steps` anchors interpolated
+    linearly in log(steps), clamped to the first/last anchor; a profile without anchors returns its fixed fields."""
+    pts = profile.recipe_by_steps
+    if not pts:
+        return profile.lr, profile.warmup_ratio, profile.min_lr_ratio
+    if steps <= pts[0][0]:
+        return pts[0][1:]
+    if steps >= pts[-1][0]:
+        return pts[-1][1:]
+    for (s0, *v0), (s1, *v1) in zip(pts, pts[1:]):
+        if s0 <= steps <= s1:
+            t = math.log(steps / s0) / math.log(s1 / s0)
+            return (v0[0] * (v1[0] / v0[0]) ** t, v0[1] + (v1[1] - v0[1]) * t, v0[2] + (v1[2] - v0[2]) * t)
+    return pts[-1][1:]  # pragma: no cover
+
+
 def validate_profile(p: TierProfile) -> TierProfile:
     """Return `p` with a lower-cased name, or raise ValueError/TypeError for an unusable profile (strict types: no bool/str/nan)."""
     if not isinstance(p, TierProfile):
@@ -229,6 +260,23 @@ def validate_profile(p: TierProfile) -> TierProfile:
             raise bad(f"{field_name} must be a finite number >= 0, got {getattr(p, field_name)!r}")
     if not _is_num(p.lr, positive=True):
         raise bad(f"lr must be a finite number > 0, got {p.lr!r}")
+    if not (_is_num(p.warmup_ratio) and p.warmup_ratio < 1.0):
+        raise bad(f"warmup_ratio must be a finite number in [0, 1), got {p.warmup_ratio!r}")
+    if not (_is_num(p.min_lr_ratio) and p.min_lr_ratio <= 1.0):
+        raise bad(f"min_lr_ratio must be a finite number in [0, 1], got {p.min_lr_ratio!r}")
+    if not isinstance(p.recipe_by_steps, tuple):
+        raise bad("recipe_by_steps must be a tuple of (steps, lr, warmup_ratio, min_lr_ratio)")
+    prev = 0
+    for anchor in p.recipe_by_steps:
+        if not (isinstance(anchor, tuple) and len(anchor) == 4 and _is_int(anchor[0], prev + 1) and _is_num(anchor[1], positive=True)
+                and _is_num(anchor[2]) and anchor[2] < 1.0 and _is_num(anchor[3]) and anchor[3] <= 1.0):
+            raise bad(f"bad recipe_by_steps anchor {anchor!r}: need (steps strictly increasing, lr > 0, warmup in [0,1), min_lr in [0,1])")
+        prev = anchor[0]
+    if p.recipe_by_steps and (p.lr, p.warmup_ratio, p.min_lr_ratio) != tuple(p.recipe_by_steps[0][1:]):
+        # the fixed fields are the first anchor's values; if they differ (e.g. a plugin did replace(low, lr=...)) the anchors would
+        # silently override what the plugin asked for
+        raise bad("lr / warmup_ratio / min_lr_ratio differ from the first recipe_by_steps anchor, which would override them: "
+                  "set recipe_by_steps=() (fixed recipe) or change the anchors too")
     for field_name in ("apple_ok", "kv_cache", "needs_fast_bf16_cpu"):
         if not isinstance(getattr(p, field_name), bool):
             raise bad(f"{field_name} must be a bool, got {getattr(p, field_name)!r}")
@@ -397,8 +445,9 @@ def _gpu_bypass(profile: TierProfile, dev: DeviceInfo) -> bool:
 def _gpu_small_ok(profile: TierProfile, dev: DeviceInfo) -> bool:
     """A CUDA GPU with known VRAM >= gpu_small_vram_gb: the training runs on the GPU, not the CPU.
 
-    Basis for high's 8 GiB: batch 4 / eval 8 estimate is 4.4 GiB (bf16) or 5.7 GiB (fp32) plus the CUDA context (~0.5 GiB), so it
-    fits 8 GiB in either precision. 2/4/6 GiB cards would run out of memory (the pre-flight RAM check does not cover the GPU).
+    Basis for high's 7.5 GiB: batch 4 / eval 8 estimate is 4.4 GiB (bf16) or 5.7 GiB (fp32) plus the CUDA context (~0.5 GiB),
+    so it fits an 8 GB card (which reports ~7.7-7.9 GiB) in either precision; 2/4/6 GiB cards still fail the gate (the
+    pre-flight RAM check does not cover the GPU).
     """
     return profile.gpu_small_vram_gb > 0 and dev.accelerator == "cuda" and dev.vram_bytes is not None and dev.vram_bytes >= profile.gpu_small_vram_gb * GIB
 
@@ -757,7 +806,7 @@ PRETRAIN_MAPPING = {
     "preset": "preset", "vocab_size": "vocab_size", "attn": "attn", "mlp": "mlp", "norm": "norm", "pos": "pos",
     "optim": "optim", "amp": "amp", "lr": "lr", "batch_size": "batch_size", "grad_accum": "grad_accum", "steps": "steps",
     "time_budget": "time_budget", "eval_every": "eval_every", "eval_batch_size": "eval_batch_size",
-    "max_val_tokens": "max_val_tokens",
+    "max_val_tokens": "max_val_tokens", "warmup_ratio": "warmup_ratio", "min_lr_ratio": "min_lr_ratio",
 }
 SFT_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "sft_steps", "batch_size": "sft_batch_size", "amp": "amp"}
 GRPO_MAPPING = {"preset": "preset", "vocab_size": "vocab_size", "steps": "grpo_steps", "group_size": "grpo_group_size",

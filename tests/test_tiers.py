@@ -76,10 +76,12 @@ def test_auto_high_on_cpu_needs_fast_bf16(d, fast, expected, monkeypatch, capsys
 
 
 @pytest.mark.parametrize("vram,native,expected", [
-    (2.0, True, "mid"), (4.0, True, "mid"), (6.0, True, "mid"), (6.0, False, "mid"), (None, True, "mid"), (None, False, "mid"),
-    (8.0, True, "high"), (8.0, False, "high"), (13.9, True, "high"), (13.9, False, "high"), (15.0, False, "high"),
+    (2.0, True, "mid"), (4.0, True, "mid"), (6.0, True, "mid"), (6.0, False, "mid"), (7.4, True, "mid"), (7.4, False, "mid"),
+    (None, True, "mid"), (None, False, "mid"),
+    (7.5, True, "high"), (7.5, False, "high"), (7.8, False, "high"), (8.0, True, "high"), (8.0, False, "high"),
+    (13.9, True, "high"), (13.9, False, "high"), (15.0, False, "high"),
 ])
-def test_auto_cuda_small_gpu_needs_8gib_known(vram, native, expected, monkeypatch):
+def test_auto_cuda_small_gpu_needs_7_5_gib_known(vram, native, expected, monkeypatch):
     monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: native)
     assert tiers.resolve_tier("auto", dev=dev(16, 8, "cuda", vram), verbose=False).name == expected
 

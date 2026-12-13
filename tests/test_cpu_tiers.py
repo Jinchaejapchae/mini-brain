@@ -64,7 +64,8 @@ def test_estimate_large_models_cover_steady_state_measurements_with_bounded_slac
         cfg = build_config(preset, v)
         n = mem_plan.count_params_meta(cfg)
         est = mem_plan.estimate_bytes(cfg, n, b, eb, bf16=bf16) / 2**20
-        assert 1.10 * need <= est <= 1.85 * need, (preset, v, b, eb, bf16, need, round(est))
+        hi = 1.85 if eb >= 48 else 1.50
+        assert 1.10 * need <= est <= hi * need, (preset, v, b, eb, bf16, need, round(est))
 
 
 def test_estimate_small_models_keep_legacy_constants_even_with_a_huge_vocab():
