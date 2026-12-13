@@ -1,10 +1,14 @@
 //! CLI entrypoint for minibrain-rs: inspect, tokenize, and run MiniBrain GGUF models on CPU.
 
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use minibrain_rs::bpe_train::{
+    format_bpe_json, parse_bpe_json, train_bpe, BpeEncoder, FIRST_MERGE_ID,
+};
 use minibrain_rs::gguf::GgufFile;
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
@@ -16,6 +20,8 @@ fn print_usage() {
   minibrain-rs inspect --model <path>
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
+  minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
+  minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
 
 Options for run:
   --prompt <str>         Prompt string (encoded via GGUF tokenizer)
@@ -356,6 +362,145 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_bpe_train(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut vocab_size: usize = 512;
+    let mut min_freq: usize = 2;
+    let mut pretok = "legacy".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => {
+                input_path = Some(PathBuf::from(next_arg(args, &mut i, "--input")?))
+            }
+            "--out" | "-o" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "--vocab-size" => {
+                let v = next_arg(args, &mut i, "--vocab-size")?;
+                vocab_size = parse_usize(&v, "--vocab-size")?;
+            }
+            "--min-freq" => {
+                let v = next_arg(args, &mut i, "--min-freq")?;
+                min_freq = parse_usize(&v, "--min-freq")?;
+            }
+            "--pretok" => pretok = next_arg(args, &mut i, "--pretok")?,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for bpe-train: {other}")),
+        }
+        i += 1;
+    }
+
+    let in_p = input_path.ok_or_else(|| "--input <path> is required".to_string())?;
+    let out_p = out_path.ok_or_else(|| "--out <bpe.json> is required".to_string())?;
+    let text = fs::read_to_string(&in_p)
+        .map_err(|e| format!("failed reading input {}: {e}", in_p.display()))?;
+
+    let t0 = Instant::now();
+    let merges = train_bpe(&text, vocab_size, min_freq, &pretok)?;
+    let json = format_bpe_json(&merges, &pretok);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
+        }
+    }
+    fs::write(&out_p, json.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let actual_vocab = (FIRST_MERGE_ID as usize) + merges.len();
+    println!(
+        "MERGES={} VOCAB_SIZE={} PRETOK={} ELAPSED_MS={:.2}",
+        merges.len(),
+        actual_vocab,
+        pretok,
+        elapsed_ms
+    );
+    Ok(())
+}
+
+fn cmd_bpe_encode(args: &[String]) -> Result<(), String> {
+    let mut tok_path: Option<PathBuf> = None;
+    let mut input_path: Option<PathBuf> = None;
+    let mut docs_framed_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut add_bos = false;
+    let mut add_eos = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tokenizer" | "-t" => {
+                tok_path = Some(PathBuf::from(next_arg(args, &mut i, "--tokenizer")?))
+            }
+            "--input" | "-i" => {
+                input_path = Some(PathBuf::from(next_arg(args, &mut i, "--input")?))
+            }
+            "--docs-framed" => {
+                docs_framed_path = Some(PathBuf::from(next_arg(args, &mut i, "--docs-framed")?))
+            }
+            "--out" | "-o" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "--add-bos" => add_bos = true,
+            "--add-eos" => add_eos = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for bpe-encode: {other}")),
+        }
+        i += 1;
+    }
+
+    if input_path.is_some() && docs_framed_path.is_some() {
+        return Err("pass either --input or --docs-framed, not both".to_string());
+    }
+    let tok_p = tok_path.ok_or_else(|| "--tokenizer <bpe.json> is required".to_string())?;
+    let out_p = out_path.ok_or_else(|| "--out <tokens.bin> is required".to_string())?;
+
+    let tok_json = fs::read_to_string(&tok_p)
+        .map_err(|e| format!("failed reading tokenizer {}: {e}", tok_p.display()))?;
+    let (pretok, merges) = parse_bpe_json(&tok_json)?;
+    let mut enc = BpeEncoder::new(pretok, &merges)?;
+
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
+        }
+    }
+    let out_file = File::create(&out_p)
+        .map_err(|e| format!("failed creating output {}: {e}", out_p.display()))?;
+    let mut writer = BufWriter::with_capacity(1 << 20, out_file);
+
+    let (tokens, target_bytes) = if let Some(framed_p) = docs_framed_path {
+        let framed = fs::read(&framed_p)
+            .map_err(|e| format!("failed reading framed docs {}: {e}", framed_p.display()))?;
+        enc.encode_framed_docs(&framed, &mut writer)?
+    } else if let Some(in_p) = input_path {
+        let text = fs::read_to_string(&in_p)
+            .map_err(|e| format!("failed reading input {}: {e}", in_p.display()))?;
+        let mut first_token = None;
+        let (nt, mut nb) =
+            enc.encode_into_writer(&text, add_bos, add_eos, &mut writer, &mut first_token)?;
+        if let Some(ft) = first_token {
+            nb = nb.saturating_sub(enc.token_byte_len(ft));
+        }
+        (nt, nb)
+    } else {
+        return Err("either --input <path> or --docs-framed <path> is required".to_string());
+    };
+
+    writer
+        .flush()
+        .map_err(|e| format!("failed flushing output {}: {e}", out_p.display()))?;
+    println!("TOKENS={tokens} TARGET_BYTES={target_bytes}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -366,6 +511,8 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[2..]),
         "tokenize" => cmd_tokenize(&args[2..]),
         "run" => cmd_run(&args[2..]),
+        "bpe-train" => cmd_bpe_train(&args[2..]),
+        "bpe-encode" => cmd_bpe_encode(&args[2..]),
         "--help" | "-h" => {
             print_usage();
             Ok(())

@@ -607,3 +607,69 @@ fn cli_inspect_tokenize_run_and_error() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn cli_bpe_train_and_encode() {
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("minibrain_rs_bpe_test_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    let corpus_path = dir.join("corpus.txt");
+    let tok_path = dir.join("bpe.json");
+    let framed_path = dir.join("docs.framed");
+    let out_bin = dir.join("tokens.bin");
+
+    let corpus = "작은 모델이 손실을 줄인다. Tiny model lowers loss!\n".repeat(16);
+    fs::write(&corpus_path, &corpus).unwrap();
+
+    let train = Command::new(bin)
+        .args(["bpe-train", "--input"])
+        .arg(&corpus_path)
+        .args(["--vocab-size", "320", "--pretok", "gpt2", "--out"])
+        .arg(&tok_path)
+        .output()
+        .unwrap();
+    assert!(
+        train.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&train.stderr)
+    );
+    let train_out = String::from_utf8_lossy(&train.stdout);
+    assert!(train_out.contains("PRETOK=gpt2"));
+    assert!(train_out.contains("MERGES="));
+
+    let docs = ["작은 모델이", "Tiny model lowers loss!"];
+    let mut framed = Vec::new();
+    for d in docs {
+        framed.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        framed.extend_from_slice(d.as_bytes());
+    }
+    fs::write(&framed_path, &framed).unwrap();
+
+    let enc = Command::new(bin)
+        .args(["bpe-encode", "--tokenizer"])
+        .arg(&tok_path)
+        .arg("--docs-framed")
+        .arg(&framed_path)
+        .arg("--out")
+        .arg(&out_bin)
+        .output()
+        .unwrap();
+    assert!(
+        enc.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let enc_out = String::from_utf8_lossy(&enc.stdout);
+    assert!(enc_out.contains("TOKENS="));
+    assert!(enc_out.contains(&format!(
+        "TARGET_BYTES={}",
+        docs[0].len() + 1 + docs[1].len()
+    )));
+    let bin_bytes = fs::read(&out_bin).unwrap();
+    assert!(!bin_bytes.is_empty());
+    assert_eq!(bin_bytes.len() % 4, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
