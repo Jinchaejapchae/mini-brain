@@ -673,3 +673,165 @@ fn cli_bpe_train_and_encode() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_chat_interactive_piped() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let path = temp_gguf_path("chat_cli");
+    fs::write(&path, build_synthetic_llama_gguf(GgmlType::Q4_0, true)).unwrap();
+
+    let mut child = Command::new(bin)
+        .args(["chat", "--model"])
+        .arg(&path)
+        .args([
+            "--max-tokens",
+            "6",
+            "--temperature",
+            "0",
+            "--ignore-eos",
+            "--stats",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "abc").unwrap();
+        writeln!(stdin, "ab").unwrap();
+        writeln!(stdin, "/stats").unwrap();
+        writeln!(stdin, "/reset").unwrap();
+        writeln!(stdin, "/quit").unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(stderr.contains("MiniBrain chat ready:"), "stderr={stderr}");
+    assert!(stdout.contains("[session reset]"), "stdout={stdout}");
+    assert!(stdout.contains("DECODE_TOK_PER_SEC="), "stdout={stdout}");
+    // Second turn must reuse a non-zero cached prefix from turn 1.
+    let cached_vals: Vec<usize> = stderr
+        .lines()
+        .filter_map(|ln| {
+            ln.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("CACHED_PREFIX="))
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+        .collect();
+    assert_eq!(cached_vals.len(), 2, "stderr={stderr}");
+    assert_eq!(cached_vals[0], 0);
+    assert!(
+        cached_vals[1] > 0,
+        "expected KV-cache prefix reuse on turn 2, got {cached_vals:?}"
+    );
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn http_server_endpoints_and_sse_streaming() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use minibrain_rs::server::{serve, serve_with_listener, ServeConfig};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    // Non-loopback host must be refused without allow_remote
+    let bad_cfg = ServeConfig {
+        host: "0.0.0.0".to_string(),
+        port: 0,
+        threads: 1,
+        default_raw: false,
+        allow_remote: false,
+        seed: 42,
+    };
+    assert!(serve(&model, &tok, &bad_cfg).is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let model_bg = Arc::clone(&model);
+    let tok_bg = Arc::clone(&tok);
+
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let health = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+    assert!(health.contains("\"status\":\"ok\""), "{health}");
+
+    let models = send_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(models.starts_with("HTTP/1.1 200 OK"), "{models}");
+    assert!(models.contains("\"synthetic-test\""), "{models}");
+
+    let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
+    assert!(ui.contains("MiniBrain Rust Local Chat"), "{ui}");
+
+    let body_nonstream = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":5,"temperature":0,"stream":false}"#;
+    let req_nonstream = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body_nonstream.len(),
+        body_nonstream
+    );
+    let resp_ns = send_raw(&req_nonstream);
+    assert!(resp_ns.starts_with("HTTP/1.1 200 OK"), "{resp_ns}");
+    assert!(
+        resp_ns.contains("\"object\":\"chat.completion\""),
+        "{resp_ns}"
+    );
+    assert!(resp_ns.contains("\"minibrain_stats\":"), "{resp_ns}");
+
+    let body_stream = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":5,"temperature":0,"stream":true}"#;
+    let req_stream = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body_stream.len(),
+        body_stream
+    );
+    let resp_s = send_raw(&req_stream);
+    assert!(resp_s.starts_with("HTTP/1.1 200 OK"), "{resp_s}");
+    assert!(resp_s.contains("text/event-stream"), "{resp_s}");
+    assert!(resp_s.contains("chat.completion.chunk"), "{resp_s}");
+    assert!(resp_s.contains("data: [DONE]"), "{resp_s}");
+
+    let bad = send_raw(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n{bad}",
+    );
+    assert!(bad.starts_with("HTTP/1.1 400 Bad Request"), "{bad}");
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}

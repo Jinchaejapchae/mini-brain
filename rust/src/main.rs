@@ -1,7 +1,7 @@
 //! CLI entrypoint for minibrain-rs: inspect, tokenize, and run MiniBrain GGUF models on CPU.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,9 +9,15 @@ use std::time::Instant;
 use minibrain_rs::bpe_train::{
     format_bpe_json, parse_bpe_json, train_bpe, BpeEncoder, FIRST_MERGE_ID,
 };
+use minibrain_rs::chat::{
+    encode_messages_fit, generate_reply, resolve_system_prompt, ChatMessage, GenerateConfig,
+    InferenceSession,
+};
 use minibrain_rs::gguf::GgufFile;
 use minibrain_rs::model::LlamaModel;
+use minibrain_rs::quant::simd_backend_name;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
+use minibrain_rs::server::{serve, ServeConfig};
 use minibrain_rs::tokenizer::{Tokenizer, Utf8StreamDecoder};
 
 fn print_usage() {
@@ -20,23 +26,27 @@ fn print_usage() {
   minibrain-rs inspect --model <path>
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
+  minibrain-rs chat --model <path> [--system default|compact|TEXT] [--raw] [sampling options]
+  minibrain-rs serve --model <path> [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
   minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
 
-Options for run:
-  --prompt <str>         Prompt string (encoded via GGUF tokenizer)
-  --token-ids <csv>      Comma-separated token IDs (instead of --prompt)
-  --max-tokens <N>       Maximum new tokens to generate (default: 64, or 0 with --dump-logits-json)
-  --temperature <F>      Sampling temperature (0 = greedy, default: 0.8)
+Options for run / chat:
+  --prompt <str>         Prompt string (encoded via GGUF tokenizer, run only)
+  --token-ids <csv>      Comma-separated token IDs (instead of --prompt, run only)
+  --system <str>         System prompt preset ('default'|'compact') or text (chat only)
+  --raw                  Disable ChatML tags and continue raw text directly (chat/serve)
+  --max-tokens <N>       Maximum new tokens to generate (default: 64, chat: 128)
+  --temperature <F>      Sampling temperature (0 = greedy, default: 0.8, chat: 0.7)
   --top-k <K>            Top-k cutoff (0 = disabled, default: 40)
   --top-p <P>            Nucleus sampling cutoff (default: 0.95)
   --seed <S>             PRNG seed (default: 42)
   --threads <T>          Worker threads for matvec (default: available CPUs)
   --ctx <C>              Override context length
-  --no-bos               Do not prepend BOS token
+  --no-bos               Do not prepend BOS token (run only)
   --ignore-eos           Continue past EOS token
   --stats                Print timing and KV cache stats to stderr
-  --dump-logits-json     Output JSON with prompt ids, last_logits, argmax, generated_ids"
+  --dump-logits-json     Output JSON with prompt ids, last_logits, argmax, generated_ids (run only)"
     );
 }
 
@@ -113,6 +123,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         "KV_CACHE_KB={:.1}",
         (state.kv_cache_bytes() as f64) / 1024.0
     );
+    println!("SIMD={}", simd_backend_name());
     Ok(())
 }
 
@@ -348,7 +359,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             0.0
         };
         eprintln!(
-            "LOAD_MS={:.2} PREFILL_MS={:.2} PROMPT_TOKENS={} GENERATED_TOKENS={} DECODE_TOK_PER_SEC={:.2} KV_CACHE_KB={:.1} THREADS={}",
+            "LOAD_MS={:.2} PREFILL_MS={:.2} PROMPT_TOKENS={} GENERATED_TOKENS={} DECODE_TOK_PER_SEC={:.2} KV_CACHE_KB={:.1} THREADS={} SIMD={}",
             load_ms,
             prefill_ms,
             prompt_ids.len(),
@@ -356,6 +367,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             tok_s,
             (state.kv_cache_bytes() as f64) / 1024.0,
             threads,
+            simd_backend_name(),
         );
     }
 
@@ -501,6 +513,254 @@ fn cmd_bpe_encode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_chat(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut system_arg: Option<String> = None;
+    let mut raw_mode = false;
+    let mut max_tokens: usize = 128;
+    let mut temperature = 0.7_f32;
+    let mut top_k = 40_usize;
+    let mut top_p = 0.95_f32;
+    let mut seed = 42_u64;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut ctx_override: Option<usize> = None;
+    let mut ignore_eos = false;
+    let mut show_stats = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--system" => system_arg = Some(next_arg(args, &mut i, "--system")?),
+            "--raw" => raw_mode = true,
+            "--max-tokens" | "-n" => {
+                let v = next_arg(args, &mut i, "--max-tokens")?;
+                max_tokens = parse_usize(&v, "--max-tokens")?;
+            }
+            "--temperature" => {
+                let v = next_arg(args, &mut i, "--temperature")?;
+                temperature = parse_f32(&v, "--temperature")?;
+            }
+            "--top-k" => {
+                let v = next_arg(args, &mut i, "--top-k")?;
+                top_k = parse_usize(&v, "--top-k")?;
+            }
+            "--top-p" => {
+                let v = next_arg(args, &mut i, "--top-p")?;
+                top_p = parse_f32(&v, "--top-p")?;
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--ctx" => {
+                let v = next_arg(args, &mut i, "--ctx")?;
+                ctx_override = Some(parse_usize(&v, "--ctx")?);
+            }
+            "--ignore-eos" => ignore_eos = true,
+            "--stats" => show_stats = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for chat: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let system_prompt = match system_arg {
+        Some(s) => Some(resolve_system_prompt(&s)?),
+        None => None,
+    };
+
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, ctx_override)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+    let mut session = InferenceSession::new(&model, seed);
+
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    if let Some(ref sys) = system_prompt {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: sys.clone(),
+        });
+    }
+
+    eprintln!(
+        "MiniBrain chat ready: model={} ctx={} simd={} mode={} (commands: /reset, /stats, /quit)",
+        model.cfg.name,
+        model.cfg.context_length,
+        simd_backend_name(),
+        if raw_mode { "raw" } else { "chatml" }
+    );
+
+    let gcfg = GenerateConfig {
+        max_tokens,
+        sample: SampleConfig {
+            temperature,
+            top_k,
+            top_p,
+        },
+        threads,
+        raw_mode,
+        ignore_eos,
+    };
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout().lock();
+    let mut last_stats = String::new();
+    let mut line = String::new();
+
+    loop {
+        write!(stdout, "> ").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/reset" {
+            messages.clear();
+            if let Some(ref sys) = system_prompt {
+                messages.push(ChatMessage {
+                    role: "system".to_string(),
+                    content: sys.clone(),
+                });
+            }
+            session.reset_cache();
+            writeln!(stdout, "[session reset]").map_err(|e| e.to_string())?;
+            continue;
+        }
+        if trimmed == "/stats" {
+            if last_stats.is_empty() {
+                writeln!(stdout, "[no generation yet]").map_err(|e| e.to_string())?;
+            } else {
+                writeln!(stdout, "{last_stats}").map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: trimmed.to_string(),
+        });
+        let prompt_ids = encode_messages_fit(&tok, &messages, raw_mode, session.state.max_ctx);
+        let res = generate_reply(&model, &tok, &mut session, &prompt_ids, &gcfg, |chunk| {
+            write!(stdout, "{chunk}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())
+        })?;
+        writeln!(stdout).map_err(|e| e.to_string())?;
+
+        messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: res.text,
+        });
+        let tok_s = if res.decode_ms > 0.0 {
+            (res.generated_tokens as f64) / (res.decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        last_stats = format!(
+            "PROMPT_TOKENS={} CACHED_PREFIX={} GENERATED_TOKENS={} PREFILL_MS={:.2} DECODE_TOK_PER_SEC={:.2} SIMD={}",
+            res.prompt_tokens,
+            res.cached_prefix_tokens,
+            res.generated_tokens,
+            res.prefill_ms,
+            tok_s,
+            simd_backend_name(),
+        );
+        if show_stats {
+            eprintln!("{last_stats}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut ctx_override: Option<usize> = None;
+    let mut seed = 42_u64;
+    let mut default_raw = false;
+    let mut allow_remote = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--host" => host = next_arg(args, &mut i, "--host")?,
+            "--port" => {
+                let v = next_arg(args, &mut i, "--port")?;
+                port = v
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port for --port: {v:?}"))?;
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--ctx" => {
+                let v = next_arg(args, &mut i, "--ctx")?;
+                ctx_override = Some(parse_usize(&v, "--ctx")?);
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--raw" => default_raw = true,
+            "--allow-remote" => allow_remote = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for serve: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, ctx_override)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+
+    let cfg = ServeConfig {
+        host,
+        port,
+        threads,
+        default_raw,
+        allow_remote,
+        seed,
+    };
+    serve(&model, &tok, &cfg)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -511,6 +771,8 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[2..]),
         "tokenize" => cmd_tokenize(&args[2..]),
         "run" => cmd_run(&args[2..]),
+        "chat" => cmd_chat(&args[2..]),
+        "serve" => cmd_serve(&args[2..]),
         "bpe-train" => cmd_bpe_train(&args[2..]),
         "bpe-encode" => cmd_bpe_encode(&args[2..]),
         "--help" | "-h" => {
