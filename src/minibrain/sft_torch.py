@@ -32,6 +32,7 @@ from .posttrain_data import (
 from .safeio import CheckpointDiskError, exit_for_disk_error
 from .train_torch import (
     generate_samples_torch,
+    _uses_cpu_bf16_tier,
     resolve_amp_dtype,
     resolve_device,
     save_final_checkpoint,
@@ -293,7 +294,7 @@ def run_sft_torch(
     torch.manual_seed(seed)
     rng = random.Random(seed)
     device = resolve_device(device_str)
-    amp_dtype, use_scaler = resolve_amp_dtype(amp, device)
+    amp_dtype, use_scaler = resolve_amp_dtype(amp, device, tier=_uses_cpu_bf16_tier(tier_profile))
 
     train_recs, val_recs = load_sft_records(
         sft_data=sft_data,
@@ -348,6 +349,7 @@ def run_sft_torch(
             preset=None if load_path is not None else preset,
             stage="sft",
             skip=skip_memory_check,
+            bf16=amp_dtype == torch.bfloat16 and device.type == "cpu",
         )
         if plan.changed:
             print(plan.note, flush=True)

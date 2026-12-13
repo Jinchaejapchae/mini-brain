@@ -4,7 +4,9 @@ The estimate is deliberately simple and conservative. It was calibrated by measu
 (/proc/self/status VmHWM, reset after the model was built) for presets micro/nano/small/base, several vocab sizes
 and batch sizes on CPU (fp32, AdamW), and re-checked against whole-process peaks (peak minus the ~220 MB interpreter +
 torch import baseline): micro b16 162 MB, nano b8 243, small b4 991, small b16 2796, base b2 2335. With the 25% safety
-margin the estimate is above every one of those measurements (+3% .. +25%); the tests pin these points.
+margin the estimate is above every one of those measurements (+3% .. +25%); the tests pin these points. That is the calibration
+of the micro/nano models (the low tier). Models with n_embd >= 512 (small/base: mid and high tiers) use their own steady-state
+fit, see LARGE_EMBD below.
 
 Baseline: the estimate covers memory the run ADDS (weights, grads, optimizer state, activations, first-use workspace). The
 interpreter + torch import (~220 MB) is not in it because it is already resident when the check runs, hence already
@@ -35,6 +37,28 @@ EVAL_FIXED_BYTES = 20 * MB
 EVAL_LOGIT_K = 2.6
 EVAL_ACT_K = 12.0
 SAFETY = 1.25
+
+# Models with n_embd >= LARGE_EMBD (small/base presets: the mid and high tiers) use their own constants. They are fitted to the
+# STEADY STATE of real `train_torch` runs, not to a single step: 3 optimizer steps, an eval after step 2 and at the end, the final
+# checkpoint save, whole-process VmHWM minus the RSS at the moment `plan_batch` runs, plus the weights (that is what the pre-flight
+# must cover). 39 (config, fp32/bf16) points, 2-10 repeats each, from three measurement sessions on 1 and 4 threads,
+# small and base, vocab 1024..16384, micro-batch 1..16, eval batch 2..48. The constants below keep the estimate above the largest
+# repeat of every point: ratio 1.13-1.45, 1.7-1.8 only for the unrealistic eval batch 48 (min 1.13, on base b3 e16 fp32 and a few bf16 points; the sessions differ by up to ~8% on
+# the same config, so unseen configs may sit about 9% closer to the estimate than the fitted ones, still above 1.0), the tests pin >= 1.10;
+# tests/test_cpu_tiers.py pins the table; journal has the data). The legacy constants (kept for micro/nano, the low tier)
+# underestimated these runs by 1-21% (up to 0.79x) because a first step alone does not show the memory the allocator keeps after later steps.
+# bf16 autocast scales the activation term and the eval term separately (eval holds extra bf16/fp32 logits copies).
+LARGE_EMBD = 512  # n_embd >= 512: the small and base presets (nano is 192); decided by width, not parameter count, so nano + a huge vocab keeps the legacy constants
+FIXED_LARGE = 72.4 * MB
+STATE_EXTRA_LARGE = 1.45
+ACT_K_LARGE = 44.0
+LOGIT_K_LARGE = 8.13
+EVAL_FIXED_LARGE = 194.0 * MB
+EVAL_LOGIT_K_LARGE = 5.14
+EVAL_ACT_K_LARGE = 3.9
+SAFETY_LARGE = 1.0
+BF16_ACT_SCALE = 0.67
+BF16_EVAL_SCALE = 1.08
 
 EXIT_MEMORY = 12  # documented exit code: pre-flight says the run cannot fit in RAM (ENOMEM)
 
@@ -85,20 +109,36 @@ def estimate_bytes(
     seq_len: int | None = None,
     extra_param_copies: int = 0,
     state_floats_per_param: int = 3,
+    bf16: bool = False,
 ) -> int:
-    """Peak RAM for weights + `extra_param_copies` frozen copies + grads + optimizer state + activations (+ eval)."""
+    """Peak RAM for weights + `extra_param_copies` frozen copies + grads + optimizer state + activations (+ eval).
+
+    `bf16=True` (CPU bf16 autocast) scales the activation term; it only applies to the large-model constants (n_embd >= 512)."""
+    large = cfg.n_embd >= LARGE_EMBD
     t = int(seq_len or cfg.block_size)
     n_tok = max(1, int(batch)) * t
-    act = n_tok * 4 * (ACT_K * cfg.n_layer * cfg.n_embd + LOGIT_K * cfg.vocab_size)
-    train = FIXED_BYTES + state_floats_per_param * 4 * n_params + act
-    ev = 0.0
-    if eval_batch > 0:
-        n_e = int(eval_batch) * t
-        ev = EVAL_FIXED_BYTES + EVAL_LOGIT_K * n_e * cfg.vocab_size * 4 + EVAL_ACT_K * n_e * cfg.n_embd * 4
+    if large:
+        states = state_floats_per_param + STATE_EXTRA_LARGE
+        act = n_tok * 4 * (ACT_K_LARGE * cfg.n_layer * cfg.n_embd + LOGIT_K_LARGE * cfg.vocab_size) * (BF16_ACT_SCALE if bf16 else 1.0)
+        train = FIXED_LARGE + states * 4 * n_params + act
+        ev = 0.0
+        if eval_batch > 0:
+            n_e = int(eval_batch) * t
+            ev = EVAL_FIXED_LARGE + (EVAL_LOGIT_K_LARGE * n_e * cfg.vocab_size * 4 + EVAL_ACT_K_LARGE * n_e * cfg.n_embd * 4) * (BF16_EVAL_SCALE if bf16 else 1.0)
+        safety = SAFETY_LARGE
+    else:
+        states = state_floats_per_param
+        act = n_tok * 4 * (ACT_K * cfg.n_layer * cfg.n_embd + LOGIT_K * cfg.vocab_size)
+        train = FIXED_BYTES + states * 4 * n_params + act
+        ev = 0.0
+        if eval_batch > 0:
+            n_e = int(eval_batch) * t
+            ev = EVAL_FIXED_BYTES + EVAL_LOGIT_K * n_e * cfg.vocab_size * 4 + EVAL_ACT_K * n_e * cfg.n_embd * 4
+        safety = SAFETY
     # periodic/final evals run while grads + optimizer state are still alive, so they sit on top of those
-    peak = max(train, ev + state_floats_per_param * 4 * n_params if ev else 0.0)
+    peak = max(train, ev + states * 4 * n_params if ev else 0.0)
     weights = 4 * n_params * (1 + extra_param_copies)
-    return int((weights + peak) * SAFETY)
+    return int((weights + peak) * safety)
 
 
 def _divisors_desc(n: int) -> list[int]:
@@ -162,6 +202,7 @@ def plan_batch(
     skip: bool = False,
     avail_bytes: int | None = None,
     skip_flag: str = "--skip-memory-check",
+    bf16: bool = False,
 ) -> MemPlan:
     """Return the (possibly reduced) micro-batch plan, or raise MemoryPlanError when even batch 1 cannot fit.
 
@@ -173,7 +214,7 @@ def plan_batch(
     avail = avail_bytes if avail_bytes is not None else hw.available_ram_bytes()
 
     def est(b: int, eb: int) -> int:
-        return estimate_bytes(cfg, n_params, b, eb, seq_len, extra_param_copies, state_floats_per_param)
+        return estimate_bytes(cfg, n_params, b, eb, seq_len, extra_param_copies, state_floats_per_param, bf16)
 
     est0 = est(batch, eval_batch)
     if skip or avail is None:

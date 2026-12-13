@@ -101,6 +101,17 @@ class TierProfile:
     budget: TierBudget
     note: str = ""
     resources: dict[str, Any] = field(default_factory=dict, compare=False)
+    # > 0: a CUDA GPU with at least this much memory satisfies the core-count gate AND replaces the RAM minimum by
+    # `gpu_bypass_ram_gb` (the old 'GPU with 16 GB' rule: a 2-core Colab T4 is still a `high` machine)
+    gpu_bypass_vram_gb: float = 0.0
+    gpu_bypass_ram_gb: float = 0.0
+    # a CUDA GPU below `gpu_bypass_vram_gb` still trains on the GPU when it has at least this much VRAM (0 = rule off). VRAM unknown
+    # or smaller: the training would still run on that CUDA device, so the tier is not met (no fallback to the CPU gate).
+    gpu_small_vram_gb: float = 0.0
+    # True: on a machine without CUDA (CPU or Apple MPS) `auto` only picks this tier when the CPU really does fast bf16
+    # (AMX / AVX512-BF16 + a short matmul check); without it a 49 M-token run takes 17 h+ in fp32 and phones/ARM boards must
+    # stay below. `--tier <name>` by hand always works.
+    needs_fast_bf16_cpu: bool = False
     # LR schedule shape (pretraining): fraction of the run spent warming up, and the floor of the cosine decay as a fraction of
     # `lr`. Defaults are the schedule every tier used before these fields existed; only `low` overrides them (see _LOW).
     warmup_ratio: float = 0.1
@@ -128,14 +139,17 @@ class TierProfile:
 # Sizes come from MEASUREMENTS on a 1-core CPU (scripts/tier_report.py reproduces them; fp32 AdamW, batch as listed):
 #   nano  v2048  2.0 M params  train ~460-540 MB RSS @ b8, ~5-7k tok/s, decode ~350 tok/s, Q4 ~1.1 MB
 #   small v8192 26.4 M params  b8 est ~2.4 GB (b2 measured 0.87-0.93 GB), decode ~44 tok/s on 1 core, Q4 ~14 MB
-#   base  v16384 88 M params  b16 est ~8 GB VRAM (fp16 activations), decode 12 tok/s on 1 core, Q4 ~47 MB
+#   base  v16384 88 M params  b4 x accum 8 measured 4.2 GB (bf16) / 4.9 GB (fp32) total RSS of the whole CLI run on 4 cores, decode 12 tok/s on 1 core, Q4 ~47 MB
+# CPU-only update (mid/high no longer need a GPU; measured on a 4-core AMX CPU, torch 2.15, adamw, 2 repeats; journal in the PR text):
+#   small b8 4 cores: fp32 2400 tok/s, bf16 autocast 4700-5300 tok/s, whole-CLI RSS 1.8 GB (bf16) / 2.1 GB (fp32); base b4 4 cores bf16 1500-1850 tok/s, RSS 4.2 GB
+#   (fp32 base b4 ~700 tok/s); muon costs -55..-67% tok/s on CPU, so high uses adamw.
 # low recipe: lr 2e-3 with a long warmup (40%) and a 30% LR floor. The old lr 3e-3 / warmup 10% / floor 10% was unstable on a 2M model
 # (one of three seeds regularly lagged by up to 0.09 val BPB); on a fixed Korean-wiki validation set the new recipe is ~0.2 BPB
 # lower at 300-600 steps. A single fixed recipe is WORSE than the old one at 2400 steps (still under-trained: wants the higher lr),
 # so `recipe_by_steps` moves from the short recipe to exactly the old one by 1800 steps (no gain beyond that) (journal: quality/journal.md).
 # low = nano: the only preset that trains on ONE core in well under 1 GB (small needs 780+ MB for batch 1 alone, 612 tok/s)
 # and it leaves the phone budget (3-4 GB RAM, ~2 GB app limit, Q4 well under 150 MB) almost untouched, so skills (LoRA/data)
-# can be added without leaving the tier. mid = small (8-16 GB RAM, 4+ cores / Apple M). high = base (16 GB+ GPU).
+# can be added without leaving the tier. mid = small (4+ GB RAM, 4+ cores / Apple M). high = base (8+ GB RAM, 4+ cores; CPU-only since the CPU update above).
 _LOW = TierProfile(
     name="low", rank=0, title="Low", audience="No GPU, 2-4 GB RAM, 1-2 cores; runs on an old phone (3-4 GB RAM)",
     min_device="1 CPU core, 2 GB RAM (train < 1 GB; phone: 3-4 GB RAM, ~2 GB app limit)",
@@ -151,25 +165,28 @@ _LOW = TierProfile(
     recipe_by_steps=((600, 2e-3, 0.4, 0.3), (1200, 2.5e-3, 0.2, 0.2), (1800, 3e-3, 0.1, 0.1)),
 )
 _MID = TierProfile(
-    name="mid", rank=1, title="Mid", audience="Laptop or desktop: 8-16 GB RAM, 4+ cores or an Apple M chip",
-    min_device="8 GB RAM, 4 cores or Apple M (MPS)",
+    name="mid", rank=1, title="Mid", audience="Laptop or desktop, no GPU needed: 8-16 GB RAM, 4+ cores or an Apple M chip",
+    min_device="8 GB RAM (auto picks it from 7 GiB; `--tier mid` also runs on 4 GB, train ~2 GB), 4 cores or Apple M (MPS); no GPU",
     min_ram_gb=7.0, min_cpus=4, min_vram_gb=0.0, apple_ok=True,
     preset="small", vocab_size=8192, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
     optim="adamw", amp="auto", lr=1e-3, batch_size=8, grad_accum=2, steps=1000, time_budget=0.0,
     eval_every=200, eval_batch_size=16, max_val_tokens=32768,
     sft_steps=100, sft_batch_size=8, grpo_steps=10, grpo_group_size=4, grpo_max_new_tokens=48, kv_cache=True,
-    budget=TierBudget(max_params=27_500_000, max_train_ram_mb=2600, max_q4_mb=15.5, max_gflops_per_token=0.063, max_kv_cache_kb=2250),
+    # budget 2600->2900 MB: steady-state recalibration (mem_plan large fit, incl. the independent verifier points): estimate (fp32, b8, eval 16, +220 MB torch) is ~2650 MB, whole-CLI RSS measured 1.77 GB (bf16) .. 2.10 GB (fp32), i.e. the budget has >= 33% headroom over the measured worst case
+    budget=TierBudget(max_params=27_500_000, max_train_ram_mb=2900, max_q4_mb=15.5, max_gflops_per_token=0.063, max_kv_cache_kb=2250),
     note="Default size profile only: no trained weights or premium data in the core.",
 )
 _HIGH = TierProfile(
-    name="high", rank=2, title="High", audience="GPU with 16 GB+ memory (incl. Colab T4/L4/A100)",
-    min_device="CUDA GPU, 16 GB VRAM",
-    min_ram_gb=7.0, min_cpus=2, min_vram_gb=14.0, apple_ok=False,
+    name="high", rank=2, title="High", audience="Desktop or laptop CPU, no GPU needed: 13+ GB RAM, 4+ cores (a GPU, e.g. Colab, only makes it faster)",
+    min_device="12.5 GiB RAM for auto (train ~5 GB RSS; `--tier high` by hand works from ~8 GiB), 4 CPU cores (AMX/AVX512-BF16 recommended: bf16 is ~2x faster); no GPU. A CUDA GPU with 14 GiB+ also counts without the core minimum",
+    # auto gate 12.5 GiB keeps 12 GB phones (~11 GiB visible) on mid; a 12 GB laptop also stays mid in auto (user may relax; manual --tier high always works)
+    min_ram_gb=12.5, min_cpus=4, min_vram_gb=0.0, apple_ok=False, gpu_bypass_vram_gb=14.0, gpu_bypass_ram_gb=7.0, gpu_small_vram_gb=7.5, needs_fast_bf16_cpu=True,
     preset="base", vocab_size=16384, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
-    optim="muon", amp="auto", lr=6e-4, batch_size=16, grad_accum=4, steps=3000, time_budget=0.0,
-    eval_every=250, eval_batch_size=32, max_val_tokens=65536,
+    optim="adamw", amp="auto", lr=6e-4, batch_size=4, grad_accum=8, steps=3000, time_budget=0.0,
+    eval_every=250, eval_batch_size=8, max_val_tokens=32768,
     sft_steps=200, sft_batch_size=16, grpo_steps=20, grpo_group_size=8, grpo_max_new_tokens=64, kv_cache=True,
-    budget=TierBudget(max_params=92_500_000, max_train_ram_mb=8900, max_q4_mb=52.0, max_gflops_per_token=0.215, max_kv_cache_kb=13500),
+    # budget 8900->6650 MB: high is CPU-only now (b4 x accum 8, eval 8, adamw): estimate ~6070 MB (fp32), whole-CLI RSS measured 4.15-4.19 GB (bf16) / 4.87 GB (fp32): >= 31% headroom (was a 16 GB VRAM profile)
+    budget=TierBudget(max_params=92_500_000, max_train_ram_mb=6650, max_q4_mb=52.0, max_gflops_per_token=0.215, max_kv_cache_kb=13500),
     note="Default size profile only: no trained weights or premium data in the core.",
 )
 CORE_PROFILES: dict[str, TierProfile] = {p.name: p for p in (_LOW, _MID, _HIGH)}
@@ -238,7 +255,7 @@ def validate_profile(p: TierProfile) -> TierProfile:
     for field_name in ("rank", "min_cpus", "eval_every", "max_val_tokens"):
         if not _is_int(getattr(p, field_name), 0 if field_name != "rank" else -(10**6)):
             raise bad(f"{field_name} must be an int >= 0, got {getattr(p, field_name)!r}")
-    for field_name in ("min_ram_gb", "min_vram_gb", "time_budget"):
+    for field_name in ("min_ram_gb", "min_vram_gb", "time_budget", "gpu_bypass_vram_gb", "gpu_bypass_ram_gb", "gpu_small_vram_gb"):
         if not _is_num(getattr(p, field_name)):
             raise bad(f"{field_name} must be a finite number >= 0, got {getattr(p, field_name)!r}")
     if not _is_num(p.lr, positive=True):
@@ -260,7 +277,7 @@ def validate_profile(p: TierProfile) -> TierProfile:
         # silently override what the plugin asked for
         raise bad("lr / warmup_ratio / min_lr_ratio differ from the first recipe_by_steps anchor, which would override them: "
                   "set recipe_by_steps=() (fixed recipe) or change the anchors too")
-    for field_name in ("apple_ok", "kv_cache"):
+    for field_name in ("apple_ok", "kv_cache", "needs_fast_bf16_cpu"):
         if not isinstance(getattr(p, field_name), bool):
             raise bad(f"{field_name} must be a bool, got {getattr(p, field_name)!r}")
     for field_name in ("title", "audience", "min_device", "note"):
@@ -411,21 +428,53 @@ def probe_device() -> DeviceInfo:
     return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram, platform.machine())
 
 
+def _cpu_fast_bf16() -> bool:
+    """bf16 autocast is measurably faster on this machine's CPU (cached per process; any error means no)."""
+    try:
+        from .train_torch import cpu_bf16_native
+
+        return bool(cpu_bf16_native())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _gpu_bypass(profile: TierProfile, dev: DeviceInfo) -> bool:
+    return profile.gpu_bypass_vram_gb > 0 and dev.accelerator == "cuda" and dev.vram_bytes is not None and dev.vram_bytes >= profile.gpu_bypass_vram_gb * GIB
+
+
+def _gpu_small_ok(profile: TierProfile, dev: DeviceInfo) -> bool:
+    """A CUDA GPU with known VRAM >= gpu_small_vram_gb: the training runs on the GPU, not the CPU.
+
+    Basis for high's 7.5 GiB: batch 4 / eval 8 estimate is 4.4 GiB (bf16) or 5.7 GiB (fp32) plus the CUDA context (~0.5 GiB),
+    so it fits an 8 GB card (which reports ~7.7-7.9 GiB) in either precision; 2/4/6 GiB cards still fail the gate (the
+    pre-flight RAM check does not cover the GPU).
+    """
+    return profile.gpu_small_vram_gb > 0 and dev.accelerator == "cuda" and dev.vram_bytes is not None and dev.vram_bytes >= profile.gpu_small_vram_gb * GIB
+
+
 def unmet(profile: TierProfile, dev: DeviceInfo) -> list[str]:
     """Reasons `dev` does not meet `profile`'s hardware gate (empty list = fits)."""
     out: list[str] = []
-    if profile.min_ram_gb > 0:
+    min_ram = profile.gpu_bypass_ram_gb if (profile.gpu_bypass_ram_gb > 0 and _gpu_bypass(profile, dev)) else profile.min_ram_gb
+    if min_ram > 0:
         if dev.total_ram is None:
             out.append("RAM unknown")
-        elif dev.total_ram < profile.min_ram_gb * GIB:
-            out.append(f"RAM {dev.total_ram / GIB:.1f} GiB < {profile.min_ram_gb:g} GiB")
+        elif dev.total_ram < min_ram * GIB:
+            out.append(f"RAM {dev.total_ram / GIB:.1f} GiB < {min_ram:g} GiB")
     if profile.min_vram_gb > 0:
         if dev.accelerator != "cuda" or dev.vram_bytes is None:
             out.append("no CUDA GPU")
         elif dev.vram_bytes < profile.min_vram_gb * GIB:
             out.append(f"GPU {dev.vram_bytes / GIB:.1f} GiB < {profile.min_vram_gb:g} GiB")
-    elif dev.cpus < profile.min_cpus and not (profile.apple_ok and _is_apple_silicon(dev)):
+    elif dev.cpus < profile.min_cpus and not (profile.apple_ok and _is_apple_silicon(dev)) and not _gpu_bypass(profile, dev):
         out.append(f"{dev.cpus} CPU < {profile.min_cpus}")
+    if profile.gpu_small_vram_gb > 0 and dev.accelerator == "cuda" and not _gpu_bypass(profile, dev) and not _gpu_small_ok(profile, dev):
+        if dev.vram_bytes is None:
+            out.append("GPU memory unknown")
+        else:
+            out.append(f"GPU {dev.vram_bytes / GIB:.1f} GiB < {profile.gpu_small_vram_gb:g} GiB")
+    if not out and profile.needs_fast_bf16_cpu and not _gpu_small_ok(profile, dev) and not _gpu_bypass(profile, dev) and not _cpu_fast_bf16():
+        out.append("no fast bf16 on this CPU (needs AMX or AVX512-BF16)")  # checked last: the 0.35 s benchmark only runs when RAM/cores pass
     return out
 
 
