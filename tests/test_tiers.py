@@ -24,19 +24,74 @@ def dev(ram_gb, cpus, accel="cpu", vram_gb=0.0):
         (dev(3.5, 2), "low"),
         (dev(16, 2), "low"),  # lots of RAM but only 2 cores: not mid
         (dev(8, 4), "mid"),
-        (dev(16, 8, "mps"), "mid"),
+        (dev(11.9, 4), "mid"),  # high auto needs 12.5 GiB: a 12 GB phone/laptop shows ~11 and stays mid
+        (dev(12.6, 4), "high"),  # high is CPU-only: no GPU needed
+        (dev(11, 3), "low"),
+        (dev(6.5, 4), "low"),  # auto is conservative: mid from 7 GiB (explicit --tier mid also runs on ~4 GB)
+        (dev(5.5, 8), "low"),  # a 6 GB phone
+        (dev(16, 8, "mps"), "high"),
         (dev(8, 2, "mps"), "mid"),  # Apple M chip counts instead of 4 cores
         (dev(None, 8), "low"),  # unknown RAM -> the tier that always fits
         (dev(12, 4, "cuda", 15.0), "high"),  # T4 reports ~15 GiB
-        (dev(12, 4, "cuda", 8.0), "mid"),
+        (dev(12, 4, "cuda", 8.0), "mid"),  # small GPU, 12 GiB RAM: below high's 12.5 GiB auto gate
+        (dev(13, 4, "cuda", 8.0), "high"),
         (dev(12, 4, "cuda", None), "mid"),
+        (dev(12, 2, "cuda", 15.0), "high"),  # Colab T4 with 2 cores: the GPU rule skips the core minimum
+        (dev(7.2, 1, "cuda", 15.0), "high"),  # and the 7 GiB RAM minimum of the old GPU rule
+        (dev(6.5, 4, "cuda", 15.0), "low"),
+        (dev(12, 2, "cuda", 8.0), "low"),
     ],
 )
-def test_auto_picks_largest_fitting_tier(d, expected, capsys):
+def test_auto_picks_largest_fitting_tier(d, expected, capsys, monkeypatch):
+    monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: True)  # an AMX machine; the no-bf16 case has its own test below
     prof = tiers.resolve_tier("auto", dev=d)
     assert prof.name == expected
     out = capsys.readouterr().out
     assert out.startswith(f"TIER={expected} (auto:") and "CPU" in out
+
+
+@pytest.mark.parametrize(
+    "d,fast,expected",
+    [
+        (dev(15, 4), True, "high"),
+        (dev(15, 4), False, "mid"),  # 16 GB ARM board / phone without AMX or AVX512-BF16: stays mid
+        (dev(15, 8, "mps"), False, "mid"),  # Apple M: bf16 on MPS is not verified, auto stays on mid
+        (dev(12, 2, "cuda", 15.0), False, "high"),  # the CUDA >= 14 GiB path does not depend on CPU bf16
+        (dev(13, 4, "cuda", 8.0), False, "high"),  # CUDA without the bypass: the training runs on the GPU
+        (dev(15, 4), None, "mid"),  # the benchmark itself failing counts as no
+    ],
+)
+def test_auto_high_on_cpu_needs_fast_bf16(d, fast, expected, monkeypatch, capsys):
+    if fast is None:
+        def boom():
+            raise RuntimeError("probe failed")
+        from minibrain import train_torch
+
+        monkeypatch.setattr(train_torch, "cpu_bf16_native", boom)
+    else:
+        monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: fast)
+    assert tiers.resolve_tier("auto", dev=d).name == expected
+    if expected == "mid" and d.accelerator != "cuda":
+        assert "no fast bf16" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("vram,native,expected", [
+    (2.0, True, "mid"), (4.0, True, "mid"), (6.0, True, "mid"), (6.0, False, "mid"), (None, True, "mid"), (None, False, "mid"),
+    (8.0, True, "high"), (8.0, False, "high"), (13.9, True, "high"), (13.9, False, "high"), (15.0, False, "high"),
+])
+def test_auto_cuda_small_gpu_needs_8gib_known(vram, native, expected, monkeypatch):
+    monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: native)
+    assert tiers.resolve_tier("auto", dev=dev(16, 8, "cuda", vram), verbose=False).name == expected
+
+
+def test_bf16_probe_only_runs_when_ram_and_cores_pass(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: calls.append(1) or True)
+    tiers.resolve_tier("auto", dev=dev(8, 4), verbose=False)  # high fails on RAM: no benchmark
+    tiers.resolve_tier("auto", dev=dev(2, 1), verbose=False)
+    assert calls == []
+    tiers.resolve_tier("auto", dev=dev(15, 4), verbose=False)
+    assert calls == [1]
 
 
 def test_explicit_and_unknown_tier(capsys):
@@ -49,7 +104,7 @@ def test_explicit_and_unknown_tier(capsys):
 def test_auto_reason_names_what_was_missing(capsys):
     tiers.resolve_tier("auto", dev=dev(2, 1))
     out = capsys.readouterr().out
-    assert "high: RAM 2.0 GiB < 7 GiB; no CUDA GPU" in out and "mid: RAM 2.0 GiB < 7 GiB; 1 CPU < 4" in out
+    assert "high: RAM 2.0 GiB < 12.5 GiB; 1 CPU < 4" in out and "mid: RAM 2.0 GiB < 7 GiB; 1 CPU < 4" in out
 
 
 def _parse(module_main_parser_builder, argv, mapping):

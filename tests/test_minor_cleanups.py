@@ -183,11 +183,12 @@ def _dev(ram, cpus, accel, machine):
     return tiers.DeviceInfo(int(ram * GB), cpus, accel, None, machine)
 
 
-def test_intel_mac_with_metal_gpu_is_not_mid():
+def test_intel_mac_with_metal_gpu_is_not_mid(monkeypatch):
+    monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: True)
     assert tiers.resolve_tier("auto", dev=_dev(8, 2, "mps", "x86_64"), verbose=False).name == "low"
     for m in ("arm64", "aarch64", "ARM64"):
         assert tiers.resolve_tier("auto", dev=_dev(8, 2, "mps", m), verbose=False).name == "mid"
-    assert tiers.resolve_tier("auto", dev=_dev(16, 8, "mps", "x86_64"), verbose=False).name == "mid"  # 8 cores pass on their own
+    assert tiers.resolve_tier("auto", dev=_dev(16, 8, "mps", "x86_64"), verbose=False).name == "high"  # 8 cores pass on their own (high is CPU-only now)
 
 
 def test_probe_device_reports_machine(monkeypatch):

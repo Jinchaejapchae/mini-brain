@@ -86,6 +86,36 @@ def assert_same_tokenizer(ckpt_tok: dict[str, Any], data_tok: ByteBPETokenizer, 
         )
 
 
+def _cpu_compiler_available() -> bool:
+    """torch.compile on CPU (inductor) needs a C++ compiler on PATH."""
+    import shutil
+
+    return any(shutil.which(c) for c in ("g++", "c++", "clang++", "cl"))
+
+
+class _EagerFallback:
+    """Callable that runs the compiled model; torch.compile is lazy, so a missing/broken compiler only fails at the FIRST
+    call. That one failure switches to the eager model (one NOTE line) and the call is repeated; later errors are real.
+    Limitation: errors that only appear later (the backward pass of the compiled graph, a recompilation on a new shape) are NOT
+    caught here and stop the run; a failure at the first forward call is the common case (missing/broken compiler)."""
+
+    def __init__(self, eager: torch.nn.Module, compiled: torch.nn.Module) -> None:
+        self.eager, self.compiled, self.checked = eager, compiled, False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self.checked:
+            return self.compiled(*args, **kwargs)
+        try:
+            out = self.compiled(*args, **kwargs)
+        except Exception as err:  # noqa: BLE001
+            print(f"NOTE: torch.compile failed on CPU ({type(err).__name__}); running without it "
+                  f"/ [안내] CPU torch.compile 실패, 컴파일 없이 실행합니다", file=sys.stderr, flush=True)
+            self.compiled, self.checked = self.eager, True
+            return self.eager(*args, **kwargs)
+        self.checked = True
+        return out
+
+
 def _wrap_compile(
     raw_model: ModernGPT, device: torch.device, use_compile: bool, mode: str = "default"
 ) -> tuple[torch.nn.Module, bool]:
@@ -93,8 +123,21 @@ def _wrap_compile(
         return raw_model, False
     if device.type == "cuda":
         return torch.compile(raw_model, mode=mode), True  # type: ignore[return-value]
+    if device.type == "cpu":
+        # opt-in (cold compile costs ~20-30 s; measured +15-25% tok/s with bf16 autocast, none with fp32). No compiler or a
+        # failing torch.compile call: keep the eager model, one line, never stop the run.
+        if not _cpu_compiler_available():
+            print("NOTE: --compile on CPU needs a C++ compiler (g++/clang++), none found; running without it "
+                  "/ [안내] CPU --compile에는 C++ 컴파일러가 필요한데 없어 컴파일 없이 실행합니다", file=sys.stderr, flush=True)
+            return raw_model, False
+        try:
+            return _EagerFallback(raw_model, torch.compile(raw_model)), True  # type: ignore[return-value]
+        except Exception as err:  # noqa: BLE001
+            print(f"NOTE: torch.compile failed on CPU ({type(err).__name__}); running without it "
+                  f"/ [안내] CPU torch.compile 실패, 컴파일 없이 실행합니다", file=sys.stderr, flush=True)
+            return raw_model, False
     print(
-        f"[안내] --compile은 CUDA GPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
+        f"[안내] --compile은 CUDA 또는 CPU에서 활성화됩니다 (현재 device={device.type}에서는 건너뜀).",
         file=sys.stderr,
         flush=True,
     )
@@ -111,8 +154,81 @@ def resolve_device(requested: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
-def resolve_amp_dtype(amp: str, device: torch.device) -> tuple[torch.dtype | None, bool]:
-    """Return (autocast_dtype, use_grad_scaler) from CLI --amp flag and device."""
+def _cpu_bf16_flags() -> bool:
+    """CPU feature flags for bf16 matmul (Intel AMX or AVX512-BF16). Flags alone can lie in VMs/containers."""
+    try:
+        return bool(torch.cpu._is_amx_tile_supported() or torch.cpu._is_avx512_bf16_supported())
+    except Exception:  # noqa: BLE001 - older torch without these probes: stay on fp32
+        return False
+
+
+BF16_MIN_SPEEDUP = 1.3  # measured on AMX: ~2.5x for these matmul shapes; below this bf16 is not worth the casts
+
+
+BF16_BENCH_MAX_SEC = 4.0  # total wall budget of the micro-benchmark; a slower CPU is "not fast" and stops early
+
+
+def _bf16_matmul_speedup() -> float:
+    """fp32 time / bf16-autocast time for a training-sized matmul (best of 7 each, ~0.15 s on AMX), 1.0 on any error or when
+    the whole check would take longer than BF16_BENCH_MAX_SEC (a slow CPU: stop early, the answer is then 'no')."""
+    import time
+
+    try:
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(512, 512, generator=g)
+        w = torch.randn(512, 1408, generator=g)
+        deadline = time.perf_counter() + BF16_BENCH_MAX_SEC
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(1)  # one thread: CPU time is then the work done (OpenMP spin-waits would distort it when busy)
+
+        def best(use_bf16: bool) -> float | None:
+            res = float("inf")
+            for i in range(8):  # the first call is a warm-up
+                t0 = time.process_time()  # CPU time, not wall time: a busy machine must not flip the answer
+                with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_bf16):
+                    for _ in range(8):
+                        torch.nn.functional.linear(x, w.t())
+                if i:
+                    res = min(res, time.process_time() - t0)
+                if time.perf_counter() > deadline:
+                    return None
+            return res
+
+        try:
+            f32, b16 = best(False), best(True)
+        finally:
+            torch.set_num_threads(prev_threads)
+        if f32 is None or b16 is None:
+            return 1.0
+        return f32 / max(b16, 1e-9)
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+_BF16_NATIVE: bool | None = None
+
+
+def cpu_bf16_native() -> bool:
+    """True when bf16 autocast is really faster than fp32 on this CPU: the feature flags say AMX/AVX512-BF16 AND a short
+    matmul micro-benchmark (cached per process) confirms >= BF16_MIN_SPEEDUP. Without both, fp32 is kept (phones, old CPUs,
+    emulated flags in VMs)."""
+    global _BF16_NATIVE
+    if _BF16_NATIVE is None:
+        _BF16_NATIVE = _cpu_bf16_flags() and _bf16_matmul_speedup() >= BF16_MIN_SPEEDUP
+    return _BF16_NATIVE
+
+
+def _uses_cpu_bf16_tier(tier_profile: Any) -> bool:
+    """Only the mid/high tiers (and plugin tiers ranked above low) may switch to bf16 on the CPU; low stays fp32."""
+    return tier_profile is not None and int(getattr(tier_profile, "rank", 0)) > 0
+
+
+def resolve_amp_dtype(amp: str, device: torch.device, tier: bool = False) -> tuple[torch.dtype | None, bool]:
+    """Return (autocast_dtype, use_grad_scaler) from CLI --amp flag and device.
+
+    `tier=True` (a mid/high --tier run; never the low tier): `auto` or `bf16` on a CPU with fast bf16 means bf16 autocast (fp32
+    master weights); on any other CPU it stays fp32. Without a tier, and under low, nothing changed: `auto` is fp32 on CPU and
+    an explicit `bf16` falls back to fp32 with a NOTE."""
     if amp == "none":
         return None, False
     if amp == "auto":
@@ -120,7 +236,11 @@ def resolve_amp_dtype(amp: str, device: torch.device) -> tuple[torch.dtype | Non
             if torch.cuda.is_bf16_supported():
                 return torch.bfloat16, False
             return torch.float16, True
+        if tier and device.type == "cpu" and cpu_bf16_native():
+            return torch.bfloat16, False
         return None, False
+    if amp == "bf16" and tier and device.type == "cpu" and cpu_bf16_native():
+        return torch.bfloat16, False  # explicit bf16 under a mid/high tier on a CPU where bf16 is measured faster
     if amp in ("bf16", "fp16"):
         if device.type not in ("cuda", "mps"):
             print(
@@ -841,7 +961,7 @@ def run_training_torch(
     rng = random.Random(seed)
     device = resolve_device(device_str)
     grad_accum = max(1, int(grad_accum))
-    amp_dtype, use_scaler = resolve_amp_dtype(amp, device)
+    amp_dtype, use_scaler = resolve_amp_dtype(amp, device, tier=_uses_cpu_bf16_tier(tier_profile))
 
     ckpt: dict[str, Any] | None = None
     if load_path is not None:
@@ -914,6 +1034,7 @@ def run_training_torch(
             preset=None if load_path is not None else preset,
             stage="pretrain",
             skip=skip_memory_check,
+            bf16=amp_dtype == torch.bfloat16 and device.type == "cpu",
         )
         if plan.changed:
             print(plan.note, flush=True)
