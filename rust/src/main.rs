@@ -1,0 +1,382 @@
+//! CLI entrypoint for minibrain-rs: inspect, tokenize, and run MiniBrain GGUF models on CPU.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use minibrain_rs::gguf::GgufFile;
+use minibrain_rs::model::LlamaModel;
+use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
+use minibrain_rs::tokenizer::{Tokenizer, Utf8StreamDecoder};
+
+fn print_usage() {
+    eprintln!(
+        "Usage:
+  minibrain-rs inspect --model <path>
+  minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
+  minibrain-rs run --model <path> [options]
+
+Options for run:
+  --prompt <str>         Prompt string (encoded via GGUF tokenizer)
+  --token-ids <csv>      Comma-separated token IDs (instead of --prompt)
+  --max-tokens <N>       Maximum new tokens to generate (default: 64, or 0 with --dump-logits-json)
+  --temperature <F>      Sampling temperature (0 = greedy, default: 0.8)
+  --top-k <K>            Top-k cutoff (0 = disabled, default: 40)
+  --top-p <P>            Nucleus sampling cutoff (default: 0.95)
+  --seed <S>             PRNG seed (default: 42)
+  --threads <T>          Worker threads for matvec (default: available CPUs)
+  --ctx <C>              Override context length
+  --no-bos               Do not prepend BOS token
+  --ignore-eos           Continue past EOS token
+  --stats                Print timing and KV cache stats to stderr
+  --dump-logits-json     Output JSON with prompt ids, last_logits, argmax, generated_ids"
+    );
+}
+
+fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value after {flag}"))
+}
+
+fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
+    val.parse::<usize>()
+        .map_err(|_| format!("invalid integer for {flag}: {val:?}"))
+}
+
+fn parse_f32(val: &str, flag: &str) -> Result<f32, String> {
+    val.parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: {val:?}"))
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for inspect: {other}")),
+        }
+        i += 1;
+    }
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let gguf = GgufFile::open(&path)?;
+    let file_bytes = gguf.file_bytes();
+    let n_tensors = gguf.tensors.len();
+    let model = LlamaModel::from_gguf(gguf, None)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+    let state = model.new_state();
+    let qsum: Vec<String> = model
+        .quant_summary()
+        .into_iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect();
+
+    println!("MODEL_NAME={}", model.cfg.name);
+    println!("FILE_BYTES={file_bytes}");
+    println!("TENSORS={n_tensors} ({})", qsum.join(", "));
+    println!(
+        "ARCH=llama vocab={} ctx={} n_layer={} n_embd={} n_head={} n_kv_head={} ffn={} tied={} rope_theta={}",
+        model.cfg.vocab_size,
+        model.cfg.context_length,
+        model.cfg.n_layer,
+        model.cfg.n_embd,
+        model.cfg.n_head,
+        model.cfg.n_kv_head,
+        model.cfg.ffn_hidden,
+        model.cfg.tied_output,
+        model.cfg.rope_theta,
+    );
+    println!(
+        "TOKENIZER pre={} vocab={} bos={} eos={} add_bos={}",
+        tok.pre_name,
+        tok.vocab_size(),
+        tok.bos_id,
+        tok.eos_id,
+        tok.add_bos_default,
+    );
+    println!(
+        "KV_CACHE_KB={:.1}",
+        (state.kv_cache_bytes() as f64) / 1024.0
+    );
+    Ok(())
+}
+
+fn cmd_tokenize(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut text: Option<String> = None;
+    let mut no_bos = false;
+    let mut add_eos = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--text" | "-t" => text = Some(next_arg(args, &mut i, "--text")?),
+            "--no-bos" => no_bos = true,
+            "--add-eos" => add_eos = true,
+            "--json" => json_out = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for tokenize: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let input = text.ok_or_else(|| "--text <str> is required".to_string())?;
+    let gguf = GgufFile::open(&path)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let add_bos = if no_bos { Some(false) } else { None };
+    let ids = tok.encode(&input, add_bos, Some(add_eos));
+
+    if json_out {
+        let joined: Vec<String> = ids.iter().map(u32::to_string).collect();
+        println!("{{\"ids\":[{}]}}", joined.join(","));
+    } else {
+        let joined: Vec<String> = ids.iter().map(u32::to_string).collect();
+        println!("TOKENS={}", joined.join(","));
+    }
+    Ok(())
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut prompt: Option<String> = None;
+    let mut token_ids_csv: Option<String> = None;
+    let mut max_tokens: Option<usize> = None;
+    let mut temperature = 0.8_f32;
+    let mut top_k = 40_usize;
+    let mut top_p = 0.95_f32;
+    let mut seed = 42_u64;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut ctx_override: Option<usize> = None;
+    let mut no_bos = false;
+    let mut ignore_eos = false;
+    let mut stats = false;
+    let mut dump_logits_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--prompt" | "-p" => prompt = Some(next_arg(args, &mut i, "--prompt")?),
+            "--token-ids" => token_ids_csv = Some(next_arg(args, &mut i, "--token-ids")?),
+            "--max-tokens" | "-n" => {
+                let v = next_arg(args, &mut i, "--max-tokens")?;
+                max_tokens = Some(parse_usize(&v, "--max-tokens")?);
+            }
+            "--temperature" => {
+                let v = next_arg(args, &mut i, "--temperature")?;
+                temperature = parse_f32(&v, "--temperature")?;
+            }
+            "--top-k" => {
+                let v = next_arg(args, &mut i, "--top-k")?;
+                top_k = parse_usize(&v, "--top-k")?;
+            }
+            "--top-p" => {
+                let v = next_arg(args, &mut i, "--top-p")?;
+                top_p = parse_f32(&v, "--top-p")?;
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--ctx" => {
+                let v = next_arg(args, &mut i, "--ctx")?;
+                ctx_override = Some(parse_usize(&v, "--ctx")?);
+            }
+            "--no-bos" => no_bos = true,
+            "--ignore-eos" => ignore_eos = true,
+            "--stats" => stats = true,
+            "--dump-logits-json" => dump_logits_json = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for run: {other}")),
+        }
+        i += 1;
+    }
+
+    if prompt.is_some() && token_ids_csv.is_some() {
+        return Err("pass either --prompt or --token-ids, not both".to_string());
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let t_load = Instant::now();
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, ctx_override)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+    let mut state = model.new_state();
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let prompt_ids: Vec<u32> = if let Some(csv) = token_ids_csv {
+        let mut parsed = Vec::new();
+        for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let tid = part
+                .parse::<u32>()
+                .map_err(|_| format!("invalid token id {part:?}"))?;
+            parsed.push(tid);
+        }
+        if parsed.is_empty() {
+            return Err("--token-ids must contain at least one token id".to_string());
+        }
+        parsed
+    } else {
+        let text = prompt.as_deref().unwrap_or("");
+        let add_bos = if no_bos { Some(false) } else { None };
+        let mut ids = tok.encode(text, add_bos, Some(false));
+        if ids.is_empty() {
+            ids.push(tok.bos_id);
+        }
+        ids
+    };
+
+    if prompt_ids.len() > state.max_ctx {
+        return Err(format!(
+            "prompt length {} exceeds context_length {}",
+            prompt_ids.len(),
+            state.max_ctx
+        ));
+    }
+
+    let n_gen = max_tokens.unwrap_or(if dump_logits_json { 0 } else { 64 });
+    let scfg = SampleConfig {
+        temperature,
+        top_k,
+        top_p,
+    };
+    let mut rng = Rng::new(seed);
+
+    let t_prefill = Instant::now();
+    for (pos, &tid) in prompt_ids.iter().enumerate() {
+        model.forward_token(tid, pos, &mut state, threads)?;
+    }
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+    let last_logits = state.logits.clone();
+    let prompt_argmax = argmax(&last_logits);
+
+    let mut generated_ids: Vec<u32> = Vec::with_capacity(n_gen);
+    let mut decoder = Utf8StreamDecoder::new();
+    let mut stdout = io::stdout().lock();
+
+    if !dump_logits_json && prompt.is_some() {
+        // Only print generated continuation cleanly by default (matching LLM CLI conventions)
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+
+    let t_decode = Instant::now();
+    for step in 0..n_gen {
+        let next_id = sample(&state.logits, &scfg, &mut rng);
+        if !ignore_eos && next_id == tok.eos_id {
+            break;
+        }
+        generated_ids.push(next_id);
+        if !dump_logits_json {
+            let chunk = decoder.push_bytes(tok.token_raw_bytes(next_id));
+            if !chunk.is_empty() {
+                write!(stdout, "{chunk}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            }
+        }
+        let next_pos = prompt_ids.len() + step;
+        if step + 1 < n_gen {
+            if next_pos >= state.max_ctx {
+                break;
+            }
+            model.forward_token(next_id, next_pos, &mut state, threads)?;
+        }
+    }
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+
+    if dump_logits_json {
+        let id_str: Vec<String> = prompt_ids.iter().map(u32::to_string).collect();
+        let gen_str: Vec<String> = generated_ids.iter().map(u32::to_string).collect();
+        let logit_str: Vec<String> = last_logits.iter().map(|v| format!("{v}")).collect();
+        writeln!(
+            stdout,
+            "{{\"ids\":[{}],\"argmax\":{},\"generated_ids\":[{}],\"last_logits\":[{}]}}",
+            id_str.join(","),
+            prompt_argmax,
+            gen_str.join(","),
+            logit_str.join(","),
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        let rem = decoder.flush();
+        if !rem.is_empty() {
+            write!(stdout, "{rem}").map_err(|e| e.to_string())?;
+        }
+        writeln!(stdout).map_err(|e| e.to_string())?;
+    }
+
+    if stats {
+        let tok_s = if decode_secs > 0.0 {
+            (generated_ids.len() as f64) / decode_secs
+        } else {
+            0.0
+        };
+        eprintln!(
+            "LOAD_MS={:.2} PREFILL_MS={:.2} PROMPT_TOKENS={} GENERATED_TOKENS={} DECODE_TOK_PER_SEC={:.2} KV_CACHE_KB={:.1} THREADS={}",
+            load_ms,
+            prefill_ms,
+            prompt_ids.len(),
+            generated_ids.len(),
+            tok_s,
+            (state.kv_cache_bytes() as f64) / 1024.0,
+            threads,
+        );
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return ExitCode::from(2);
+    }
+    let res = match args[1].as_str() {
+        "inspect" => cmd_inspect(&args[2..]),
+        "tokenize" => cmd_tokenize(&args[2..]),
+        "run" => cmd_run(&args[2..]),
+        "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand {other:?}")),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("ERROR: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
