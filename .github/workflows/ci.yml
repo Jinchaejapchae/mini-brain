@@ -4,7 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:  # manual run: also enforces the full-history audit
+  workflow_dispatch:  # manual run: enforces the full-history audit and optional 3-OS matrix
+    inputs:
+      full_matrix:
+        description: "Run macOS and Windows jobs in addition to Ubuntu"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -19,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Private repos pay 10x minutes on macOS and 2x on Windows; run Ubuntu on PR/push, and 3-OS on workflow_dispatch (or once public).
+        os: ${{ fromJSON((github.event.repository.private == false || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true)) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest"]') }}
         python: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +59,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Private repos pay 10x minutes on macOS and 2x on Windows; run Ubuntu on PR/push, and 3-OS on workflow_dispatch (or once public).
+        os: ${{ fromJSON((github.event.repository.private == false || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true)) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
 
