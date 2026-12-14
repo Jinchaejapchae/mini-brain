@@ -75,9 +75,26 @@ if [[ ! -f "${PEERS_JSON}" ]]; then
   "${RUST_BIN}" peers init --out "${PEERS_JSON}" >/dev/null
 fi
 
+VAULT_DIR="${MINIBRAIN_VAULT:-}"
+if [[ -z "${VAULT_DIR}" ]]; then
+  for candidate in "${REPO_DIR}/vault" "${HOME}/vault"; do
+    if [[ -d "${candidate}" ]]; then
+      VAULT_DIR="${candidate}"
+      break
+    fi
+  done
+fi
+VAULT_ARGS=()
+if [[ -n "${VAULT_DIR}" && -d "${VAULT_DIR}" ]]; then
+  VAULT_ARGS=(--vault "${VAULT_DIR}")
+fi
+
 echo "[MiniBrain] Starting hub on ${URL}"
 echo "[MiniBrain] Model: ${MODEL}"
 echo "[MiniBrain] Peers: ${PEERS_JSON}"
+if [[ ${#VAULT_ARGS[@]} -gt 0 ]]; then
+  echo "[MiniBrain] Vault: ${VAULT_DIR}"
+fi
 echo "[MiniBrain] Press Ctrl+C to stop."
 
 (
@@ -90,4 +107,4 @@ echo "[MiniBrain] Press Ctrl+C to stop."
   done
 ) &
 
-exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" --host 127.0.0.1 --port "${PORT}"
+exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" "${VAULT_ARGS[@]}" --host 127.0.0.1 --port "${PORT}"

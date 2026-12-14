@@ -760,8 +760,21 @@ fn http_server_endpoints_and_sse_streaming() {
         allow_remote: false,
         seed: 42,
         peers: PeerHub::empty(),
+        vault_dir: None,
     };
     assert!(serve(&model, &tok, &bad_cfg).is_err());
+
+    let vault_tmp =
+        std::env::temp_dir().join(format!("minibrain_rs_vault_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vault_tmp);
+    fs::create_dir_all(vault_tmp.join("01-Projects")).unwrap();
+    let synthetic_secret = ["pass", "word=test-redaction-fixture"].concat();
+    fs::write(
+        vault_tmp.join("01-Projects/MiniBrain.md"),
+        format!("# MiniBrain\nRust ARM64 NEON local inference hub.\n{synthetic_secret}\n"),
+    )
+    .unwrap();
+    let vault_bg = vault_tmp.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -779,6 +792,7 @@ fn http_server_endpoints_and_sse_streaming() {
             allow_remote: false,
             seed: 42,
             peers: PeerHub::empty(),
+            vault_dir: Some(vault_bg),
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
     });
@@ -795,6 +809,7 @@ fn http_server_endpoints_and_sse_streaming() {
     let health = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
     assert!(health.contains("\"status\":\"ok\""), "{health}");
+    assert!(health.contains("\"vault_enabled\":true"), "{health}");
 
     let models = send_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(models.starts_with("HTTP/1.1 200 OK"), "{models}");
@@ -812,14 +827,35 @@ fn http_server_endpoints_and_sse_streaming() {
         "{agent_card}"
     );
     assert!(agent_card.contains("\"peer_handoff\":true"), "{agent_card}");
+    assert!(agent_card.contains("\"vault_search\":true"), "{agent_card}");
 
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
     assert!(ui.contains("MiniBrain Rust Local Chat"), "{ui}");
     assert!(ui.contains("id=\"acMenu\""), "{ui}");
+    assert!(ui.contains("id=\"sidebar\""), "{ui}");
+    assert!(ui.contains("id=\"peersPanel\""), "{ui}");
     assert!(
         ui.contains("id=\"autoRoute\" type=\"checkbox\" checked"),
         "{ui}"
+    );
+
+    let vault_body = r#"{"query":"MiniBrain NEON","max_hits":3}"#;
+    let vault_req = format!(
+        "POST /v1/vault/search HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        vault_body.len(),
+        vault_body
+    );
+    let vault_resp = send_raw(&vault_req);
+    assert!(vault_resp.starts_with("HTTP/1.1 200 OK"), "{vault_resp}");
+    assert!(
+        vault_resp.contains("01-Projects/MiniBrain.md"),
+        "{vault_resp}"
+    );
+    assert!(vault_resp.contains("Rust ARM64 NEON"), "{vault_resp}");
+    assert!(
+        !vault_resp.contains("test-redaction-fixture"),
+        "secret line must be redacted: {vault_resp}"
     );
 
     let body_cmpl = r#"{"prompt":"abc","max_tokens":4,"temperature":0}"#;
@@ -868,6 +904,7 @@ fn http_server_endpoints_and_sse_streaming() {
 
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+    let _ = fs::remove_dir_all(&vault_tmp);
 }
 
 #[test]
@@ -1014,6 +1051,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             allow_remote: false,
             seed: 42,
             peers: PeerHub::empty(),
+            vault_dir: None,
         };
         serve_with_listener(
             peer_listener,
@@ -1148,6 +1186,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             allow_remote: false,
             seed: 42,
             peers: hub_peers,
+            vault_dir: None,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
     });
@@ -1164,6 +1203,38 @@ fn hub_mcp_http_and_failover_end_to_end() {
     let peers_resp = send_hub("GET /v1/peers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(peers_resp.starts_with("HTTP/1.1 200 OK"), "{peers_resp}");
     assert!(peers_resp.contains("\"self-http\""), "{peers_resp}");
+
+    let toggle_off = r#"{"name":"self-http","enabled":false}"#;
+    let toggle_off_req = format!(
+        "POST /v1/peers/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        toggle_off.len(),
+        toggle_off
+    );
+    let toggle_off_resp = send_hub(&toggle_off_req);
+    assert!(
+        toggle_off_resp.starts_with("HTTP/1.1 200 OK"),
+        "{toggle_off_resp}"
+    );
+    assert!(
+        toggle_off_resp.contains("\"enabled\":false"),
+        "{toggle_off_resp}"
+    );
+
+    let toggle_on = r#"{"name":"self-http","enabled":true}"#;
+    let toggle_on_req = format!(
+        "POST /v1/peers/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        toggle_on.len(),
+        toggle_on
+    );
+    let toggle_on_resp = send_hub(&toggle_on_req);
+    assert!(
+        toggle_on_resp.starts_with("HTTP/1.1 200 OK"),
+        "{toggle_on_resp}"
+    );
+    assert!(
+        toggle_on_resp.contains("\"enabled\":true"),
+        "{toggle_on_resp}"
+    );
 
     let handoff_body = r#"{"task":"abc","capability":"research"}"#;
     let handoff_req = format!(
@@ -1286,6 +1357,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             allow_remote: false,
             seed: 42,
             peers: PeerHub::empty(),
+            vault_dir: None,
         };
         serve_with_listener(
             peer_listener,
@@ -1385,6 +1457,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             allow_remote: false,
             seed: 42,
             peers: hub_peers,
+            vault_dir: None,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
     });
