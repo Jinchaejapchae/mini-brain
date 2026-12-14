@@ -6,6 +6,7 @@ set -euo pipefail
 for extra_dir in \
   "${HOME}/.cargo/bin" \
   "${HOME}/.local/bin" \
+  "${HOME}/.antigravity/bin" \
   "/opt/homebrew/bin" \
   "/opt/homebrew/sbin" \
   "/usr/local/bin"; do

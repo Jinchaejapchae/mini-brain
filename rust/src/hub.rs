@@ -358,6 +358,7 @@ impl PeerHub {
     /// Generate a ready-to-use zero-API-key `minibrain.peers.json` detecting installed local CLIs.
     pub fn discover_template_json() -> String {
         let claude_ok = command_on_path("claude");
+        let antigravity_ok = command_on_path("agy");
         let codex_ok = command_on_path("codex");
         let gemini_ok = command_on_path("gemini")
             && (std::env::var_os("GEMINI_API_KEY").is_some()
@@ -365,7 +366,7 @@ impl PeerHub {
         let ollama_ok = command_on_path("ollama");
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"qwen2.5:3b\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"qwen2.5:3b\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
         )
     }
 
@@ -879,7 +880,11 @@ mod tests {
     fn discover_template_is_valid_peer_hub_json() {
         let tpl = PeerHub::discover_template_json();
         let hub = PeerHub::from_json(&tpl).unwrap();
-        assert_eq!(hub.peers.len(), 4);
+        assert_eq!(hub.peers.len(), 5);
+        assert!(hub
+            .peers
+            .iter()
+            .any(|p| p.name == "antigravity" && p.command == "agy"));
     }
 
     #[test]
