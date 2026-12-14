@@ -1,16 +1,57 @@
 #!/usr/bin/env bash
-# CWD-independent one-click launcher for MiniBrain Rust Local Chat (web UI + OpenAI API).
+# CWD-independent one-click launcher for MiniBrain Rust Local Chat + Zero-API-Key Peer Hub.
 set -euo pipefail
+
+# Hydrate PATH for macOS Finder double-click launches (which do not source ~/.zshrc).
+for extra_dir in \
+  "${HOME}/.cargo/bin" \
+  "${HOME}/.local/bin" \
+  "/opt/homebrew/bin" \
+  "/opt/homebrew/sbin" \
+  "/usr/local/bin"; do
+  if [[ -d "${extra_dir}" && ":${PATH}:" != *":${extra_dir}:"* ]]; then
+    export PATH="${extra_dir}:${PATH}"
+  fi
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUST_BIN="${REPO_DIR}/rust/target/release/minibrain-rs"
 PORT="${MINIBRAIN_PORT:-8787}"
+PEERS_JSON="${MINIBRAIN_PEERS:-${REPO_DIR}/minibrain.peers.json}"
 MODEL="${1:-}"
+URL="http://127.0.0.1:${PORT}/"
+
+open_browser() {
+  if command -v open >/dev/null 2>&1; then
+    open "${URL}" >/dev/null 2>&1 || true
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "${URL}" >/dev/null 2>&1 || true
+  fi
+}
+
+# If MiniBrain is already running on this port, simply open the browser tab cleanly.
+if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  echo "[MiniBrain] Server already running at ${URL} — opening browser."
+  open_browser
+  exit 0
+fi
 
 if [[ ! -x "${RUST_BIN}" ]]; then
   echo "[MiniBrain] Building release Rust runtime (first run only)..."
   bash "${REPO_DIR}/scripts/build_rust.sh" release
+fi
+
+if [[ -z "${MODEL}" ]]; then
+  for preferred in \
+    "${REPO_DIR}/runs/mid_ko_chat_q4.gguf" \
+    "${REPO_DIR}/runs/low_ko_chat_q4.gguf" \
+    "${REPO_DIR}/runs/low_ko_sft_q4.gguf"; do
+    if [[ -f "${preferred}" ]]; then
+      MODEL="${preferred}"
+      break
+    fi
+  done
 fi
 
 if [[ -z "${MODEL}" ]]; then
@@ -29,22 +70,24 @@ if [[ -z "${MODEL}" || ! -f "${MODEL}" ]]; then
   exit 1
 fi
 
-URL="http://127.0.0.1:${PORT}/"
-echo "[MiniBrain] Starting server on ${URL} with model: ${MODEL}"
+if [[ ! -f "${PEERS_JSON}" ]]; then
+  echo "[MiniBrain] Detecting local agent peers -> ${PEERS_JSON}"
+  "${RUST_BIN}" peers init --out "${PEERS_JSON}" >/dev/null
+fi
+
+echo "[MiniBrain] Starting hub on ${URL}"
+echo "[MiniBrain] Model: ${MODEL}"
+echo "[MiniBrain] Peers: ${PEERS_JSON}"
 echo "[MiniBrain] Press Ctrl+C to stop."
 
 (
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 40); do
     if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-      if command -v open >/dev/null 2>&1; then
-        open "${URL}" >/dev/null 2>&1 || true
-      elif command -v xdg-open >/dev/null 2>&1; then
-        xdg-open "${URL}" >/dev/null 2>&1 || true
-      fi
+      open_browser
       break
     fi
     sleep 0.2
   done
 ) &
 
-exec "${RUST_BIN}" serve --model "${MODEL}" --host 127.0.0.1 --port "${PORT}"
+exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" --host 127.0.0.1 --port "${PORT}"
