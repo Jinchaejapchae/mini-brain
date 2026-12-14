@@ -112,12 +112,15 @@ LEGACY_DATASET = "wiki-ko"
 LEGACY_VOCAB = 2048
 
 
-def checkpoint_name(preset: str, attn: str, mlp: str, dataset: str, vocab_size: int) -> str:
-    """Legacy name for the wiki-ko/v2048 run; otherwise embed dataset+vocab so --resume never loads a mismatched ckpt."""
+def checkpoint_name(
+    preset: str, attn: str, mlp: str, dataset: str, vocab_size: int, pretok: str = "legacy"
+) -> str:
+    """Legacy name for the wiki-ko/v2048 run; otherwise embed dataset+vocab(+pretok) so --resume never loads a mismatched ckpt."""
     base = f"minibrain_{preset}_{attn}_{mlp}"
-    if dataset == LEGACY_DATASET and vocab_size == LEGACY_VOCAB:
+    if dataset == LEGACY_DATASET and vocab_size == LEGACY_VOCAB and pretok == "legacy":
         return f"{base}.pt"
-    return f"{base}_{dataset}_v{vocab_size}.pt"
+    suffix = f"_{pretok}" if pretok != "legacy" else ""
+    return f"{base}_{dataset}_v{vocab_size}{suffix}.pt"
 
 
 def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, Any]:
@@ -125,9 +128,11 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
     eff_attn = resolve_attn_for_tier(args.attn, rec["tier"])
     rec = recommend_scale_config(gpu["vram_gb"], requested_preset=args.preset, attn=eff_attn, mlp=args.mlp)  # batch depends on attn/mlp
     vocab_size = args.vocab_size if args.vocab_size > 0 else rec["vocab_size"]
+    pretok = getattr(args, "pretok", "legacy")
 
     work_root = args.drive_dir.resolve() if args.drive_dir is not None else (REPO_ROOT / "runs" / "pretrain")
-    data_dir = work_root / "data" / f"{args.dataset}_v{vocab_size}"
+    pretok_suffix = f"_{pretok}" if pretok != "legacy" else ""
+    data_dir = work_root / "data" / f"{args.dataset}_v{vocab_size}{pretok_suffix}"
     batch_size = args.batch_size if args.batch_size > 0 else rec["batch_size"]
     grad_accum = args.grad_accum if args.grad_accum > 0 else rec["grad_accum"]
     derived = False
@@ -146,7 +151,7 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
             f"effective batch {eff} sequences = {eff * block} tokens/step{note}",
             flush=True,
         )
-    ckpt_name = checkpoint_name(rec["preset"], eff_attn, args.mlp, args.dataset, vocab_size)
+    ckpt_name = checkpoint_name(rec["preset"], eff_attn, args.mlp, args.dataset, vocab_size, pretok=pretok)
     ckpt_path = work_root / "checkpoints" / ckpt_name
 
     prep_cmd = [
@@ -167,6 +172,8 @@ def build_commands(args: argparse.Namespace, gpu: dict[str, Any]) -> dict[str, A
         "--seed",
         str(args.seed),
     ]
+    if pretok != "legacy":
+        prep_cmd.extend(["--pretok", pretok])
     if args.corpus is not None:
         prep_cmd.extend(["--corpus", str(args.corpus.resolve())])
     if args.dataset == "hf":
@@ -266,6 +273,9 @@ def data_request(args: argparse.Namespace, vocab_size: int) -> dict[str, Any]:
         "bpe_sample_bytes": int(args.bpe_sample_bytes),
         "seed": int(args.seed),
     }
+    pretok = getattr(args, "pretok", "legacy")
+    if pretok != "legacy":
+        req["pretok"] = pretok
     if args.dataset == "hf":
         req["hf_dataset"] = args.hf_dataset or "wikimedia/wikipedia"
         req["hf_config"] = args.hf_config or None
@@ -295,6 +305,8 @@ def cache_rebuild_reason(data_dir: Path, request: dict[str, Any]) -> str | None:
     if not (data_dir / "bpe.json").is_file():
         return "bpe_json_missing"
     keys = ["dataset", "vocab_size_requested", "bpe_sample_bytes", "seed"]
+    if "pretok" in request:
+        keys.append("pretok")
     if request["dataset"] == "hf":
         keys += ["hf_dataset", "hf_config", "hf_max_docs", "hf_split", "hf_text_field"]
     elif request["dataset"] in ("wiki-ko", "wiki-en"):
@@ -443,6 +455,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hf-max-docs", type=int, default=20000)
     parser.add_argument("--wiki-articles", type=int, default=600)
     parser.add_argument("--bpe-sample-bytes", type=int, default=2_097_152)
+    parser.add_argument(
+        "--pretok",
+        default="legacy",
+        choices=["legacy", "gpt2"],
+        help="Tokenizer pre-splitter ('gpt2' required for exact GGUF / minibrain-rs parity; default 'legacy')",
+    )
     parser.add_argument("--vocab-size", type=int, default=0, help="0 = auto by GPU tier")
     parser.add_argument("--preset", default="auto", choices=["auto", "micro", "nano", "small", "base"])
     parser.add_argument("--attn", default="auto", choices=["auto", "gqa", "sda", "hybrid"])
