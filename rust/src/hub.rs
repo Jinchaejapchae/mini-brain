@@ -55,6 +55,7 @@ pub struct PeerConfig {
     pub args: Vec<String>,
     pub prompt_mode: String, // "stdin" or "arg" (for Cli)
     pub url: String,         // for Http
+    pub model: String,       // optional model name for Http (e.g. Ollama/LM Studio)
     pub tool_name: String,   // for Mcp (default: "minibrain_chat")
     pub timeout_sec: u64,
     pub allow_remote: bool,
@@ -274,6 +275,11 @@ impl PeerHub {
                 .and_then(JsonVal::as_str)
                 .unwrap_or("")
                 .to_string();
+            let model = po
+                .get("model")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
             let tool_name = po
                 .get("tool_name")
                 .and_then(JsonVal::as_str)
@@ -309,6 +315,7 @@ impl PeerHub {
                 args,
                 prompt_mode,
                 url,
+                model,
                 tool_name,
                 timeout_sec,
                 allow_remote,
@@ -321,11 +328,13 @@ impl PeerHub {
     pub fn discover_template_json() -> String {
         let claude_ok = command_on_path("claude");
         let codex_ok = command_on_path("codex");
-        let gemini_ok = command_on_path("gemini");
+        let gemini_ok = command_on_path("gemini")
+            && (std::env::var_os("GEMINI_API_KEY").is_some()
+                || std::env::var_os("GOOGLE_CLOUD_PROJECT").is_some());
         let ollama_ok = command_on_path("ollama");
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"cli\",\n      \"command\": \"ollama\",\n      \"args\": [\"run\", \"qwen2.5:3b\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"qwen2.5:3b\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
         )
     }
 
@@ -625,6 +634,29 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
+        let hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(n) = usize::from_str_radix(hex, 16) else {
+            return raw.to_string();
+        };
+        if n == 0 || after_len.len() < n {
+            break;
+        }
+        out.push_str(&after_len[..n]);
+        rest = after_len[n..]
+            .strip_prefix("\r\n")
+            .unwrap_or(&after_len[n..]);
+    }
+    if out.is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
 fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     let (host, port, path) = parse_http_url(&peer.url)?;
     if !peer.allow_remote && !is_loopback_host(&host) {
@@ -639,9 +671,27 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let model_field = if peer.model.is_empty() {
+        String::new()
+    } else {
+        format!("\"model\":\"{}\",", json_escape(&peer.model))
+    };
+    let has_hangul = prompt
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let messages_json = if has_hangul {
+        format!(
+            "[{{\"role\":\"system\",\"content\":\"간결하고 자연스러운 한국어로 답하세요.\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
+            json_escape(prompt)
+        )
+    } else {
+        format!(
+            "[{{\"role\":\"user\",\"content\":\"{}\"}}]",
+            json_escape(prompt)
+        )
+    };
     let body = format!(
-        "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"stream\":false,\"temperature\":0.7,\"max_tokens\":128}}",
-        json_escape(prompt)
+        "{{{model_field}\"messages\":{messages_json},\"stream\":false,\"temperature\":0.7,\"max_tokens\":256}}"
     );
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -664,10 +714,21 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
         .ok_or_else(|| "malformed HTTP response from peer".to_string())?;
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 200 ") {
-        return Err(format!("http peer returned {status_line:?}"));
+        return Err(format!(
+            "http peer returned {status_line:?}: {}",
+            truncate_diag(resp_body, 180)
+        ));
     }
 
-    let parsed = parse_json(resp_body.trim())?;
+    let is_chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let clean_body = if is_chunked {
+        decode_chunked_body(resp_body)
+    } else {
+        resp_body.to_string()
+    };
+    let parsed = parse_json(clean_body.trim())?;
     let obj = parsed
         .as_obj()
         .ok_or_else(|| "http peer JSON response not an object".to_string())?;
