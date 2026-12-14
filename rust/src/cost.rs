@@ -127,15 +127,24 @@ pub fn classify_complexity(task: &str, explicit_capability: Option<&str>) -> Tas
     TaskComplexity::Medium
 }
 
+/// True when `kw` occurs in `lower` at the start of a word (not preceded by an ASCII
+/// letter or digit), so "now" matches "now"/"nowadays" but not "know"/"snow", and
+/// "current" matches "currently" but not "concurrent".
+fn contains_word_start(lower: &str, kw: &str) -> bool {
+    lower.match_indices(kw).any(|(i, _)| {
+        !lower[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 /// Returns true if a query is time-sensitive and should bypass response caching.
 pub fn is_volatile_query(task: &str) -> bool {
     let lower = task.to_ascii_lowercase();
-    lower.contains("today")
-        || lower.contains("now")
-        || lower.contains("latest")
-        || lower.contains("current")
-        || lower.contains("weather")
-        || lower.contains("price")
+    ["today", "now", "latest", "current", "weather", "price"]
+        .iter()
+        .any(|kw| contains_word_start(&lower, kw))
         || task.contains("오늘")
         || task.contains("지금")
         || task.contains("현재")
@@ -403,6 +412,15 @@ mod tests {
         );
         assert!(is_volatile_query("오늘 날씨 어때?"));
         assert!(!is_volatile_query("Rust 소유권이 뭐야?"));
+        // ASCII keywords only count at the start of a word.
+        assert!(is_volatile_query("What's the weather now?"));
+        assert!(is_volatile_query("BTC price today"));
+        assert!(is_volatile_query("Is it currently raining?"));
+        assert!(is_volatile_query("nowadays, what's popular"));
+        assert!(!is_volatile_query("Do you know Rust?"));
+        assert!(!is_volatile_query("Why is snow white?"));
+        assert!(!is_volatile_query("Explain concurrent programming"));
+        assert!(!is_volatile_query("unknown error in my code"));
     }
 
     #[test]
