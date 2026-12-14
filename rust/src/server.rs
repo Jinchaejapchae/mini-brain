@@ -645,6 +645,124 @@ fn handle_chat_completions(
     }
 }
 
+fn handle_completions(
+    stream: &mut TcpStream,
+    cors: &str,
+    body: &[u8],
+    model: &LlamaModel,
+    tok: &Tokenizer,
+    session: &mut InferenceSession,
+    cfg: &ServeConfig,
+) {
+    let body_str = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_json_error(stream, 400, "Bad Request", cors, "body must be valid UTF-8");
+            return;
+        }
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                cors,
+                &format!("invalid JSON: {e}"),
+            );
+            return;
+        }
+    };
+    let Some(obj) = root.as_obj() else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "JSON root must be an object",
+        );
+        return;
+    };
+    let Some(prompt) = obj.get("prompt").and_then(JsonVal::as_str) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "'prompt' must be a string",
+        );
+        return;
+    };
+
+    let max_tokens = obj
+        .get("max_tokens")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as usize).min(model.cfg.context_length))
+        .unwrap_or(64.min(model.cfg.context_length));
+    let temperature = obj
+        .get("temperature")
+        .and_then(JsonVal::as_f64)
+        .map(|v| v.max(0.0) as f32)
+        .unwrap_or(0.7);
+    let top_p = obj
+        .get("top_p")
+        .and_then(JsonVal::as_f64)
+        .map(|v| v.clamp(0.0, 1.0) as f32)
+        .unwrap_or(0.95);
+    let top_k = obj
+        .get("top_k")
+        .and_then(JsonVal::as_f64)
+        .map(|v| v.max(0.0) as usize)
+        .unwrap_or(40);
+    if let Some(seed_val) = obj.get("seed").and_then(JsonVal::as_f64) {
+        session.rng = crate::sampler::Rng::new(seed_val.max(0.0) as u64);
+    }
+
+    let msgs = vec![ChatMessage {
+        role: "user".to_string(),
+        content: prompt.to_string(),
+    }];
+    let prompt_ids = encode_messages_fit(tok, &msgs, true, session.state.max_ctx);
+    let gcfg = GenerateConfig {
+        max_tokens,
+        sample: SampleConfig {
+            temperature,
+            top_k,
+            top_p,
+        },
+        threads: cfg.threads,
+        raw_mode: true,
+        ignore_eos: false,
+    };
+
+    let created = unix_secs();
+    let cmpl_id = format!("cmpl-{created}-{}", prompt_ids.len());
+    let model_esc = json_escape(&model.cfg.name);
+
+    match generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())) {
+        Ok(r) => {
+            let resp = format!(
+                "{{\"id\":\"{cmpl_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                json_escape(&r.text),
+                r.finish_reason,
+                r.prompt_tokens,
+                r.generated_tokens,
+                r.prompt_tokens + r.generated_tokens,
+            );
+            write_response(
+                stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                cors,
+                resp.as_bytes(),
+            );
+        }
+        Err(e) => write_json_error(stream, 500, "Internal Server Error", cors, &e),
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     model: &LlamaModel,
@@ -701,6 +819,26 @@ fn handle_client(
                 body.as_bytes(),
             );
         }
+        ("GET", "/.well-known/agent.json") => {
+            let base = format!("http://{}:{}", cfg.host, cfg.port);
+            let body = format!(
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                json_escape(&model.cfg.name),
+                json_escape(&base),
+                json_escape(&base),
+                json_escape(&base),
+                json_escape(&base),
+                json_escape(&base),
+            );
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &cors,
+                body.as_bytes(),
+            );
+        }
         ("GET", "/v1/models") => {
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"minibrain\"}}]}}",
@@ -715,8 +853,30 @@ fn handle_client(
                 body.as_bytes(),
             );
         }
+        ("GET", path) if path.starts_with("/v1/models/") => {
+            let req_id = &path["/v1/models/".len()..];
+            if req_id == model.cfg.name || req_id == "minibrain" || req_id == "default" {
+                let body = format!(
+                    "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"minibrain\"}}",
+                    json_escape(&model.cfg.name),
+                );
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &cors,
+                    body.as_bytes(),
+                );
+            } else {
+                write_json_error(&mut stream, 404, "Not Found", &cors, "model not found");
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, &cors, &req.body, model, tok, session, cfg);
+        }
+        ("POST", "/v1/completions") => {
+            handle_completions(&mut stream, &cors, &req.body, model, tok, session, cfg);
         }
         _ => {
             write_json_error(&mut stream, 404, "Not Found", &cors, "endpoint not found");

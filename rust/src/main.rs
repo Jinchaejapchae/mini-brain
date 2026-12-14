@@ -14,10 +14,11 @@ use minibrain_rs::chat::{
     InferenceSession,
 };
 use minibrain_rs::gguf::GgufFile;
+use minibrain_rs::mcp::{run_mcp_io, McpConfig};
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::quant::simd_backend_name;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
-use minibrain_rs::server::{serve, ServeConfig};
+use minibrain_rs::server::{json_escape, serve, ServeConfig};
 use minibrain_rs::tokenizer::{Tokenizer, Utf8StreamDecoder};
 
 fn print_usage() {
@@ -28,6 +29,8 @@ fn print_usage() {
   minibrain-rs run --model <path> [options]
   minibrain-rs chat --model <path> [--system default|compact|TEXT] [--raw] [sampling options]
   minibrain-rs serve --model <path> [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
+  minibrain-rs mcp --model <path> [--threads T] [--ctx C] [--seed S] [--raw]
+  minibrain-rs agent-config --model <path> [--port 8787]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
   minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
 
@@ -761,6 +764,98 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     serve(&model, &tok, &cfg)
 }
 
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut ctx_override: Option<usize> = None;
+    let mut seed = 42_u64;
+    let mut default_raw = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--ctx" => {
+                let v = next_arg(args, &mut i, "--ctx")?;
+                ctx_override = Some(parse_usize(&v, "--ctx")?);
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--raw" => default_raw = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for mcp: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, ctx_override)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+
+    let cfg = McpConfig {
+        threads,
+        default_raw,
+        seed,
+    };
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_mcp_io(stdin.lock(), stdout.lock(), &model, &tok, &cfg)
+}
+
+fn cmd_agent_config(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut port: u16 = 8787;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--port" => {
+                let v = next_arg(args, &mut i, "--port")?;
+                port = v
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port for --port: {v:?}"))?;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for agent-config: {other}")),
+        }
+        i += 1;
+    }
+
+    let model = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let model_abs = fs::canonicalize(&model).unwrap_or(model);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("minibrain-rs"));
+    let exe_str = json_escape(&exe.to_string_lossy());
+    let model_str = json_escape(&model_abs.to_string_lossy());
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    println!(
+        "{{\n  \"mcpServers\": {{\n    \"minibrain\": {{\n      \"command\": \"{exe_str}\",\n      \"args\": [\"mcp\", \"--model\", \"{model_str}\"]\n    }}\n  }},\n  \"openai_compatible\": {{\n    \"start_command\": \"{exe_str} serve --model {model_str} --port {port}\",\n    \"base_url\": \"{base_url}/v1\",\n    \"api_key\": \"minibrain-local\",\n    \"model\": \"minibrain\"\n  }},\n  \"a2a_agent_card\": \"{base_url}/.well-known/agent.json\"\n}}"
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -773,6 +868,8 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
+        "mcp" => cmd_mcp(&args[2..]),
+        "agent-config" => cmd_agent_config(&args[2..]),
         "bpe-train" => cmd_bpe_train(&args[2..]),
         "bpe-encode" => cmd_bpe_encode(&args[2..]),
         "--help" | "-h" => {

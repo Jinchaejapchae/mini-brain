@@ -797,9 +797,34 @@ fn http_server_endpoints_and_sse_streaming() {
     assert!(models.starts_with("HTTP/1.1 200 OK"), "{models}");
     assert!(models.contains("\"synthetic-test\""), "{models}");
 
+    let model_one = send_raw("GET /v1/models/synthetic-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(model_one.starts_with("HTTP/1.1 200 OK"), "{model_one}");
+    assert!(model_one.contains("\"synthetic-test\""), "{model_one}");
+
+    let agent_card = send_raw("GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(agent_card.starts_with("HTTP/1.1 200 OK"), "{agent_card}");
+    assert!(agent_card.contains("\"mcp_stdio\":true"), "{agent_card}");
+    assert!(
+        agent_card.contains("\"openai_compatible\":true"),
+        "{agent_card}"
+    );
+
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
     assert!(ui.contains("MiniBrain Rust Local Chat"), "{ui}");
+
+    let body_cmpl = r#"{"prompt":"abc","max_tokens":4,"temperature":0}"#;
+    let req_cmpl = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body_cmpl.len(),
+        body_cmpl
+    );
+    let resp_cmpl = send_raw(&req_cmpl);
+    assert!(resp_cmpl.starts_with("HTTP/1.1 200 OK"), "{resp_cmpl}");
+    assert!(
+        resp_cmpl.contains("\"object\":\"text_completion\""),
+        "{resp_cmpl}"
+    );
 
     let body_nonstream = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":5,"temperature":0,"stream":false}"#;
     let req_nonstream = format!(
@@ -834,4 +859,108 @@ fn http_server_endpoints_and_sse_streaming() {
 
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn cli_mcp_stdio_roundtrip_and_agent_config() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    use minibrain_rs::server::parse_json;
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let path = temp_gguf_path("mcp_cli");
+    fs::write(&path, build_synthetic_llama_gguf(GgmlType::Q4_0, true)).unwrap();
+
+    // 1. Verify `agent-config` prints valid JSON with mcpServers, openai_compatible, and a2a_agent_card
+    let cfg_out = Command::new(bin)
+        .args(["agent-config", "--model"])
+        .arg(&path)
+        .args(["--port", "8787"])
+        .output()
+        .unwrap();
+    assert!(
+        cfg_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_str = String::from_utf8_lossy(&cfg_out.stdout);
+    let cfg_json = parse_json(&cfg_str).unwrap();
+    let cfg_obj = cfg_json.as_obj().unwrap();
+    assert!(cfg_obj.contains_key("mcpServers"));
+    assert!(cfg_obj.contains_key("openai_compatible"));
+    assert!(cfg_obj.contains_key("a2a_agent_card"));
+
+    // 2. Verify live `minibrain-rs mcp` stdio JSON-RPC 2.0 protocol
+    let mut child = Command::new(bin)
+        .args(["mcp", "--model"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"0.1"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"minibrain_model_info","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"minibrain_tokenize","arguments":{{"text":"abc","add_bos":true}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":"chat-1","method":"tools/call","params":{{"name":"minibrain_chat","arguments":{{"message":"abc","max_tokens":4,"temperature":0}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"minibrain_complete","arguments":{{"prompt":"abc","max_tokens":4,"temperature":0}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":8,"method":"unknown/method"}}"#
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // 8 requests with ids (notification produces no response)
+    assert_eq!(lines.len(), 8, "stdout={stdout}");
+    for ln in &lines {
+        assert!(parse_json(ln).is_ok(), "invalid JSON-RPC line: {ln}");
+    }
+    assert!(lines[0].contains("\"protocolVersion\":\"2024-11-05\""));
+    assert!(lines[1].contains("\"id\":2") && lines[1].contains("\"result\":{}"));
+    assert!(lines[2].contains("minibrain_chat") && lines[2].contains("minibrain_tokenize"));
+    assert!(lines[3].contains("synthetic-test") && lines[3].contains("\"isError\":false"));
+    assert!(lines[4].contains("[256,257,99]"));
+    assert!(lines[5].contains("\"id\":\"chat-1\"") && lines[5].contains("\"isError\":false"));
+    assert!(lines[6].contains("\"id\":7") && lines[6].contains("\"isError\":false"));
+    assert!(lines[7].contains("\"code\":-32601"));
+
+    let _ = fs::remove_file(&path);
 }
