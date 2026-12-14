@@ -1,3 +1,4 @@
+pub mod board;
 pub mod bpe_train;
 pub mod chat;
 pub mod cost;
