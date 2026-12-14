@@ -1069,7 +1069,18 @@ mod pool {
             let total = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1);
-            let num_helpers = total.saturating_sub(1);
+            Self::with_helpers(total.saturating_sub(1), |_| true)
+        }
+
+        /// Spawns up to `requested` helper threads. `may_spawn(idx)` returning false simulates a
+        /// spawn failure (tests only; production always passes `|_| true`).
+        ///
+        /// Helper ids must stay contiguous (1..=num_helpers): `run` hands worker ids
+        /// `1..active_workers` to helpers and waits for each of them, so a missing id would make
+        /// `run` wait forever. On the first failed spawn we therefore stop and cap the pool at the
+        /// helpers that actually started.
+        fn with_helpers(requested: usize, mut may_spawn: impl FnMut(usize) -> bool) -> Self {
+            let mut num_helpers = 0;
             let shared = Arc::new(Shared {
                 state: Mutex::new((0, None)),
                 wake: Condvar::new(),
@@ -1077,9 +1088,12 @@ mod pool {
                 done_lock: Mutex::new(()),
                 done_cv: Condvar::new(),
             });
-            for helper_idx in 0..num_helpers {
+            for helper_idx in 0..requested {
+                if !may_spawn(helper_idx) {
+                    break;
+                }
                 let sh = Arc::clone(&shared);
-                let _ = std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name(format!("mb-matvec-{helper_idx}"))
                     .spawn(move || {
                         let mut seen_gen = 0_u64;
@@ -1105,6 +1119,10 @@ mod pool {
                             }
                         }
                     });
+                if spawned.is_err() {
+                    break;
+                }
+                num_helpers += 1;
             }
             Self {
                 run_lock: Mutex::new(()),
@@ -1190,6 +1208,58 @@ mod pool {
 
     pub fn global() -> &'static MatvecPool {
         GLOBAL_POOL.get_or_init(MatvecPool::new)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[test]
+        fn pool_caps_at_helpers_that_actually_spawned() {
+            // Ask for 7 helpers but let only the first 2 start (simulated spawn failure).
+            let pool = Arc::new(MatvecPool::with_helpers(7, |idx| idx < 2));
+            assert_eq!(pool.num_helpers, 2);
+
+            let rows = 256;
+            let cols = 64;
+            let data: Vec<u8> = (0..rows * cols)
+                .map(|i| (((i * 13) % 71) as f32 - 35.0) * 0.01)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|i| (i as f32 - 30.0) * 0.02).collect();
+            let mut expected = vec![0.0_f32; rows];
+            matvec_rows(GgmlType::F32, &data, cols * 4, &x, &mut expected);
+
+            // Before the fix, requesting 8 threads here waited forever on helpers 3..7.
+            let (tx, rx) = mpsc::channel();
+            let p = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let mut out = vec![0.0_f32; rows];
+                p.run(GgmlType::F32, &data, cols * 4, &x, &mut out, 8);
+                let _ = tx.send(out);
+            });
+            let out = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("MatvecPool::run hung after a helper failed to spawn");
+            for (a, b) in expected.iter().zip(out.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        #[test]
+        fn pool_with_no_helpers_runs_inline() {
+            let pool = MatvecPool::with_helpers(4, |_| false);
+            assert_eq!(pool.num_helpers, 0);
+            let data: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut out = [0.0_f32; 2];
+            pool.run(GgmlType::F32, &data, 8, &[1.0, 1.0], &mut out, 4);
+            assert_eq!(out, [3.0, 7.0]);
+        }
     }
 }
 
