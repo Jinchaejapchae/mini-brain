@@ -32,7 +32,7 @@ fn print_usage() {
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
   minibrain-rs chat --model <path> [--peers <peers.json>] [--system default|compact|TEXT] [--raw] [sampling options]
-  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
+  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
   minibrain-rs mcp --model <path> [--peers <peers.json>] [--threads T] [--ctx C] [--seed S] [--raw]
   minibrain-rs peers init [--out minibrain.peers.json]
   minibrain-rs peers list --peers <peers.json>
@@ -842,6 +842,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut seed = 42_u64;
     let mut default_raw = false;
     let mut allow_remote = false;
+    let mut auto_shutdown = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -874,6 +875,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             "--raw" => default_raw = true,
             "--allow-remote" => allow_remote = true,
+            "--auto-shutdown" => auto_shutdown = true,
             "--help" | "-h" => {
                 print_usage();
                 return Ok(());
@@ -898,6 +900,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         seed,
         peers,
         vault_dir,
+        auto_shutdown,
     };
     serve(&model, &tok, &cfg)
 }

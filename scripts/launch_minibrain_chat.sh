@@ -107,4 +107,9 @@ echo "[MiniBrain] Press Ctrl+C to stop."
   done
 ) &
 
-exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" "${VAULT_ARGS[@]}" --host 127.0.0.1 --port "${PORT}"
+SHUTDOWN_ARGS=()
+if [[ "${MINIBRAIN_AUTO_SHUTDOWN:-1}" != "0" ]]; then
+  SHUTDOWN_ARGS=(--auto-shutdown)
+fi
+
+exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" "${VAULT_ARGS[@]}" "${SHUTDOWN_ARGS[@]}" --host 127.0.0.1 --port "${PORT}"

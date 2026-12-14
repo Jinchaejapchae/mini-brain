@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{
     encode_messages_fit, generate_reply, ChatMessage, GenerateConfig, InferenceSession,
@@ -32,6 +32,7 @@ pub struct ServeConfig {
     pub seed: u64,
     pub peers: PeerHub,
     pub vault_dir: Option<PathBuf>,
+    pub auto_shutdown: bool,
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -317,6 +318,7 @@ pub fn parse_json(s: &str) -> Result<JsonVal, String> {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     origin: Option<String>,
     body: Vec<u8>,
 }
@@ -359,7 +361,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     let raw_path = parts
         .next()
         .ok_or_else(|| (400, "missing HTTP path".to_string()))?;
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+    let (path_part, query_part) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let path = path_part.to_string();
+    let query = query_part.to_string();
 
     let mut content_length = 0_usize;
     let mut origin = None;
@@ -401,6 +405,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     Ok(HttpRequest {
         method,
         path,
+        query,
         origin,
         body,
     })
@@ -1235,12 +1240,37 @@ fn handle_vault_search(stream: &mut TcpStream, cors: &str, body: &[u8], cfg: &Se
     );
 }
 
+fn parse_shutdown_grace_ms(query: &str, body: &[u8]) -> u64 {
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("grace=") {
+                if let Ok(ms) = val.parse::<u64>() {
+                    return ms.min(15_000);
+                }
+            }
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(body) {
+        if let Ok(v) = parse_json(s) {
+            if let Some(ms) = v
+                .as_obj()
+                .and_then(|o| o.get("grace_ms"))
+                .and_then(JsonVal::as_f64)
+            {
+                return (ms.max(0.0) as u64).min(15_000);
+            }
+        }
+    }
+    0
+}
+
 fn handle_client(
     mut stream: TcpStream,
     model: &LlamaModel,
     tok: &Tokenizer,
     session: &mut InferenceSession,
     cfg: &mut ServeConfig,
+    shutdown_deadline: &mut Option<Instant>,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -1261,6 +1291,37 @@ fn handle_client(
         return;
     }
 
+    let is_shutdown_req = req.method == "POST" && req.path == "/v1/shutdown";
+    if !is_shutdown_req && shutdown_deadline.is_some() {
+        // Any normal request (e.g., browser reload GET / or /health) cancels a pending tab-close grace timer.
+        *shutdown_deadline = None;
+    }
+
+    if is_shutdown_req {
+        if !cfg.auto_shutdown {
+            write_json_error(
+                &mut stream,
+                403,
+                "Forbidden",
+                &cors,
+                "auto-shutdown is disabled; start server with --auto-shutdown",
+            );
+            return;
+        }
+        let grace_ms = parse_shutdown_grace_ms(&req.query, &req.body);
+        *shutdown_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
+        let body = format!("{{\"status\":\"shutting_down\",\"grace_ms\":{grace_ms}}}");
+        write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            &cors,
+            body.as_bytes(),
+        );
+        return;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             write_response(
@@ -1274,7 +1335,7 @@ fn handle_client(
         }
         ("GET", "/health") => {
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{}}}",
+                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"auto_shutdown\":{}}}",
                 json_escape(&model.cfg.name),
                 simd_backend_name(),
                 model.cfg.context_length,
@@ -1283,6 +1344,7 @@ fn handle_client(
                 cfg.default_raw,
                 cfg.peers.peers.iter().filter(|p| p.enabled).count(),
                 cfg.vault_dir.is_some(),
+                cfg.auto_shutdown,
             );
             write_response(
                 &mut stream,
@@ -1396,15 +1458,28 @@ pub fn serve_with_listener(
 ) -> Result<(), String> {
     let mut session = InferenceSession::new(model, cfg.seed);
     let mut live_cfg = cfg.clone();
+    let mut shutdown_deadline: Option<Instant> = None;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking listener: {e}"))?;
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(deadline) = shutdown_deadline {
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
-                handle_client(stream, model, tok, &mut session, &mut live_cfg);
+                handle_client(
+                    stream,
+                    model,
+                    tok,
+                    &mut session,
+                    &mut live_cfg,
+                    &mut shutdown_deadline,
+                );
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
@@ -1514,6 +1589,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="512" value="96"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
     <button id="resetBtn" class="btn" type="button">Reset</button>
+    <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="MiniBrain 로컬 서버를 완전히 종료합니다">종료</button>
   </div>
   <div id="peersPanel" role="dialog" aria-label="에이전트 연결 관리"></div>
 </header>
@@ -1536,10 +1612,10 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <script>
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge');
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),quitBtn=document.getElementById('quitBtn');
 const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
 const autoEl=document.getElementById('autoRoute'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
-let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false;
+let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
@@ -1626,6 +1702,21 @@ document.getElementById('resetBtn').onclick=()=>{
   const s=getActiveSession();s.messages=[];s.title='새 대화';history=[];log.innerHTML='';
   saveSessions();renderSessionList();
 };
+function sendCloseBeacon(){
+  if(!autoShutdown||shutdownSent)return;
+  shutdownSent=true;
+  if(navigator.sendBeacon){navigator.sendBeacon('/v1/shutdown?grace=2500');}
+}
+window.addEventListener('pagehide',sendCloseBeacon);
+window.addEventListener('beforeunload',sendCloseBeacon);
+quitBtn.onclick=async()=>{
+  shutdownSent=true;
+  send.disabled=true;inp.disabled=true;quitBtn.disabled=true;
+  try{await fetch('/v1/shutdown?grace=0',{method:'POST'});}catch(_){}
+  info.textContent='종료됨';
+  addMsg('assistant','MiniBrain 로컬 서버가 완전히 종료되었습니다. 이 창을 닫으셔도 됩니다.');
+  setTimeout(()=>{try{window.close();}catch(_){}},250);
+};
 
 function applyPeersData(d){
   peersData=d.peers||[];
@@ -1676,6 +1767,8 @@ fetch('/health').then(r=>r.json()).then(d=>{
   info.textContent=`${d.model} · ${d.simd} · ctx ${d.ctx}`;
   rawEl.checked=!!d.default_raw;
   vaultEnabled=!!d.vault_enabled;
+  autoShutdown=!!d.auto_shutdown;
+  if(autoShutdown){quitBtn.style.display='inline-block';}
   if(vaultEnabled){
     vaultBadge.style.display='inline-block';
     vaultBadge.className='pill pill-ok';
