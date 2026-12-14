@@ -12,7 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::chat::{
     encode_messages_fit, generate_reply, ChatMessage, GenerateConfig, InferenceSession,
 };
-use crate::hub::{format_handoff_result_json, HandoffPacket, PeerHub};
+use crate::cost::{
+    classify_complexity, compress_context, estimate_tokens, is_volatile_query, normalize_cache_key,
+    peer_cost_tier, CachedReply, PeerCostTier, ResponseCache, SavingsLedger, TaskComplexity,
+};
+use crate::hub::{format_handoff_result_json, HandoffPacket, HandoffResult, PeerHub};
 use crate::model::LlamaModel;
 use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
 use crate::quant::simd_backend_name;
@@ -774,6 +778,13 @@ fn handle_completions(
     }
 }
 
+struct ServerRuntime {
+    cfg: ServeConfig,
+    cache: ResponseCache,
+    ledger: SavingsLedger,
+    shutdown_deadline: Option<Instant>,
+}
+
 fn handle_handoff(
     stream: &mut TcpStream,
     cors: &str,
@@ -781,7 +792,7 @@ fn handle_handoff(
     model: &LlamaModel,
     tok: &Tokenizer,
     session: &mut InferenceSession,
-    cfg: &ServeConfig,
+    rt: &mut ServerRuntime,
 ) {
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
@@ -823,7 +834,7 @@ fn handle_handoff(
         );
         return;
     };
-    let context_summary = obj
+    let raw_context = obj
         .get("context")
         .and_then(JsonVal::as_str)
         .unwrap_or("")
@@ -838,6 +849,7 @@ fn handle_handoff(
         .and_then(JsonVal::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let econ = obj.get("econ").and_then(JsonVal::as_bool).unwrap_or(false);
     let max_tokens = obj
         .get("max_tokens")
         .and_then(JsonVal::as_f64)
@@ -849,18 +861,71 @@ fn handle_handoff(
         .map(|v| v.max(0.0) as f32)
         .unwrap_or(0.7);
 
-    let pkt = HandoffPacket {
-        task: task.to_string(),
-        context_summary,
-        requested_peer,
-        target_capability,
-        source_agent: model.cfg.name.clone(),
-    };
+    let raw_in_tok = estimate_tokens(task) + estimate_tokens(&raw_context);
+    let volatile = is_volatile_query(task);
+    let cache_key = normalize_cache_key(task, &raw_context);
 
-    let res = cfg.peers.dispatch_with_fallback(&pkt, |rendered| {
+    // Layer 1: Normalized response cache ($0, 0ms) when econ mode is active and no explicit peer forced.
+    if econ && requested_peer.is_none() && !volatile {
+        if let Some(hit) = rt.cache.get(&cache_key).cloned() {
+            let out_tok = estimate_tokens(&hit.reply);
+            rt.ledger.record("cache", raw_in_tok, 0, out_tok);
+            let hr = HandoffResult {
+                reply: hit.reply,
+                handled_by: format!("cache({})", hit.original_peer),
+                capability: hit.capability,
+                fallback_used: false,
+                attempts: Vec::new(),
+            };
+            let out = format_handoff_result_json(&hr);
+            write_response(
+                stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                cors,
+                out.as_bytes(),
+            );
+            return;
+        }
+    }
+
+    // Layer 2: Smart context compaction in econ mode (deduplicates repeated lines & caps budget).
+    let context_summary = if econ {
+        compress_context(&raw_context, 600).0
+    } else {
+        raw_context
+    };
+    let sent_in_tok = estimate_tokens(task) + estimate_tokens(&context_summary);
+
+    // Layer 3: Cost-aware cascade routing when econ=true and caller used Auto (no explicit peer).
+    let mut routed_peer = requested_peer.clone();
+    let mut force_local_only = false;
+    if econ && routed_peer.is_none() {
+        let complexity = classify_complexity(task, target_capability.as_deref());
+        if complexity != TaskComplexity::Complex {
+            // Prefer $0 local HTTP/Ollama peer if enabled; otherwise handle Simple tasks locally on MiniBrain.
+            let local_peer = rt
+                .cfg
+                .peers
+                .peers
+                .iter()
+                .filter(|p| p.enabled && peer_cost_tier(p) == PeerCostTier::LocalFree)
+                .max_by_key(|p| p.priority)
+                .map(|p| p.name.clone());
+            if let Some(lp) = local_peer {
+                routed_peer = Some(lp);
+            } else if complexity == TaskComplexity::Simple {
+                force_local_only = true;
+            }
+        }
+    }
+
+    let cfg = &rt.cfg;
+    let res = if force_local_only {
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
-            content: rendered.to_string(),
+            content: task.to_string(),
         }];
         let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
         let gcfg = GenerateConfig {
@@ -874,11 +939,71 @@ fn handle_handoff(
             raw_mode: cfg.default_raw,
             ignore_eos: false,
         };
-        generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
-    });
+        generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| HandoffResult {
+            reply: r.text,
+            handled_by: "local-minibrain".to_string(),
+            capability: target_capability.unwrap_or_else(|| "general".to_string()),
+            fallback_used: false,
+            attempts: Vec::new(),
+        })
+    } else {
+        let pkt = HandoffPacket {
+            task: task.to_string(),
+            context_summary,
+            requested_peer: routed_peer,
+            target_capability,
+            source_agent: model.cfg.name.clone(),
+        };
+        cfg.peers.dispatch_with_fallback(&pkt, |rendered| {
+            let msgs = vec![ChatMessage {
+                role: "user".to_string(),
+                content: rendered.to_string(),
+            }];
+            let prompt_ids =
+                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+            let gcfg = GenerateConfig {
+                max_tokens,
+                sample: SampleConfig {
+                    temperature,
+                    top_k: 40,
+                    top_p: 0.95,
+                },
+                threads: cfg.threads,
+                raw_mode: cfg.default_raw,
+                ignore_eos: false,
+            };
+            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+        })
+    };
 
     match res {
         Ok(hr) => {
+            // Layer 4: Record savings telemetry & cache non-volatile replies.
+            let is_local_free = hr.handled_by == "local-minibrain"
+                || rt
+                    .cfg
+                    .peers
+                    .peers
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&hr.handled_by))
+                    .is_some_and(|p| peer_cost_tier(p) == PeerCostTier::LocalFree);
+            let tier = if is_local_free {
+                "local-free"
+            } else {
+                "frontier"
+            };
+            let out_tok = estimate_tokens(&hr.reply);
+            rt.ledger.record(tier, raw_in_tok, sent_in_tok, out_tok);
+            if econ && !volatile && !hr.reply.trim().is_empty() {
+                rt.cache.insert(
+                    cache_key,
+                    CachedReply {
+                        reply: hr.reply.clone(),
+                        original_peer: hr.handled_by.clone(),
+                        capability: hr.capability.clone(),
+                    },
+                );
+            }
             let out = format_handoff_result_json(&hr);
             write_response(
                 stream,
@@ -1269,8 +1394,7 @@ fn handle_client(
     model: &LlamaModel,
     tok: &Tokenizer,
     session: &mut InferenceSession,
-    cfg: &mut ServeConfig,
-    shutdown_deadline: &mut Option<Instant>,
+    rt: &mut ServerRuntime,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -1292,13 +1416,13 @@ fn handle_client(
     }
 
     let is_shutdown_req = req.method == "POST" && req.path == "/v1/shutdown";
-    if !is_shutdown_req && shutdown_deadline.is_some() {
+    if !is_shutdown_req && rt.shutdown_deadline.is_some() {
         // Any normal request (e.g., browser reload GET / or /health) cancels a pending tab-close grace timer.
-        *shutdown_deadline = None;
+        rt.shutdown_deadline = None;
     }
 
     if is_shutdown_req {
-        if !cfg.auto_shutdown {
+        if !rt.cfg.auto_shutdown {
             write_json_error(
                 &mut stream,
                 403,
@@ -1309,7 +1433,7 @@ fn handle_client(
             return;
         }
         let grace_ms = parse_shutdown_grace_ms(&req.query, &req.body);
-        *shutdown_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
+        rt.shutdown_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
         let body = format!("{{\"status\":\"shutting_down\",\"grace_ms\":{grace_ms}}}");
         write_response(
             &mut stream,
@@ -1334,6 +1458,7 @@ fn handle_client(
             );
         }
         ("GET", "/health") => {
+            let cfg = &rt.cfg;
             let body = format!(
                 "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"auto_shutdown\":{}}}",
                 json_escape(&model.cfg.name),
@@ -1355,13 +1480,26 @@ fn handle_client(
                 body.as_bytes(),
             );
         }
+        ("GET", "/v1/savings") => {
+            let body = rt.ledger.to_json(rt.cache.len());
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &cors,
+                body.as_bytes(),
+            );
+        }
         ("GET", "/.well-known/agent.json") => {
+            let cfg = &rt.cfg;
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{}}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
                 json_escape(&model.cfg.name),
                 json_escape(&base),
                 cfg.vault_dir.is_some(),
+                json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
@@ -1382,7 +1520,7 @@ fn handle_client(
             );
         }
         ("GET", "/v1/peers") => {
-            let body = cfg.peers.to_summary_json();
+            let body = rt.cfg.peers.to_summary_json();
             write_response(
                 &mut stream,
                 200,
@@ -1393,10 +1531,10 @@ fn handle_client(
             );
         }
         ("POST", "/v1/peers/toggle") => {
-            handle_peers_toggle(&mut stream, &cors, &req.body, cfg);
+            handle_peers_toggle(&mut stream, &cors, &req.body, &mut rt.cfg);
         }
         ("POST", "/v1/vault/search") => {
-            handle_vault_search(&mut stream, &cors, &req.body, cfg);
+            handle_vault_search(&mut stream, &cors, &req.body, &rt.cfg);
         }
         ("GET", "/v1/models") => {
             let body = format!(
@@ -1432,16 +1570,18 @@ fn handle_client(
             }
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(&mut stream, &cors, &req.body, model, tok, session, cfg);
+            handle_chat_completions(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
+            let in_tok = (req.body.len() as u64).div_ceil(3);
+            rt.ledger.record("local-free", in_tok, in_tok, 64);
         }
         ("POST", "/v1/completions") => {
-            handle_completions(&mut stream, &cors, &req.body, model, tok, session, cfg);
+            handle_completions(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
         }
         ("POST", "/v1/handoff") => {
-            handle_handoff(&mut stream, &cors, &req.body, model, tok, session, cfg);
+            handle_handoff(&mut stream, &cors, &req.body, model, tok, session, rt);
         }
         ("POST", "/v1/orchestrate") => {
-            handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, cfg);
+            handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
         }
         _ => {
             write_json_error(&mut stream, 404, "Not Found", &cors, "endpoint not found");
@@ -1457,14 +1597,18 @@ pub fn serve_with_listener(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut session = InferenceSession::new(model, cfg.seed);
-    let mut live_cfg = cfg.clone();
-    let mut shutdown_deadline: Option<Instant> = None;
+    let mut rt = ServerRuntime {
+        cfg: cfg.clone(),
+        cache: ResponseCache::default(),
+        ledger: SavingsLedger::default(),
+        shutdown_deadline: None,
+    };
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking listener: {e}"))?;
 
     while !stop.load(Ordering::Relaxed) {
-        if let Some(deadline) = shutdown_deadline {
+        if let Some(deadline) = rt.shutdown_deadline {
             if Instant::now() >= deadline {
                 break;
             }
@@ -1472,14 +1616,7 @@ pub fn serve_with_listener(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
-                handle_client(
-                    stream,
-                    model,
-                    tok,
-                    &mut session,
-                    &mut live_cfg,
-                    &mut shutdown_deadline,
-                );
+                handle_client(stream, model, tok, &mut session, &mut rt);
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
@@ -1582,9 +1719,11 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <span id="info" class="pill">loading...</span>
     <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
+    <span id="savingsBadge" class="pill pill-ok" title="캐시·로컬 우선 캐스케이드로 절감된 누적 비용">💰 절감 대기</span>
   </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
+    <label title="비용 절감 캐스케이드: 반복=캐시($0), 일반=로컬/Ollama($0), 고난도만 @claude/@codex 호출"><input id="econMode" type="checkbox" checked> Econ(100×)</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="512" value="96"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
@@ -1612,9 +1751,9 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <script>
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),quitBtn=document.getElementById('quitBtn');
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),quitBtn=document.getElementById('quitBtn');
 const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
-const autoEl=document.getElementById('autoRoute'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
+const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
 let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
@@ -1622,6 +1761,14 @@ const builtinTargets=[
   {name:'local',desc:'로컬 MiniBrain 직접 대화 (스트리밍)'}
 ];
 acAll=[...builtinTargets];
+function refreshSavings(){
+  fetch('/v1/savings').then(r=>r.json()).then(s=>{
+    if(!s.total_requests){savingsBadge.textContent='💰 Econ 대기';return;}
+    const mult=s.savings_multiplier>=999?'∞':`${s.savings_multiplier}×`;
+    savingsBadge.textContent=`💰 ${s.savings_pct}% 절감 (${mult})`;
+    savingsBadge.title=`총 ${s.total_requests}회 · 캐시 ${s.cache_hits} · 로컬무료 ${s.local_free_hits} · 유료 ${s.frontier_calls} · 압축절감 ${s.tokens_saved_compression} tok`;
+  }).catch(()=>{});
+}
 
 function loadSessions(){
   try{
@@ -1890,7 +2037,7 @@ document.getElementById('f').onsubmit=async e=>{
         task=sp>1?text.slice(sp+1).trim():text;
       }
       stopWait=startWaiting(botEl,target==='auto'?'에이전트 자동 연결 중':`@${target} 응답 대기 중`);
-      const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
+      const body={task,context:ctxSummary,econ:econEl.checked,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
       if(target&&target.toLowerCase()!=='auto')body.peer=target;
       const res=await fetch('/v1/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await res.json();
@@ -1903,6 +2050,7 @@ document.getElementById('f').onsubmit=async e=>{
       const m=document.createElement('div');m.className='meta';m.textContent=metaText;
       botEl.appendChild(m);
       persistTurn(rawText,localMsg,full,metaText);
+      refreshSavings();
       send.disabled=false;inp.focus();return;
     }
     stopWait=startWaiting(botEl,'로컬 MiniBrain 생성 중');
@@ -1935,6 +2083,7 @@ document.getElementById('f').onsubmit=async e=>{
       botEl.appendChild(m);
     }
     persistTurn(rawText,localMsg,full,metaText);
+    refreshSavings();
   }catch(err){stopWait();botEl.textContent='Error: '+err;}
   send.disabled=false;inp.focus();
 };

@@ -1,5 +1,6 @@
 pub mod bpe_train;
 pub mod chat;
+pub mod cost;
 pub mod gguf;
 pub mod hub;
 pub mod mcp;

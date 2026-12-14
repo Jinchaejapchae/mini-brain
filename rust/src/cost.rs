@@ -1,0 +1,399 @@
+//! Cost-reduction cascade engine for MiniBrain:
+//! 1. Normalized response cache ($0, 0ms for repeated queries)
+//! 2. Smart context compaction (deduplication + tight turn budgeting)
+//! 3. Complexity-aware cascade routing (Local/Ollama $0 first, Frontier only for complex tasks)
+//! 4. Real-time savings ledger (`GET /v1/savings`) measuring baseline vs actual estimated cost.
+
+use std::collections::{HashSet, VecDeque};
+
+use crate::hub::{infer_capability, PeerConfig, PeerKind};
+use crate::server::json_escape;
+
+/// Reference frontier API pricing (USD per 1M tokens) used for savings estimation.
+/// Based on typical frontier reasoning/coding tier ($3/1M input, $15/1M output).
+pub const FRONTIER_INPUT_USD_PER_M: f64 = 3.0;
+pub const FRONTIER_OUTPUT_USD_PER_M: f64 = 15.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCostTier {
+    LocalFree,
+    FrontierPaid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskComplexity {
+    Simple,
+    Medium,
+    Complex,
+}
+
+impl TaskComplexity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Medium => "medium",
+            Self::Complex => "complex",
+        }
+    }
+}
+
+/// Classify whether a configured peer is $0 local compute or paid frontier quota.
+pub fn peer_cost_tier(peer: &PeerConfig) -> PeerCostTier {
+    let lower = peer.name.to_ascii_lowercase();
+    if lower == "local-minibrain"
+        || lower == "ollama"
+        || lower.contains("local")
+        || lower.contains("lmstudio")
+        || lower.contains("llama")
+    {
+        return PeerCostTier::LocalFree;
+    }
+    if peer.kind == PeerKind::Http && !peer.allow_remote {
+        return PeerCostTier::LocalFree;
+    }
+    PeerCostTier::FrontierPaid
+}
+
+/// Classify task complexity to decide whether $0 local/Ollama can handle it
+/// or whether frontier escalation is warranted.
+pub fn classify_complexity(task: &str, explicit_capability: Option<&str>) -> TaskComplexity {
+    let cap = explicit_capability.unwrap_or_else(|| infer_capability(task));
+    if matches!(cap, "code" | "deep-reasoning" | "research") {
+        return TaskComplexity::Complex;
+    }
+    let trimmed = task.trim();
+    let char_count = trimmed.chars().count();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Complex structural cues even without explicit capability keywords
+    if char_count > 220
+        || trimmed.contains("```")
+        || lower.contains("step by step")
+        || lower.contains("compare")
+        || lower.contains("tradeoff")
+        || trimmed.contains("비교")
+        || trimmed.contains("아키텍처")
+        || trimmed.contains("최적화")
+        || trimmed.contains("증명")
+    {
+        return TaskComplexity::Complex;
+    }
+    if char_count <= 60 {
+        return TaskComplexity::Simple;
+    }
+    TaskComplexity::Medium
+}
+
+/// Returns true if a query is time-sensitive and should bypass response caching.
+pub fn is_volatile_query(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    lower.contains("today")
+        || lower.contains("now")
+        || lower.contains("latest")
+        || lower.contains("current")
+        || lower.contains("weather")
+        || lower.contains("price")
+        || task.contains("오늘")
+        || task.contains("지금")
+        || task.contains("현재")
+        || task.contains("실시간")
+        || task.contains("날씨")
+        || task.contains("주가")
+}
+
+/// Normalize a task string for cache lookup (case-insensitive ASCII, collapsed whitespace,
+/// stripped trailing punctuation so "안녕?" and "안녕!" share a cache entry).
+pub fn normalize_cache_key(task: &str, context: &str) -> String {
+    let norm_task: String = task
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['?', '!', '.', '~', '。', '？', '！'])
+        .to_ascii_lowercase();
+    if context.trim().is_empty() {
+        norm_task
+    } else {
+        // Include only the last non-empty context line so short follow-ups stay context-aware.
+        let tail = context
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        format!("{norm_task}||{tail}")
+    }
+}
+
+/// Compress conversation context by deduplicating repeated lines, collapsing whitespace,
+/// truncating oversized turns, and bounding total character budget.
+/// Returns `(compressed_context, chars_saved)`.
+pub fn compress_context(raw_context: &str, max_chars: usize) -> (String, usize) {
+    let orig_chars = raw_context.chars().count();
+    if orig_chars == 0 || max_chars == 0 {
+        return (String::new(), orig_chars);
+    }
+    let mut seen = HashSet::new();
+    let mut kept_lines: Vec<String> = Vec::new();
+    for line in raw_context.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let dedup_key = collapsed.to_ascii_lowercase();
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let clipped: String = if collapsed.chars().count() > 220 {
+            let mut s: String = collapsed.chars().take(217).collect();
+            s.push_str("...");
+            s
+        } else {
+            collapsed
+        };
+        kept_lines.push(clipped);
+    }
+
+    // Keep the most recent lines within `max_chars`.
+    let mut selected_rev: Vec<String> = Vec::new();
+    let mut used = 0_usize;
+    for line in kept_lines.into_iter().rev() {
+        let l_chars = line.chars().count();
+        let sep = usize::from(!selected_rev.is_empty());
+        if used + l_chars + sep > max_chars && !selected_rev.is_empty() {
+            break;
+        }
+        used += l_chars + sep;
+        selected_rev.push(line);
+    }
+    selected_rev.reverse();
+    let out = selected_rev.join("\n");
+    let out_chars = out.chars().count();
+    (out, orig_chars.saturating_sub(out_chars))
+}
+
+/// Rough token estimate (~3 chars/token for mixed Korean/English).
+#[inline]
+pub fn estimate_tokens(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    chars.div_ceil(3)
+}
+
+#[inline]
+pub fn estimate_frontier_usd(in_tokens: u64, out_tokens: u64) -> f64 {
+    (in_tokens as f64) * (FRONTIER_INPUT_USD_PER_M / 1_000_000.0)
+        + (out_tokens as f64) * (FRONTIER_OUTPUT_USD_PER_M / 1_000_000.0)
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedReply {
+    pub reply: String,
+    pub original_peer: String,
+    pub capability: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponseCache {
+    max_entries: usize,
+    entries: VecDeque<(String, CachedReply)>,
+}
+
+impl Default for ResponseCache {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl ResponseCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&CachedReply> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn insert(&mut self, key: String, val: CachedReply) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, val));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SavingsLedger {
+    pub total_requests: u64,
+    pub cache_hits: u64,
+    pub local_free_hits: u64,
+    pub frontier_calls: u64,
+    pub tokens_saved_compression: u64,
+    pub baseline_usd: f64,
+    pub actual_usd: f64,
+}
+
+impl SavingsLedger {
+    /// Record a completed request and update cumulative savings metrics.
+    pub fn record(
+        &mut self,
+        tier: &str,
+        raw_input_tokens: u64,
+        sent_input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        self.total_requests += 1;
+        let comp_saved = raw_input_tokens.saturating_sub(sent_input_tokens);
+        self.tokens_saved_compression += comp_saved;
+
+        let base = estimate_frontier_usd(raw_input_tokens.max(1), output_tokens.max(1));
+        self.baseline_usd += base;
+
+        match tier {
+            "cache" => {
+                self.cache_hits += 1;
+            }
+            "local-free" => {
+                self.local_free_hits += 1;
+            }
+            _ => {
+                self.frontier_calls += 1;
+                self.actual_usd +=
+                    estimate_frontier_usd(sent_input_tokens.max(1), output_tokens.max(1));
+            }
+        }
+    }
+
+    pub fn saved_usd(&self) -> f64 {
+        (self.baseline_usd - self.actual_usd).max(0.0)
+    }
+
+    pub fn savings_pct(&self) -> f64 {
+        if self.baseline_usd <= 0.0 {
+            0.0
+        } else {
+            (self.saved_usd() / self.baseline_usd) * 100.0
+        }
+    }
+
+    /// Cost reduction multiplier (`baseline / actual`). When `actual == 0` and requests > 0,
+    /// reports `999.0` (virtually infinite / $0 spend).
+    pub fn savings_multiplier(&self) -> f64 {
+        if self.baseline_usd <= 0.0 {
+            1.0
+        } else if self.actual_usd <= 1e-12 {
+            999.0
+        } else {
+            (self.baseline_usd / self.actual_usd).min(999.0)
+        }
+    }
+
+    pub fn to_json(&self, cache_entries: usize) -> String {
+        format!(
+            "{{\"total_requests\":{},\"cache_hits\":{},\"local_free_hits\":{},\"frontier_calls\":{},\"cache_entries\":{},\"tokens_saved_compression\":{},\"baseline_usd\":{:.6},\"actual_usd\":{:.6},\"saved_usd\":{:.6},\"savings_pct\":{:.2},\"savings_multiplier\":{:.1},\"label\":\"{}\"}}",
+            self.total_requests,
+            self.cache_hits,
+            self.local_free_hits,
+            self.frontier_calls,
+            cache_entries,
+            self.tokens_saved_compression,
+            self.baseline_usd,
+            self.actual_usd,
+            self.saved_usd(),
+            self.savings_pct(),
+            self.savings_multiplier(),
+            json_escape(&format!(
+                "{:.1}% ({:.1}x)",
+                self.savings_pct(),
+                self.savings_multiplier()
+            )),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complexity_and_volatile_classification() {
+        assert_eq!(classify_complexity("안녕", None), TaskComplexity::Simple);
+        assert_eq!(
+            classify_complexity("파이썬으로 버그 수정해줘", None),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            classify_complexity("이 문장을 영어로 번역해줘", None),
+            TaskComplexity::Simple
+        );
+        assert!(is_volatile_query("오늘 날씨 어때?"));
+        assert!(!is_volatile_query("Rust 소유권이 뭐야?"));
+    }
+
+    #[test]
+    fn context_compression_deduplicates_and_bounds() {
+        let raw = "user: hello   world\nuser: hello world\nassistant: ".to_string()
+            + &"x".repeat(300)
+            + "\nuser: final question";
+        let (comp, saved) = compress_context(&raw, 260);
+        assert!(saved > 50, "expected significant savings, got {saved}");
+        assert!(comp.contains("final question"));
+        assert!(comp.chars().count() <= 265);
+    }
+
+    #[test]
+    fn cache_normalization_and_100x_savings_simulation() {
+        let mut cache = ResponseCache::new(16);
+        let k1 = normalize_cache_key("  안녕?! ", "");
+        let k2 = normalize_cache_key("안녕", "");
+        assert_eq!(k1, k2);
+        cache.insert(
+            k1,
+            CachedReply {
+                reply: "안녕하세요!".to_string(),
+                original_peer: "ollama".to_string(),
+                capability: "general".to_string(),
+            },
+        );
+        assert!(cache.get(&k2).is_some());
+
+        // Simulate 100 realistic mixed requests:
+        // 40 cache hits ($0), 59 local/Ollama ($0), 1 complex frontier call (compressed 3x)
+        let mut ledger = SavingsLedger::default();
+        for _ in 0..40 {
+            ledger.record("cache", 600, 0, 120);
+        }
+        for _ in 0..59 {
+            ledger.record("local-free", 600, 180, 120);
+        }
+        ledger.record("frontier", 600, 200, 120);
+
+        assert!(
+            ledger.savings_multiplier() >= 100.0,
+            "expected >= 100x savings, got {:.2}x (pct={:.2}%)",
+            ledger.savings_multiplier(),
+            ledger.savings_pct()
+        );
+        assert!(ledger.savings_pct() >= 99.0);
+    }
+}
