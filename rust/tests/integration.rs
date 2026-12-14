@@ -1671,3 +1671,195 @@ fn http_server_econ_cascade_cache_and_savings_endpoint() {
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
+
+#[test]
+fn cli_board_cross_process_claims_and_board_orchestrate() {
+    use std::process::Stdio;
+
+    use minibrain_rs::server::{parse_json, JsonVal};
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let mut board = std::env::temp_dir();
+    board.push(format!(
+        "minibrain_rs_test_{}_board.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&board);
+    let board_s = board.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(bin)
+            .arg("board")
+            .args(args)
+            .args(["--board", &board_s])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // A dependent pair plus five independent tasks.
+    let (ok, first, err) = run(&["add", "--prompt", "research it", "--capability", "research"]);
+    assert!(ok, "{err}");
+    assert_eq!(first, "1");
+    let (ok, _, err) = run(&[
+        "add",
+        "--prompt",
+        "code it",
+        "--capability",
+        "code",
+        "--deps",
+        "1",
+    ]);
+    assert!(ok, "{err}");
+    for i in 0..5 {
+        let p = format!("bulk {i}");
+        assert!(run(&["add", "--prompt", &p]).0);
+    }
+    let (ok, _, err) = run(&["add", "--prompt", "x", "--deps", "99"]);
+    assert!(!ok && err.contains("does not exist"), "{err}");
+
+    // Eight processes race for the six ready tasks: each ready task goes to exactly one.
+    let children: Vec<_> = (0..8)
+        .map(|w| {
+            Command::new(bin)
+                .args(["board", "claim", "--board", &board_s, "--agent"])
+                .arg(format!("proc{w}"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    let mut empty = 0;
+    for c in children {
+        let out = c.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = parse_json(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        match v.as_obj().unwrap().get("task").unwrap() {
+            JsonVal::Null => empty += 1,
+            t => claimed.push(
+                t.as_obj()
+                    .unwrap()
+                    .get("id")
+                    .and_then(JsonVal::as_f64)
+                    .unwrap() as u64,
+            ),
+        }
+    }
+    claimed.sort_unstable();
+    assert_eq!(claimed, vec![1, 3, 4, 5, 6, 7], "task #2 waits for #1");
+    assert_eq!(empty, 2);
+
+    // Finish #1 as its owner; the dependent task then carries #1's result.
+    let list = run(&["list", "--json", "--status", "running"]).1;
+    let tasks = parse_json(&list).unwrap();
+    let owner_of_1 = tasks
+        .as_obj()
+        .unwrap()
+        .get("tasks")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|t| t.as_obj().unwrap().get("id").and_then(JsonVal::as_f64) == Some(1.0))
+        .and_then(|t| {
+            t.as_obj()
+                .unwrap()
+                .get("assignee")
+                .and_then(JsonVal::as_str)
+                .map(str::to_string)
+        })
+        .unwrap();
+    let (ok, _, err) = run(&[
+        "complete", "--id", "1", "--agent", "intruder", "--result", "x",
+    ]);
+    assert!(!ok && err.contains("lease"), "{err}");
+    assert!(
+        run(&[
+            "complete",
+            "--id",
+            "1",
+            "--agent",
+            &owner_of_1,
+            "--result",
+            "FINDINGS"
+        ])
+        .0
+    );
+
+    let (ok, out, err) = run(&["claim", "--agent", "coder", "--caps", "code"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("FINDINGS") && out.contains("\"id\":2"),
+        "{out}"
+    );
+    let (ok, out, _) = run(&["fail", "--id", "2", "--agent", "coder", "--error", "boom"]);
+    assert!(ok && out.contains("\"pending\""), "{out}");
+
+    // `work --once` without peers or a model fails its attempt but keeps the queue moving.
+    let (ok, out, err) = run(&["work", "--agent", "coder", "--caps", "code", "--once"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"processed\":1"), "{out}");
+    assert!(err.contains("FAIL #2"), "{err}");
+
+    let (ok, out, _) = run(&["list"]);
+    assert!(
+        ok && out.contains("TOTAL=7") && out.contains("DONE=1"),
+        "{out}"
+    );
+    let (ok, out, _) = run(&["show", "--id", "2"]);
+    assert!(ok && out.contains("\"attempts\":2"), "{out}");
+
+    // `orchestrate --board` runs the plan through the same board file with the local model.
+    let gguf = temp_gguf_path("board_orch");
+    fs::write(&gguf, build_synthetic_llama_gguf(GgmlType::F16, true)).unwrap();
+    let out = Command::new(bin)
+        .args(["orchestrate", "--model"])
+        .arg(&gguf)
+        .args([
+            "--board",
+            &board_s,
+            "--task",
+            "[research] check docs ; [code] write test",
+            "--max-tokens",
+            "4",
+            "--workers",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = parse_json(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let obj = v.as_obj().unwrap();
+    assert_eq!(
+        obj.get("task_ids").and_then(JsonVal::as_arr).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        obj.get("failed").and_then(JsonVal::as_arr).unwrap().len(),
+        0
+    );
+    assert_eq!(
+        obj.get("subtask_count").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+    let (_, out, _) = run(&["list"]);
+    assert!(out.contains("TOTAL=9") && out.contains("DONE=3"), "{out}");
+
+    let _ = fs::remove_file(&gguf);
+    let _ = fs::remove_file(&board);
+}

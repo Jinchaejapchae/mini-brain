@@ -5,7 +5,12 @@
 //! with zero Python/PyTorch dependency.
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
+use crate::board::{
+    counts_to_json, task_to_json, AgentSpec, FailOutcome, NewTask, TaskBoard, TaskStatus,
+    DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
+};
 use crate::chat::{
     encode_messages_fit, generate_reply, resolve_system_prompt, ChatMessage, GenerateConfig,
     InferenceSession,
@@ -26,6 +31,8 @@ pub struct McpConfig {
     pub default_raw: bool,
     pub seed: u64,
     pub peers: PeerHub,
+    /// Shared task board file; enables the `minibrain_board_*` tools when set.
+    pub board: Option<PathBuf>,
 }
 
 fn format_json_id(id: Option<&JsonVal>) -> String {
@@ -61,9 +68,7 @@ fn tool_text_result(text: &str, is_error: bool) -> String {
     )
 }
 
-fn tools_list_json() -> &'static str {
-    concat!(
-        "{\"tools\":[",
+const CORE_TOOLS_JSON: &str = concat!(
         "{\"name\":\"minibrain_chat\",",
         "\"description\":\"Send a message to the local MiniBrain GGUF model with incremental KV-cache reuse across turns.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
@@ -105,9 +110,214 @@ fn tools_list_json() -> &'static str {
         "},\"required\":[\"text\"]}},",
         "{\"name\":\"minibrain_model_info\",",
         "\"description\":\"Return architecture, context length, vocabulary size, KV cache size, and active SIMD backend of the loaded MiniBrain model.\",",
-        "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
-        "]}"
-    )
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+);
+
+const BOARD_TOOLS_JSON: &str = concat!(
+        "{\"name\":\"minibrain_board_list\",",
+        "\"description\":\"List tasks on the shared MiniBrain task board with per-state counts.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"status\":{\"type\":\"string\",\"description\":\"Optional filter: pending, running, done, failed\"},",
+        "\"group\":{\"type\":\"string\",\"description\":\"Optional group filter\"}",
+        "}}},",
+        "{\"name\":\"minibrain_board_add\",",
+        "\"description\":\"Add a task to the shared task board. It becomes claimable once every dependency is done.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"prompt\":{\"type\":\"string\",\"description\":\"What the task should do\"},",
+        "\"title\":{\"type\":\"string\",\"description\":\"Short title (defaults to the prompt start)\"},",
+        "\"capability\":{\"type\":\"string\",\"description\":\"code, research, deep-reasoning, general (default general)\"},",
+        "\"deps\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"Ids of tasks that must finish first\"},",
+        "\"preferred_agent\":{\"type\":\"string\",\"description\":\"Agent that should be offered this task first\"},",
+        "\"group\":{\"type\":\"string\",\"description\":\"Optional group name\"},",
+        "\"max_attempts\":{\"type\":\"integer\",\"description\":\"Attempts before the task is marked failed (default 3)\"}",
+        "},\"required\":[\"prompt\"]}},",
+        "{\"name\":\"minibrain_board_claim\",",
+        "\"description\":\"Atomically claim the next ready task you can do. Returns the task (run_prompt includes results of its dependencies) or null.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"agent\":{\"type\":\"string\",\"description\":\"Your agent name (used for complete/fail)\"},",
+        "\"capabilities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Capabilities you can handle (empty = any)\"},",
+        "\"group\":{\"type\":\"string\",\"description\":\"Only claim from this group\"},",
+        "\"lease_sec\":{\"type\":\"integer\",\"description\":\"Lease length in seconds (default 600)\"}",
+        "},\"required\":[\"agent\"]}},",
+        "{\"name\":\"minibrain_board_heartbeat\",",
+        "\"description\":\"Extend the lease on a task you are still working on.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
+        "\"lease_sec\":{\"type\":\"integer\",\"description\":\"New lease length in seconds (default 600)\"}",
+        "},\"required\":[\"id\",\"agent\"]}},",
+        "{\"name\":\"minibrain_board_complete\",",
+        "\"description\":\"Report the result of a task you claimed.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
+        "\"result\":{\"type\":\"string\",\"description\":\"Task output\"}",
+        "},\"required\":[\"id\",\"agent\",\"result\"]}},",
+        "{\"name\":\"minibrain_board_fail\",",
+        "\"description\":\"Report that a claimed task failed. It is retried until its attempts run out.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
+        "\"error\":{\"type\":\"string\",\"description\":\"What went wrong\"}",
+        "},\"required\":[\"id\",\"agent\",\"error\"]}}"
+);
+
+fn tools_list_json(board_enabled: bool) -> String {
+    if board_enabled {
+        format!("{{\"tools\":[{CORE_TOOLS_JSON},{BOARD_TOOLS_JSON}]}}")
+    } else {
+        format!("{{\"tools\":[{CORE_TOOLS_JSON}]}}")
+    }
+}
+
+fn arg_str<'a>(args: &'a std::collections::HashMap<String, JsonVal>, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn arg_u64(args: &std::collections::HashMap<String, JsonVal>, key: &str) -> Option<u64> {
+    args.get(key)
+        .and_then(JsonVal::as_f64)
+        .filter(|v| *v >= 0.0 && v.fract() == 0.0)
+        .map(|v| v as u64)
+}
+
+fn arg_str_list(args: &std::collections::HashMap<String, JsonVal>, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(JsonVal::Arr(items)) => items
+            .iter()
+            .filter_map(JsonVal::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(JsonVal::Str(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Handle a `minibrain_board_*` tool call. `Ok(None)` means the name is not a board tool.
+fn handle_board_tool(
+    name: &str,
+    args: &std::collections::HashMap<String, JsonVal>,
+    board_path: &std::path::Path,
+) -> Option<Result<String, String>> {
+    if !name.starts_with("minibrain_board_") {
+        return None;
+    }
+    let run = || -> Result<String, String> {
+        let board = TaskBoard::open(board_path)?;
+        let need_id = || arg_u64(args, "id").ok_or_else(|| format!("{name} requires integer 'id'"));
+        let need_agent =
+            || arg_str(args, "agent").ok_or_else(|| format!("{name} requires string 'agent'"));
+        let lease_ms = arg_u64(args, "lease_sec")
+            .map(|s| s.saturating_mul(1000))
+            .unwrap_or(DEFAULT_LEASE_MS);
+        match name {
+            "minibrain_board_list" => {
+                let status = match arg_str(args, "status") {
+                    Some(s) => Some(TaskStatus::parse(s)?),
+                    None => None,
+                };
+                let group = arg_str(args, "group");
+                let items: Vec<String> = board
+                    .list()?
+                    .iter()
+                    .filter(|t| status.is_none_or(|s| t.status == s))
+                    .filter(|t| group.is_none_or(|g| t.group == g))
+                    .map(task_to_json)
+                    .collect();
+                Ok(format!(
+                    "{{\"counts\":{},\"tasks\":[{}]}}",
+                    counts_to_json(&board.counts()?),
+                    items.join(",")
+                ))
+            }
+            "minibrain_board_add" => {
+                let prompt = arg_str(args, "prompt")
+                    .ok_or_else(|| "minibrain_board_add requires string 'prompt'".to_string())?;
+                let deps = match args.get("deps") {
+                    Some(JsonVal::Arr(items)) => items
+                        .iter()
+                        .map(|d| match d {
+                            JsonVal::Num(n) if *n >= 1.0 && n.fract() == 0.0 => Ok(*n as u64),
+                            _ => Err("deps must be positive integers".to_string()),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => Vec::new(),
+                };
+                let id = board.add_task(NewTask {
+                    group: arg_str(args, "group").unwrap_or("").to_string(),
+                    title: arg_str(args, "title").unwrap_or("").to_string(),
+                    prompt: prompt.to_string(),
+                    capability: arg_str(args, "capability").unwrap_or("general").to_string(),
+                    preferred_agent: arg_str(args, "preferred_agent").map(str::to_string),
+                    deps,
+                    max_attempts: arg_u64(args, "max_attempts")
+                        .map(|v| v.clamp(1, 100) as u32)
+                        .unwrap_or(DEFAULT_MAX_ATTEMPTS),
+                })?;
+                Ok(format!("{{\"id\":{id}}}"))
+            }
+            "minibrain_board_claim" => {
+                let me = AgentSpec {
+                    name: need_agent()?.to_string(),
+                    capabilities: arg_str_list(args, "capabilities"),
+                };
+                let claimed = match arg_str(args, "group") {
+                    Some(g) => board.claim_in_group(&me, g, lease_ms)?,
+                    None => board.claim(&me, lease_ms)?,
+                };
+                match claimed {
+                    Some(t) => {
+                        let run_prompt = board.prompt_with_dependency_results(&t)?;
+                        Ok(format!(
+                            "{{\"task\":{},\"run_prompt\":\"{}\"}}",
+                            task_to_json(&t),
+                            json_escape(&run_prompt)
+                        ))
+                    }
+                    None => Ok("{\"task\":null}".to_string()),
+                }
+            }
+            "minibrain_board_heartbeat" => {
+                let until = board.heartbeat(need_id()?, need_agent()?, lease_ms)?;
+                Ok(format!("{{\"lease_until_ms\":{until}}}"))
+            }
+            "minibrain_board_complete" => {
+                let result = args
+                    .get("result")
+                    .and_then(JsonVal::as_str)
+                    .ok_or_else(|| {
+                        "minibrain_board_complete requires string 'result'".to_string()
+                    })?;
+                board.complete(need_id()?, need_agent()?, result)?;
+                Ok("{\"status\":\"done\"}".to_string())
+            }
+            "minibrain_board_fail" => {
+                let error = arg_str(args, "error").unwrap_or("failed without details");
+                Ok(match board.fail(need_id()?, need_agent()?, error)? {
+                    FailOutcome::Retrying {
+                        attempts,
+                        max_attempts,
+                    } => format!(
+                        "{{\"status\":\"pending\",\"attempts\":{attempts},\"max_attempts\":{max_attempts}}}"
+                    ),
+                    FailOutcome::Failed { cascaded } => {
+                        let ids: Vec<String> = cascaded.iter().map(u64::to_string).collect();
+                        format!(
+                            "{{\"status\":\"failed\",\"cascaded\":[{}]}}",
+                            ids.join(",")
+                        )
+                    }
+                })
+            }
+            other => Err(format!("unknown board tool {other:?}")),
+        }
+    };
+    Some(run())
 }
 
 fn handle_tool_call(
@@ -127,6 +337,15 @@ fn handle_tool_call(
         .get("arguments")
         .and_then(JsonVal::as_obj)
         .unwrap_or(&empty_map);
+
+    if let Some(board_path) = cfg.board.as_deref() {
+        if let Some(res) = handle_board_tool(name, args, board_path) {
+            return Ok(match res {
+                Ok(json) => tool_text_result(&json, false),
+                Err(e) => tool_text_result(&e, true),
+            });
+        }
+    }
 
     match name {
         "minibrain_model_info" => {
@@ -472,7 +691,7 @@ pub fn run_mcp_io<R: BufRead, W: Write>(
                 ok_response(&id_json, &init_res)
             }
             "ping" => ok_response(&id_json, "{}"),
-            "tools/list" => ok_response(&id_json, tools_list_json()),
+            "tools/list" => ok_response(&id_json, &tools_list_json(cfg.board.is_some())),
             "tools/call" => {
                 let empty = std::collections::HashMap::new();
                 let params = obj
@@ -500,13 +719,99 @@ mod tests {
 
     #[test]
     fn tools_list_schema_is_valid_json() {
-        let parsed = parse_json(tools_list_json()).unwrap();
-        let tools = parsed
+        for (board, expected) in [(false, 6), (true, 12)] {
+            let parsed = parse_json(&tools_list_json(board)).unwrap();
+            let tools = parsed
+                .as_obj()
+                .unwrap()
+                .get("tools")
+                .and_then(JsonVal::as_arr)
+                .unwrap();
+            assert_eq!(tools.len(), expected);
+        }
+    }
+
+    #[test]
+    fn board_tools_claim_complete_roundtrip() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("minibrain_mcp_board_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let call = |name: &str, args_json: &str| -> Result<JsonVal, String> {
+            let args = parse_json(args_json).unwrap();
+            let map = args.as_obj().unwrap().clone();
+            handle_board_tool(name, &map, &path)
+                .expect("board tool")
+                .map(|s| parse_json(&s).unwrap())
+        };
+        call(
+            "minibrain_board_add",
+            r#"{"prompt":"collect facts","capability":"research"}"#,
+        )
+        .unwrap();
+        call(
+            "minibrain_board_add",
+            r#"{"prompt":"write code","capability":"code","deps":[1]}"#,
+        )
+        .unwrap();
+
+        let none = call(
+            "minibrain_board_claim",
+            r#"{"agent":"coder","capabilities":["code"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            none.as_obj().unwrap().get("task"),
+            Some(JsonVal::Null)
+        ));
+
+        let got = call(
+            "minibrain_board_claim",
+            r#"{"agent":"r","capabilities":"research"}"#,
+        )
+        .unwrap();
+        let task = got.as_obj().unwrap().get("task").unwrap().as_obj().unwrap();
+        assert_eq!(task.get("id").and_then(JsonVal::as_f64), Some(1.0));
+        call(
+            "minibrain_board_complete",
+            r#"{"id":1,"agent":"r","result":"FACTS"}"#,
+        )
+        .unwrap();
+        assert!(call(
+            "minibrain_board_complete",
+            r#"{"id":1,"agent":"r","result":"again"}"#
+        )
+        .is_err());
+
+        let got = call(
+            "minibrain_board_claim",
+            r#"{"agent":"coder","capabilities":["code"]}"#,
+        )
+        .unwrap();
+        let run_prompt = got
             .as_obj()
             .unwrap()
-            .get("tools")
-            .and_then(JsonVal::as_arr)
+            .get("run_prompt")
+            .and_then(JsonVal::as_str)
             .unwrap();
-        assert_eq!(tools.len(), 6);
+        assert!(run_prompt.contains("FACTS"));
+        let failed = call(
+            "minibrain_board_fail",
+            r#"{"id":2,"agent":"coder","error":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            failed
+                .as_obj()
+                .unwrap()
+                .get("status")
+                .and_then(JsonVal::as_str),
+            Some("pending")
+        );
+
+        let listed = call("minibrain_board_list", r#"{"status":"done"}"#).unwrap();
+        let obj = listed.as_obj().unwrap();
+        assert_eq!(obj.get("tasks").and_then(JsonVal::as_arr).unwrap().len(), 1);
+        assert!(handle_board_tool("minibrain_chat", &Default::default(), &path).is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

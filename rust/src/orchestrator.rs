@@ -6,10 +6,13 @@
 //! over seamlessly to the next capable peer or local MiniBrain on error, and
 //! synthesizes the specialist replies into a single coherent response.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::board::{now_ms, AgentSpec, PlanNode, TaskBoard, TaskStatus, DEFAULT_LEASE_MS};
 use crate::hub::{infer_capability, HandoffAttempt, HandoffPacket, PeerHub};
 use crate::server::json_escape;
 
@@ -378,6 +381,330 @@ where
     })
 }
 
+/// Settings for running an orchestration through a shared [`TaskBoard`].
+#[derive(Debug, Clone)]
+pub struct BoardOrchestrateConfig {
+    /// `max_subtasks`, `parallel` (false = one worker), and `source_agent` (worker name prefix).
+    pub base: OrchestrateConfig,
+    /// Worker threads pulling from the board; 0 = one per task, capped at 4.
+    pub workers: usize,
+    /// Claim lease per attempt.
+    pub lease_ms: u64,
+    /// Attempts per task before it is marked failed (peer + local fallback both erroring).
+    pub max_attempts: u32,
+    /// How long an idle worker sleeps before polling the board again.
+    pub poll_ms: u64,
+    /// Give up after this long (0 = no limit). Tasks stay on the board for other workers.
+    pub timeout_ms: u64,
+    /// Board group for this run; `None` generates a unique one.
+    pub group: Option<String>,
+}
+
+impl Default for BoardOrchestrateConfig {
+    fn default() -> Self {
+        Self {
+            base: OrchestrateConfig::default(),
+            workers: 0,
+            lease_ms: DEFAULT_LEASE_MS,
+            max_attempts: 2,
+            poll_ms: 10,
+            timeout_ms: 0,
+            group: None,
+        }
+    }
+}
+
+/// Result of [`orchestrate_on_board`] / [`run_plan_on_board`].
+#[derive(Debug, Clone)]
+pub struct BoardOrchestration {
+    /// Board group holding this run's tasks.
+    pub group: String,
+    /// Board task ids, in plan order.
+    pub task_ids: Vec<u64>,
+    /// Same shape as [`orchestrate`]; `outcomes` holds the tasks that finished `done`.
+    pub result: OrchestrationResult,
+    /// `(board id, title, error)` for tasks that ended `failed`.
+    pub failed: Vec<(u64, String, String)>,
+}
+
+/// Turn a deterministic decomposition into independent board plan nodes.
+pub fn subtasks_to_plan(plan: &[SubTask]) -> Vec<PlanNode> {
+    plan.iter()
+        .map(|st| PlanNode {
+            title: st.title.clone(),
+            prompt: st.prompt.clone(),
+            capability: st.capability.clone(),
+            preferred_agent: st.preferred_peer.clone(),
+            deps: Vec::new(),
+        })
+        .collect()
+}
+
+static GROUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn new_group_id() -> String {
+    format!(
+        "orch-{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        GROUP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Like [`orchestrate`], but the subtasks go onto `board` and worker threads pull them,
+/// with leases, retries, and failure bookkeeping handled by the board.
+pub fn orchestrate_on_board<F>(
+    hub: &PeerHub,
+    board: &TaskBoard,
+    task: &str,
+    context_summary: &str,
+    cfg: &BoardOrchestrateConfig,
+    local_fallback: F,
+) -> Result<BoardOrchestration, String>
+where
+    F: FnMut(&str) -> Result<String, String> + Send,
+{
+    let plan = decompose_task(task, cfg.base.max_subtasks);
+    if plan.is_empty() {
+        return Err("task must not be empty".to_string());
+    }
+    run_plan_on_board(
+        hub,
+        board,
+        task,
+        &subtasks_to_plan(&plan),
+        context_summary,
+        cfg,
+        local_fallback,
+    )
+}
+
+struct RunMeta {
+    handled_by: String,
+    capability: String,
+    fallback_used: bool,
+    elapsed_ms: f64,
+    attempts: Vec<HandoffAttempt>,
+}
+
+/// Put an arbitrary task graph (`deps` are plan indices) on `board` and run it to completion.
+///
+/// Each worker claims a ready task in this run's group, runs it through
+/// [`PeerHub::dispatch_with_fallback`] with the results of its dependencies prepended to the
+/// prompt, and reports `complete` or `fail` (the board retries up to `max_attempts`).
+/// Other processes may help by claiming from the same group on a shared file board.
+pub fn run_plan_on_board<F>(
+    hub: &PeerHub,
+    board: &TaskBoard,
+    task_label: &str,
+    nodes: &[PlanNode],
+    context_summary: &str,
+    cfg: &BoardOrchestrateConfig,
+    local_fallback: F,
+) -> Result<BoardOrchestration, String>
+where
+    F: FnMut(&str) -> Result<String, String> + Send,
+{
+    let t0 = Instant::now();
+    let group = cfg.group.clone().unwrap_or_else(new_group_id);
+    let task_ids = board.add_plan(&group, nodes, cfg.max_attempts)?;
+
+    let workers = if !cfg.base.parallel {
+        1
+    } else if cfg.workers > 0 {
+        cfg.workers
+    } else {
+        nodes.len().clamp(1, 4)
+    };
+    let poll = Duration::from_millis(cfg.poll_ms.max(1));
+    let deadline = (cfg.timeout_ms > 0).then(|| t0 + Duration::from_millis(cfg.timeout_ms));
+
+    let local_lock = Mutex::new(local_fallback);
+    let meta: Mutex<HashMap<u64, RunMeta>> = Mutex::new(HashMap::new());
+
+    let worker_loop = |worker_idx: usize| -> Result<(), String> {
+        let name = format!("{}-w{}", cfg.base.source_agent, worker_idx + 1);
+        let me = AgentSpec {
+            name: name.clone(),
+            capabilities: Vec::new(),
+        };
+        loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(format!(
+                    "board run {group} timed out after {} ms",
+                    cfg.timeout_ms
+                ));
+            }
+            let Some(bt) = board.claim_in_group(&me, &group, cfg.lease_ms)? else {
+                if board.group_finished(&group)? {
+                    return Ok(());
+                }
+                thread::sleep(poll);
+                continue;
+            };
+            let st_t0 = Instant::now();
+            let prompt = board.prompt_with_dependency_results(&bt)?;
+            let packet = HandoffPacket {
+                task: prompt,
+                context_summary: context_summary.to_string(),
+                requested_peer: bt.preferred_agent.clone(),
+                target_capability: Some(bt.capability.clone()),
+                source_agent: cfg.base.source_agent.clone(),
+            };
+            let res = hub.dispatch_with_fallback(&packet, |p| {
+                let mut guard = local_lock
+                    .lock()
+                    .map_err(|_| "local fallback mutex poisoned".to_string())?;
+                (*guard)(p)
+            });
+            match res {
+                Ok(r) => {
+                    board.complete(bt.id, &name, &r.reply)?;
+                    meta.lock()
+                        .map_err(|_| "orchestrator meta mutex poisoned".to_string())?
+                        .insert(
+                            bt.id,
+                            RunMeta {
+                                handled_by: r.handled_by,
+                                capability: r.capability,
+                                fallback_used: r.fallback_used,
+                                elapsed_ms: st_t0.elapsed().as_secs_f64() * 1000.0,
+                                attempts: r.attempts,
+                            },
+                        );
+                }
+                Err(e) => {
+                    board.fail(bt.id, &name, &e)?;
+                }
+            }
+        }
+    };
+
+    if workers == 1 {
+        worker_loop(0)?;
+    } else {
+        thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|i| {
+                    let worker_loop = &worker_loop;
+                    s.spawn(move || worker_loop(i))
+                })
+                .collect();
+            let mut first_err: Option<String> = None;
+            for h in handles {
+                let r = h
+                    .join()
+                    .map_err(|_| "board worker thread panicked".to_string())?;
+                if let Err(e) = r {
+                    first_err.get_or_insert(e);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        })?;
+    }
+
+    let mut meta = meta
+        .into_inner()
+        .map_err(|_| "orchestrator meta mutex poisoned".to_string())?;
+    let tasks = board.group_tasks(&group)?;
+    let by_id: HashMap<u64, _> = tasks.into_iter().map(|t| (t.id, t)).collect();
+
+    let mut plan = Vec::with_capacity(nodes.len());
+    let mut outcomes = Vec::new();
+    let mut failed = Vec::new();
+    for (idx, (node, id)) in nodes.iter().zip(&task_ids).enumerate() {
+        let bt = by_id
+            .get(id)
+            .ok_or_else(|| format!("task #{id} vanished from the board"))?;
+        plan.push(SubTask {
+            id: idx + 1,
+            title: bt.title.clone(),
+            capability: bt.capability.clone(),
+            prompt: node.prompt.clone(),
+            preferred_peer: node.preferred_agent.clone(),
+        });
+        match bt.status {
+            TaskStatus::Done => {
+                let m = meta.remove(id);
+                outcomes.push(SubTaskOutcome {
+                    id: idx + 1,
+                    title: bt.title.clone(),
+                    capability: m
+                        .as_ref()
+                        .map(|m| m.capability.clone())
+                        .unwrap_or_else(|| bt.capability.clone()),
+                    handled_by: m
+                        .as_ref()
+                        .map(|m| m.handled_by.clone())
+                        .or_else(|| bt.assignee.clone())
+                        .unwrap_or_default(),
+                    fallback_used: m.as_ref().is_some_and(|m| m.fallback_used),
+                    elapsed_ms: m.as_ref().map_or(0.0, |m| m.elapsed_ms),
+                    reply: bt.result.clone().unwrap_or_default(),
+                    attempts: m.map(|m| m.attempts).unwrap_or_default(),
+                });
+            }
+            _ => failed.push((
+                *id,
+                bt.title.clone(),
+                bt.error
+                    .clone()
+                    .unwrap_or_else(|| "not finished".to_string()),
+            )),
+        }
+    }
+
+    let mut final_reply = synthesize_outcomes(&outcomes);
+    if !failed.is_empty() {
+        let lines: Vec<String> = failed
+            .iter()
+            .map(|(id, title, err)| format!("- #{id} {title}: {err}"))
+            .collect();
+        if !final_reply.is_empty() {
+            final_reply.push_str("\n\n");
+        }
+        final_reply.push_str("### Failed subtasks\n");
+        final_reply.push_str(&lines.join("\n"));
+    }
+
+    Ok(BoardOrchestration {
+        group,
+        task_ids,
+        result: OrchestrationResult {
+            task: task_label.to_string(),
+            plan,
+            outcomes,
+            final_reply,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        },
+        failed,
+    })
+}
+
+/// JSON for a board run: the usual orchestration JSON plus `group`, `task_ids`, `failed`.
+pub fn format_board_orchestration_json(run: &BoardOrchestration) -> String {
+    let base = format_orchestration_json(&run.result);
+    let ids: Vec<String> = run.task_ids.iter().map(u64::to_string).collect();
+    let failed: Vec<String> = run
+        .failed
+        .iter()
+        .map(|(id, title, err)| {
+            format!(
+                "{{\"id\":{id},\"title\":\"{}\",\"error\":\"{}\"}}",
+                json_escape(title),
+                json_escape(err)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"group\":\"{}\",\"task_ids\":[{}],\"failed\":[{}],{}",
+        json_escape(&run.group),
+        ids.join(","),
+        failed.join(","),
+        &base[1..]
+    )
+}
+
 pub fn format_orchestration_json(res: &OrchestrationResult) -> String {
     let plan_items: Vec<String> = res
         .plan
@@ -488,5 +815,96 @@ mod tests {
 
         let json = format_orchestration_json(&res);
         assert!(parse_json(&json).is_ok(), "invalid JSON: {json}");
+    }
+
+    #[test]
+    fn board_run_respects_dependencies_and_retries() {
+        let hub = PeerHub::empty();
+        let board = TaskBoard::in_memory();
+        let cfg = BoardOrchestrateConfig {
+            max_attempts: 2,
+            ..BoardOrchestrateConfig::default()
+        };
+        let nodes = vec![
+            PlanNode {
+                title: "facts".into(),
+                prompt: "gather facts".into(),
+                capability: "research".into(),
+                preferred_agent: None,
+                deps: vec![],
+            },
+            PlanNode {
+                title: "code".into(),
+                prompt: "write code".into(),
+                capability: "code".into(),
+                preferred_agent: None,
+                deps: vec![0],
+            },
+            PlanNode {
+                title: "flaky".into(),
+                prompt: "flaky step".into(),
+                capability: "general".into(),
+                preferred_agent: None,
+                deps: vec![],
+            },
+        ];
+        let flaky_calls = std::sync::atomic::AtomicUsize::new(0);
+        let run = run_plan_on_board(&hub, &board, "demo", &nodes, "", &cfg, |prompt| {
+            if prompt.contains("flaky step") && flaky_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("transient".to_string());
+            }
+            if prompt.contains("write code") {
+                // The dependent task sees the prerequisite's result.
+                assert!(prompt.contains("FACT-42"), "{prompt}");
+                return Ok("CODE".to_string());
+            }
+            if prompt.contains("gather facts") {
+                return Ok("FACT-42".to_string());
+            }
+            Ok("ok".to_string())
+        })
+        .unwrap();
+
+        assert!(run.failed.is_empty(), "{:?}", run.failed);
+        assert_eq!(run.result.outcomes.len(), 3);
+        assert_eq!(run.result.outcomes[1].reply, "CODE");
+        assert_eq!(flaky_calls.load(Ordering::SeqCst), 2);
+        let flaky = board.get(run.task_ids[2]).unwrap().unwrap();
+        assert_eq!(flaky.attempts, 2);
+        assert!(board.group_finished(&run.group).unwrap());
+        assert!(parse_json(&format_board_orchestration_json(&run)).is_ok());
+    }
+
+    #[test]
+    fn board_run_reports_permanent_failures_and_skips_dependents() {
+        let hub = PeerHub::empty();
+        let board = TaskBoard::in_memory();
+        let cfg = BoardOrchestrateConfig {
+            max_attempts: 2,
+            base: OrchestrateConfig {
+                parallel: false,
+                ..OrchestrateConfig::default()
+            },
+            ..BoardOrchestrateConfig::default()
+        };
+        let res = orchestrate_on_board(
+            &hub,
+            &board,
+            "[code] always breaks ; [research] fine",
+            "",
+            &cfg,
+            |prompt| {
+                if prompt.contains("always breaks") {
+                    Err("nope".to_string())
+                } else {
+                    Ok("fine".to_string())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res.result.outcomes.len(), 1);
+        assert_eq!(res.failed.len(), 1);
+        assert!(res.result.final_reply.contains("Failed subtasks"));
+        assert_eq!(board.get(res.task_ids[0]).unwrap().unwrap().attempts, 2);
     }
 }

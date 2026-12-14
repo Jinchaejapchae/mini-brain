@@ -96,6 +96,8 @@ bash scripts/build_rust.sh release
 ./rust/target/release/minibrain-rs mcp --model runs/low-q4.gguf --peers minibrain.peers.json                 # MCP stdio server (incl. minibrain_handoff)
 ./rust/target/release/minibrain-rs handoff --model runs/low-q4.gguf --peers minibrain.peers.json --task "Refactor parser" --capability code
 ./rust/target/release/minibrain-rs orchestrate --model runs/low-q4.gguf --peers minibrain.peers.json --task "[research] Compare SIMD ; [code] Write kernel"
+./rust/target/release/minibrain-rs orchestrate --model runs/low-q4.gguf --peers minibrain.peers.json --task "[research] Compare SIMD ; [code] Write kernel" --board minibrain.board.json   # shared task board (docs/task-board.md)
+./rust/target/release/minibrain-rs board work --board minibrain.board.json --agent mb-1 --model runs/low-q4.gguf --peers minibrain.peers.json   # extra worker pulling from the same board
 ./rust/target/release/minibrain-rs agent-config --model runs/low-q4.gguf       # print copy-paste JSON for all AI agents
 #    or install a double-click macOS Desktop launcher: bash scripts/install_desktop_launcher.sh
 # 4. or copy the .gguf to a phone (PocketPal AI / llama.rn; see the context-length note below)
