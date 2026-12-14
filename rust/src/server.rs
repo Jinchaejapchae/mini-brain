@@ -1725,7 +1725,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
     <label title="비용 절감 캐스케이드: 반복=캐시($0), 일반=로컬/Ollama($0), 고난도만 @claude/@codex 호출"><input id="econMode" type="checkbox" checked> Econ(100×)</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
-    <label>Max <input id="maxtok" type="number" step="16" min="8" max="512" value="96"></label>
+    <label>Max <input id="maxtok" type="number" step="16" min="8" max="1024" value="256"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
     <button id="resetBtn" class="btn" type="button">Reset</button>
     <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="MiniBrain 로컬 서버를 완전히 종료합니다">종료</button>
