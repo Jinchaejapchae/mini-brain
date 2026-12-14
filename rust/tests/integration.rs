@@ -761,6 +761,7 @@ fn http_server_endpoints_and_sse_streaming() {
         seed: 42,
         peers: PeerHub::empty(),
         vault_dir: None,
+        auto_shutdown: false,
     };
     assert!(serve(&model, &tok, &bad_cfg).is_err());
 
@@ -793,6 +794,7 @@ fn http_server_endpoints_and_sse_streaming() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: Some(vault_bg),
+            auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
     });
@@ -1052,6 +1054,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            auto_shutdown: false,
         };
         serve_with_listener(
             peer_listener,
@@ -1187,6 +1190,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             seed: 42,
             peers: hub_peers,
             vault_dir: None,
+            auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
     });
@@ -1358,6 +1362,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            auto_shutdown: false,
         };
         serve_with_listener(
             peer_listener,
@@ -1458,6 +1463,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             seed: 42,
             peers: hub_peers,
             vault_dir: None,
+            auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
     });
@@ -1512,4 +1518,74 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
     );
 
     let _ = fs::remove_file(&gguf_path);
+}
+
+#[test]
+fn http_server_auto_shutdown_grace_and_reload_cancel() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{serve_with_listener, ServeConfig};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let model_bg = Arc::clone(&model);
+    let tok_bg = Arc::clone(&tok);
+
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+            vault_dir: None,
+            auto_shutdown: true,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. /health advertises auto_shutdown: true
+    let health = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(health.contains("\"auto_shutdown\":true"), "{health}");
+
+    // 2. Schedule shutdown with grace=200ms, then immediately reload (/health) to cancel it
+    let sched = send_raw(
+        "POST /v1/shutdown?grace=200 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(sched.starts_with("HTTP/1.1 200 OK"), "{sched}");
+    let reload = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(reload.starts_with("HTTP/1.1 200 OK"), "{reload}");
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    let still_alive = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(still_alive.starts_with("HTTP/1.1 200 OK"), "{still_alive}");
+
+    // 3. Schedule shutdown with grace=30ms without reload -> server exits cleanly on its own
+    let bye = send_raw(
+        "POST /v1/shutdown?grace=30 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(bye.starts_with("HTTP/1.1 200 OK"), "{bye}");
+    handle.join().unwrap();
 }
