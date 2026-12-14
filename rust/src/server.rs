@@ -2,8 +2,10 @@
 //! `POST /v1/chat/completions` with non-streaming and SSE streaming) for `minibrain-rs serve`.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +31,7 @@ pub struct ServeConfig {
     pub allow_remote: bool,
     pub seed: u64,
     pub peers: PeerHub,
+    pub vault_dir: Option<PathBuf>,
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -1000,12 +1003,244 @@ fn handle_orchestrate(
     }
 }
 
+fn line_looks_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    line.contains("sk-")
+        || line.contains("ghp_")
+        || line.contains("gho_")
+        || line.contains("AIza")
+        || line.contains("AKIA")
+        || line.contains("BEGIN PRIVATE KEY")
+        || line.contains("BEGIN RSA PRIVATE KEY")
+        || lower.contains("api_key=")
+        || lower.contains("password=")
+}
+
+fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= limit {
+            break;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_md_files(&p, out, limit);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(p);
+        }
+    }
+}
+
+/// Secret-safe recursive Markdown search under `root`, returning `(relative_path, snippet)` pairs.
+pub fn search_vault_markdown(root: &Path, query: &str, max_hits: usize) -> Vec<(String, String)> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || !root.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    collect_md_files(root, &mut files, 200);
+
+    let mut scored: Vec<(usize, String, String)> = Vec::new();
+    for path in files {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel_lower = rel.to_ascii_lowercase();
+        let mut best_score = 0_usize;
+        let mut matched_lines: Vec<String> = Vec::new();
+
+        for tok in &tokens {
+            if rel_lower.contains(tok) {
+                best_score += 3;
+            }
+        }
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || line_looks_secret(trimmed) {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let hits = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+            if hits > 0 {
+                best_score += hits;
+                if matched_lines.len() < 4 {
+                    matched_lines.push(trimmed.chars().take(180).collect());
+                }
+            }
+        }
+        if best_score > 0 {
+            let snippet = if matched_lines.is_empty() {
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !line_looks_secret(l))
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            } else {
+                matched_lines.join(" | ")
+            };
+            scored.push((best_score, rel, snippet));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(max_hits.clamp(1, 8))
+        .map(|(_, rel, snip)| (rel, snip))
+        .collect()
+}
+
+fn handle_peers_toggle(stream: &mut TcpStream, cors: &str, body: &[u8], cfg: &mut ServeConfig) {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        write_json_error(stream, 400, "Bad Request", cors, "body must be valid UTF-8");
+        return;
+    };
+    let Ok(root) = parse_json(body_str) else {
+        write_json_error(stream, 400, "Bad Request", cors, "invalid JSON");
+        return;
+    };
+    let Some(obj) = root.as_obj() else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "JSON root must be an object",
+        );
+        return;
+    };
+    let Some(name) = obj.get("name").and_then(JsonVal::as_str) else {
+        write_json_error(stream, 400, "Bad Request", cors, "'name' must be a string");
+        return;
+    };
+    let Some(enabled) = obj.get("enabled").and_then(JsonVal::as_bool) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "'enabled' must be a boolean",
+        );
+        return;
+    };
+    let mut found = false;
+    for p in &mut cfg.peers.peers {
+        if p.name.eq_ignore_ascii_case(name.trim()) {
+            p.enabled = enabled;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        write_json_error(stream, 404, "Not Found", cors, "peer not found");
+        return;
+    }
+    let out = cfg.peers.to_summary_json();
+    write_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        cors,
+        out.as_bytes(),
+    );
+}
+
+fn handle_vault_search(stream: &mut TcpStream, cors: &str, body: &[u8], cfg: &ServeConfig) {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        write_json_error(stream, 400, "Bad Request", cors, "body must be valid UTF-8");
+        return;
+    };
+    let Ok(root) = parse_json(body_str) else {
+        write_json_error(stream, 400, "Bad Request", cors, "invalid JSON");
+        return;
+    };
+    let Some(obj) = root.as_obj() else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "JSON root must be an object",
+        );
+        return;
+    };
+    let query = obj
+        .get("query")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .trim();
+    let max_hits = obj
+        .get("max_hits")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as usize).min(8))
+        .unwrap_or(3);
+    let Some(ref vdir) = cfg.vault_dir else {
+        let out = r#"{"vault_enabled":false,"hits":[]}"#;
+        write_response(
+            stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            cors,
+            out.as_bytes(),
+        );
+        return;
+    };
+    let hits = search_vault_markdown(vdir, query, max_hits);
+    let items: Vec<String> = hits
+        .iter()
+        .map(|(p, s)| {
+            format!(
+                "{{\"path\":\"{}\",\"snippet\":\"{}\"}}",
+                json_escape(p),
+                json_escape(s)
+            )
+        })
+        .collect();
+    let out = format!("{{\"vault_enabled\":true,\"hits\":[{}]}}", items.join(","));
+    write_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        cors,
+        out.as_bytes(),
+    );
+}
+
 fn handle_client(
     mut stream: TcpStream,
     model: &LlamaModel,
     tok: &Tokenizer,
     session: &mut InferenceSession,
-    cfg: &ServeConfig,
+    cfg: &mut ServeConfig,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -1039,7 +1274,7 @@ fn handle_client(
         }
         ("GET", "/health") => {
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{}}}",
+                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{}}}",
                 json_escape(&model.cfg.name),
                 simd_backend_name(),
                 model.cfg.context_length,
@@ -1047,6 +1282,7 @@ fn handle_client(
                 (session.state.kv_cache_bytes() as f64) / 1024.0,
                 cfg.default_raw,
                 cfg.peers.peers.iter().filter(|p| p.enabled).count(),
+                cfg.vault_dir.is_some(),
             );
             write_response(
                 &mut stream,
@@ -1060,8 +1296,11 @@ fn handle_client(
         ("GET", "/.well-known/agent.json") => {
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{}}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
                 json_escape(&model.cfg.name),
+                json_escape(&base),
+                cfg.vault_dir.is_some(),
+                json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
@@ -1090,6 +1329,12 @@ fn handle_client(
                 &cors,
                 body.as_bytes(),
             );
+        }
+        ("POST", "/v1/peers/toggle") => {
+            handle_peers_toggle(&mut stream, &cors, &req.body, cfg);
+        }
+        ("POST", "/v1/vault/search") => {
+            handle_vault_search(&mut stream, &cors, &req.body, cfg);
         }
         ("GET", "/v1/models") => {
             let body = format!(
@@ -1150,6 +1395,7 @@ pub fn serve_with_listener(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut session = InferenceSession::new(model, cfg.seed);
+    let mut live_cfg = cfg.clone();
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking listener: {e}"))?;
@@ -1158,7 +1404,7 @@ pub fn serve_with_listener(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
-                handle_client(stream, model, tok, &mut session, cfg);
+                handle_client(stream, model, tok, &mut session, &mut live_cfg);
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
@@ -1202,16 +1448,38 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MiniBrain Rust Local Chat</title>
 <style>
-  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--user:#1f3a5f;--bot:#1b222c}
+  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--user:#1f3a5f;--bot:#1b222c;--ok:#3fb950}
   *{box-sizing:border-box}
-  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh}
-  header{padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
-  .brand{font-weight:700;font-size:16px;display:flex;align-items:center;gap:8px}
-  .pill{font-size:12px;padding:3px 8px;border-radius:999px;background:#21262d;color:var(--muted);border:1px solid var(--border)}
-  .controls{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted)}
-  .controls input[type=number]{width:58px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
-  .controls button{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 10px;cursor:pointer}
-  .controls button:hover{border-color:var(--accent)}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh;overflow:hidden}
+  header{position:relative;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;z-index:30}
+  .brand{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .pill{font-size:12px;padding:3px 9px;border-radius:999px;background:#21262d;color:var(--muted);border:1px solid var(--border)}
+  .pill-btn{cursor:pointer;color:var(--fg)}
+  .pill-btn:hover{border-color:var(--accent);color:var(--accent)}
+  .pill-ok{color:var(--ok);border-color:#238636}
+  .controls{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted);flex-wrap:wrap}
+  .controls input[type=number]{width:56px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
+  .btn{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}
+  .btn:hover{border-color:var(--accent)}
+  #peersPanel{display:none;position:absolute;top:100%;left:16px;margin-top:6px;min-width:300px;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px 12px;z-index:40}
+  .pp-title{font-size:12px;font-weight:700;color:var(--fg);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+  .pp-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 4px;border-top:1px solid #21262d;font-size:12px}
+  .pp-row label{display:flex;align-items:center;gap:7px;cursor:pointer;flex:1;min-width:0}
+  .pp-name{color:var(--accent);font-weight:700}
+  .pp-caps{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .workspace{flex:1;display:flex;min-height:0;overflow:hidden}
+  #sidebar{width:240px;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0}
+  #sidebar.collapsed{display:none}
+  .sb-head{padding:10px;border-bottom:1px solid var(--border);display:flex;gap:6px}
+  #newChatBtn{flex:1;background:var(--accent);color:#0d1117;font-weight:700;border:none;border-radius:8px;padding:7px 10px;cursor:pointer;font-size:12px}
+  #sessionList{flex:1;overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:4px}
+  .sess-item{display:flex;align-items:center;gap:6px;padding:8px 9px;border-radius:8px;cursor:pointer;font-size:12px;color:var(--muted);border:1px solid transparent}
+  .sess-item:hover{background:#21262d;color:var(--fg)}
+  .sess-item.active{background:#1f3a5f;color:var(--fg);border-color:#2f5c94}
+  .sess-title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sess-del{background:none;border:none;color:var(--muted);cursor:pointer;padding:0 4px;font-size:13px;border-radius:4px}
+  .sess-del:hover{color:#f85149;background:rgba(248,81,73,.12)}
+  .main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
   #log{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:12px;max-width:860px;width:100%;margin:0 auto}
   .msg{padding:11px 14px;border-radius:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-width:85%}
   .user{align-self:flex-end;background:var(--user);border:1px solid #2f5c94}
@@ -1228,49 +1496,196 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   textarea{flex:1;resize:none;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:inherit;min-height:44px;max-height:140px}
   button.send{background:var(--accent);color:#0d1117;font-weight:700;border:none;border-radius:10px;padding:0 18px;cursor:pointer}
   button.send:disabled{opacity:.5;cursor:not-allowed}
+  @media (max-width:720px){#sidebar{position:absolute;top:52px;bottom:0;left:0;z-index:25;box-shadow:4px 0 20px rgba(0,0,0,.6)}}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">MiniBrain Rust <span id="info" class="pill">loading...</span> <span id="peersBadge" class="pill">local only</span></div>
+  <div class="brand">
+    <button id="sideBtn" class="btn" type="button" title="대화 기록 열기/닫기">☰</button>
+    MiniBrain Rust
+    <span id="info" class="pill">loading...</span>
+    <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
+    <span id="vaultBadge" class="pill" style="display:none">vault</span>
+  </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="512" value="96"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
-    <button id="resetBtn" type="button">Reset</button>
+    <button id="resetBtn" class="btn" type="button">Reset</button>
   </div>
+  <div id="peersPanel" role="dialog" aria-label="에이전트 연결 관리"></div>
 </header>
-<div id="log"></div>
-<div class="composer">
-  <div id="acMenu" role="listbox" aria-label="에이전트 자동완성"></div>
-  <form id="f">
-    <textarea id="inp" rows="1" placeholder="기본 Auto 모드 · @ 입력으로 에이전트 자동완성 (@c → @claude/@codex, @team 병렬, @local 직접)"></textarea>
-    <button id="send" class="send" type="submit">전송</button>
-  </form>
+<div class="workspace">
+  <aside id="sidebar">
+    <div class="sb-head"><button id="newChatBtn" type="button">+ 새 대화</button></div>
+    <div id="sessionList"></div>
+  </aside>
+  <div class="main">
+    <div id="log"></div>
+    <div class="composer">
+      <div id="acMenu" role="listbox" aria-label="에이전트 자동완성"></div>
+      <form id="f">
+        <textarea id="inp" rows="1" placeholder="기본 Auto · @ 자동완성 (@c → @claude/@codex, @team 병렬, @local 직접) · /vault 검색어 | 질문"></textarea>
+        <button id="send" class="send" type="submit">전송</button>
+      </form>
+    </div>
+  </div>
 </div>
 <script>
+const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),autoEl=document.getElementById('autoRoute');
-const tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
-let history=[],acAll=[],acMatches=[],acIdx=0;
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge');
+const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
+const autoEl=document.getElementById('autoRoute'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
+let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
   {name:'local',desc:'로컬 MiniBrain 직접 대화 (스트리밍)'}
 ];
 acAll=[...builtinTargets];
-fetch('/health').then(r=>r.json()).then(d=>{
-  info.textContent=`${d.model} · ${d.simd} · ctx ${d.ctx}`;
-  rawEl.checked=!!d.default_raw;
-}).catch(()=>{info.textContent='offline';});
-fetch('/v1/peers').then(r=>r.json()).then(d=>{
-  const enabled=(d.peers||[]).filter(p=>p.enabled);
+
+function loadSessions(){
+  try{
+    const raw=localStorage.getItem(SESS_KEY);
+    const parsed=raw?JSON.parse(raw):[];
+    if(Array.isArray(parsed)&&parsed.length){sessions=parsed;}
+  }catch(_){}
+  if(!sessions.length){
+    sessions=[{id:'s-'+Date.now(),title:'새 대화',updatedAt:Date.now(),messages:[]}];
+  }
+  activeId=sessions[0].id;
+  syncActiveToDom();
+}
+function saveSessions(){
+  try{localStorage.setItem(SESS_KEY,JSON.stringify(sessions.slice(0,40)));}catch(_){}
+}
+function getActiveSession(){
+  let s=sessions.find(x=>x.id===activeId);
+  if(!s){s=sessions[0];activeId=s.id;}
+  return s;
+}
+function renderSessionList(){
+  sessionList.innerHTML='';
+  sessions.forEach(s=>{
+    const row=document.createElement('div');
+    row.className='sess-item'+(s.id===activeId?' active':'');
+    const title=document.createElement('span');
+    title.className='sess-title';
+    title.textContent=s.title||'새 대화';
+    const del=document.createElement('button');
+    del.className='sess-del';
+    del.type='button';
+    del.textContent='×';
+    del.title='대화 삭제';
+    del.onclick=ev=>{
+      ev.stopPropagation();
+      sessions=sessions.filter(x=>x.id!==s.id);
+      if(!sessions.length){sessions=[{id:'s-'+Date.now(),title:'새 대화',updatedAt:Date.now(),messages:[]}];}
+      if(activeId===s.id){activeId=sessions[0].id;}
+      saveSessions();syncActiveToDom();
+    };
+    row.onclick=()=>{activeId=s.id;syncActiveToDom();};
+    row.appendChild(title);row.appendChild(del);
+    sessionList.appendChild(row);
+  });
+}
+function addMsg(role,text,metaText){
+  const el=document.createElement('div');el.className='msg '+role;el.textContent=text;
+  if(metaText){
+    const m=document.createElement('div');m.className='meta';m.textContent=metaText;
+    el.appendChild(m);
+  }
+  log.appendChild(el);log.scrollTop=log.scrollHeight;return el;
+}
+function syncActiveToDom(){
+  const s=getActiveSession();
+  history=(s.messages||[]).map(m=>({role:m.role,content:m.content}));
+  log.innerHTML='';
+  (s.messages||[]).forEach(m=>addMsg(m.role,m.display||m.content,m.meta||''));
+  renderSessionList();
+}
+function persistTurn(userDisplay,userContent,replyText,metaText){
+  const s=getActiveSession();
+  if(!s.messages)s.messages=[];
+  s.messages.push({role:'user',content:userContent,display:userDisplay});
+  s.messages.push({role:'assistant',content:replyText,meta:metaText||''});
+  if(s.title==='새 대화'&&userDisplay){s.title=userDisplay.slice(0,26);}
+  s.updatedAt=Date.now();
+  sessions=[s,...sessions.filter(x=>x.id!==s.id)];
+  saveSessions();renderSessionList();
+}
+document.getElementById('newChatBtn').onclick=()=>{
+  const s={id:'s-'+Date.now(),title:'새 대화',updatedAt:Date.now(),messages:[]};
+  sessions.unshift(s);activeId=s.id;saveSessions();syncActiveToDom();inp.focus();
+};
+document.getElementById('sideBtn').onclick=()=>sidebar.classList.toggle('collapsed');
+document.getElementById('resetBtn').onclick=()=>{
+  const s=getActiveSession();s.messages=[];s.title='새 대화';history=[];log.innerHTML='';
+  saveSessions();renderSessionList();
+};
+
+function applyPeersData(d){
+  peersData=d.peers||[];
+  const enabled=peersData.filter(p=>p.enabled);
   const on=enabled.map(p=>'@'+p.name);
   peersBadge.textContent=on.length?('peers: '+on.join(', ')):'local only';
   const peerItems=enabled.map(p=>({name:p.name,desc:`${p.kind} · ${(p.capabilities||[]).join(', ')||'general'}`}));
   acAll=[...peerItems,...builtinTargets];
-}).catch(()=>{});
+  renderPeersPanel();
+}
+function renderPeersPanel(){
+  peersPanel.innerHTML='';
+  const title=document.createElement('div');title.className='pp-title';
+  title.textContent='연결된 에이전트 실시간 ON/OFF';
+  peersPanel.appendChild(title);
+  if(!peersData.length){
+    const empty=document.createElement('div');empty.className='pp-caps';
+    empty.textContent='설정된 외부 에이전트가 없습니다 (minibrain.peers.json).';
+    peersPanel.appendChild(empty);return;
+  }
+  peersData.forEach(p=>{
+    const row=document.createElement('div');row.className='pp-row';
+    const lbl=document.createElement('label');
+    const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!p.enabled;
+    cb.onchange=async()=>{
+      cb.disabled=true;
+      try{
+        const r=await fetch('/v1/peers/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:p.name,enabled:cb.checked})});
+        if(r.ok){const d=await r.json();applyPeersData(d);}else{cb.checked=!cb.checked;}
+      }catch(_){cb.checked=!cb.checked;}
+      cb.disabled=false;
+    };
+    const nm=document.createElement('span');nm.className='pp-name';nm.textContent='@'+p.name;
+    const caps=document.createElement('span');caps.className='pp-caps';caps.textContent=`${p.kind} · ${(p.capabilities||[]).join(', ')||'general'}`;
+    lbl.appendChild(cb);lbl.appendChild(nm);lbl.appendChild(caps);
+    row.appendChild(lbl);peersPanel.appendChild(row);
+  });
+}
+peersBadge.onclick=ev=>{
+  ev.stopPropagation();
+  peersPanel.style.display=peersPanel.style.display==='block'?'none':'block';
+};
+document.addEventListener('click',ev=>{
+  if(!peersPanel.contains(ev.target)&&ev.target!==peersBadge){peersPanel.style.display='none';}
+});
+
+fetch('/health').then(r=>r.json()).then(d=>{
+  info.textContent=`${d.model} · ${d.simd} · ctx ${d.ctx}`;
+  rawEl.checked=!!d.default_raw;
+  vaultEnabled=!!d.vault_enabled;
+  if(vaultEnabled){
+    vaultBadge.style.display='inline-block';
+    vaultBadge.className='pill pill-ok';
+    vaultBadge.textContent='vault: on';
+    vaultBadge.title='/vault 검색어 | 질문 으로 로컬 Obsidian 메모를 참조할 수 있습니다';
+  }
+}).catch(()=>{info.textContent='offline';});
+fetch('/v1/peers').then(r=>r.json()).then(applyPeersData).catch(()=>{});
+loadSessions();
+
 function hideAc(){acMenu.style.display='none';acMatches=[];acIdx=0;}
 function renderAc(){
   if(!acMatches.length){hideAc();return;}
@@ -1305,17 +1720,12 @@ function updateAc(){
 }
 inp.addEventListener('input',updateAc);
 inp.addEventListener('blur',()=>setTimeout(hideAc,120));
-function addMsg(role,text){
-  const el=document.createElement('div');el.className='msg '+role;el.textContent=text;
-  log.appendChild(el);log.scrollTop=log.scrollHeight;return el;
-}
 function startWaiting(el,label){
   let sec=0;
   el.textContent=`⏳ ${label}...`;
   const id=setInterval(()=>{sec+=1;el.textContent=`⏳ ${label}... (${sec}초)`;},1000);
   return ()=>clearInterval(id);
 }
-document.getElementById('resetBtn').onclick=()=>{history=[];log.innerHTML='';};
 inp.addEventListener('keydown',e=>{
   if(e.isComposing)return;
   if(acMenu.style.display==='block'&&acMatches.length){
@@ -1326,19 +1736,41 @@ inp.addEventListener('keydown',e=>{
   }
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit();}
 });
+
 document.getElementById('f').onsubmit=async e=>{
   e.preventDefault();hideAc();
-  const text=inp.value.trim();if(!text||send.disabled)return;
+  const rawText=inp.value.trim();if(!rawText||send.disabled)return;
   inp.value='';send.disabled=true;
-  const ctxSummary=history.slice(-6).map(m=>`${m.role}: ${m.content}`).join('\n');
-  const isLocalDirect=text.startsWith('@local ');
-  const userVisible=text;
-  const localMsg=isLocalDirect?text.slice(7).trim():text;
-  history.push({role:'user',content:localMsg});
-  addMsg('user',userVisible);
+  let text=rawText;
+  let vaultNote='';
+  let ctxSummary=history.slice(-6).map(m=>`${m.role}: ${m.content}`).join('\n');
+  addMsg('user',rawText);
   const botEl=addMsg('assistant','');
-  let full='',stats=null,stopWait=()=>{};
+  let full='',metaText='',stats=null,stopWait=()=>{};
   try{
+    if(text.startsWith('/vault ')){
+      const rest=text.slice(7).trim();
+      const parts=rest.split('|');
+      const vq=(parts[0]||'').trim();
+      const vTask=(parts[1]||'').trim()||`다음 로컬 볼트 검색 결과를 바탕으로 핵심을 정리해 주세요: ${vq}`;
+      stopWait=startWaiting(botEl,`볼트 검색 중 (${vq})`);
+      const vr=await fetch('/v1/vault/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:vq,max_hits:3})});
+      const vj=await vr.json();
+      stopWait();
+      const hits=vj.hits||[];
+      if(hits.length){
+        const block=hits.map(h=>`[Vault: ${h.path}] ${h.snippet}`).join('\n');
+        ctxSummary=(ctxSummary?ctxSummary+'\n':'')+block;
+        vaultNote=`vault(${hits.length}): ${hits.map(h=>h.path).join(', ')}`;
+      }else{
+        vaultNote=vj.vault_enabled?'vault: 일치 노트 없음':'vault: 비활성 (--vault 미지정)';
+      }
+      text=vTask;
+    }
+    const isLocalDirect=text.startsWith('@local ');
+    const localMsg=isLocalDirect?text.slice(7).trim():text;
+    history.push({role:'user',content:localMsg});
+
     if(text.startsWith('@team ')||text.startsWith('/plan ')){
       stopWait=startWaiting(botEl,'병렬 팀 협업 중');
       const task=text.slice(6).trim();
@@ -1351,9 +1783,10 @@ document.getElementById('f').onsubmit=async e=>{
       history.push({role:'assistant',content:full});
       const who=(j.outcomes||[]).map(o=>`${o.handled_by}(${o.capability})`).join(' + ');
       const fails=(j.outcomes||[]).flatMap(o=>(o.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`));
-      const m=document.createElement('div');m.className='meta';
-      m.textContent=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'');
+      metaText=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'')+(vaultNote?` · ${vaultNote}`:'');
+      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
       botEl.appendChild(m);
+      persistTurn(rawText,localMsg,full,metaText);
       send.disabled=false;inp.focus();return;
     }
     if(!isLocalDirect&&(text.startsWith('@')||autoEl.checked)){
@@ -1373,15 +1806,17 @@ document.getElementById('f').onsubmit=async e=>{
       botEl.textContent=full;
       history.push({role:'assistant',content:full});
       const fails=(j.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`);
-      const m=document.createElement('div');m.className='meta';
-      m.textContent=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`+(fails.length?` (${fails.join(' | ')})`:'');
+      metaText=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`+(fails.length?` (${fails.join(' | ')})`:'')+(vaultNote?` · ${vaultNote}`:'');
+      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
       botEl.appendChild(m);
+      persistTurn(rawText,localMsg,full,metaText);
       send.disabled=false;inp.focus();return;
     }
     stopWait=startWaiting(botEl,'로컬 MiniBrain 생성 중');
+    const localHistory=vaultNote?[{role:'system',content:ctxSummary},...history]:history;
     const res=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({messages:history,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10),raw:rawEl.checked,stream:true})
+      body:JSON.stringify({messages:localHistory,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10),raw:rawEl.checked,stream:true})
     });
     const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
     while(true){
@@ -1402,10 +1837,11 @@ document.getElementById('f').onsubmit=async e=>{
     if(!full)botEl.textContent='(빈 응답)';
     history.push({role:'assistant',content:full});
     if(stats){
-      const m=document.createElement('div');m.className='meta';
-      m.textContent=`${stats.generated_tokens} tok · ${stats.tok_per_sec} tok/s · prefill ${stats.prefill_ms}ms (cached ${stats.cached_prefix_tokens}) · ${stats.simd}`;
+      metaText=`${stats.generated_tokens} tok · ${stats.tok_per_sec} tok/s · prefill ${stats.prefill_ms}ms (cached ${stats.cached_prefix_tokens}) · ${stats.simd}`+(vaultNote?` · ${vaultNote}`:'');
+      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
       botEl.appendChild(m);
     }
+    persistTurn(rawText,localMsg,full,metaText);
   }catch(err){stopWait();botEl.textContent='Error: '+err;}
   send.disabled=false;inp.focus();
 };
