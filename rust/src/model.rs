@@ -1,8 +1,8 @@
 //! Llama-architecture transformer inference (RMSNorm, interleaved RoPE, GQA, SwiGLU)
 //! operating directly on GGUF tensors (F32, F16, Q8_0, Q4_0) with preallocated KV cache.
 
-use crate::gguf::GgufFile;
-use crate::quant::{matvec, read_row_f32, GgmlType};
+use crate::gguf::{GgufFile, TensorSpan};
+use crate::quant::{axpy_f32_slice, matvec, read_row_f32};
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -24,13 +24,13 @@ pub struct ModelConfig {
 struct LayerWeights {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
-    q_name: String,
-    k_name: String,
-    v_name: String,
-    o_name: String,
-    gate_name: String,
-    up_name: String,
-    down_name: String,
+    q: TensorSpan,
+    k: TensorSpan,
+    v: TensorSpan,
+    o: TensorSpan,
+    gate: TensorSpan,
+    up: TensorSpan,
+    down: TensorSpan,
 }
 
 pub struct RunState {
@@ -58,6 +58,8 @@ impl RunState {
 pub struct LlamaModel {
     pub cfg: ModelConfig,
     gguf: GgufFile,
+    emb_span: TensorSpan,
+    out_span: TensorSpan,
     output_norm: Vec<f32>,
     layers: Vec<LayerWeights>,
     rope_cos: Vec<f32>,
@@ -70,7 +72,7 @@ fn check_matrix(
     name: &str,
     want_rows: usize,
     want_cols: usize,
-) -> Result<(), String> {
+) -> Result<TensorSpan, String> {
     let tv = gguf.tensor(name)?;
     let cols = tv.cols()?;
     let rows = tv.rows()?;
@@ -79,7 +81,7 @@ fn check_matrix(
             "tensor '{name}' shape [cols={cols}, rows={rows}] != expected [cols={want_cols}, rows={want_rows}]"
         ));
     }
-    Ok(())
+    gguf.tensor_span(name)
 }
 
 impl LlamaModel {
@@ -129,7 +131,7 @@ impl LlamaModel {
             Ok(v) => v as usize,
             Err(_) => emb.rows()?,
         };
-        check_matrix(&gguf, "token_embd.weight", vocab_size, n_embd)?;
+        let emb_span = check_matrix(&gguf, "token_embd.weight", vocab_size, n_embd)?;
 
         let output_norm_tv = gguf.tensor("output_norm.weight")?;
         if output_norm_tv.cols()? != n_embd {
@@ -141,9 +143,11 @@ impl LlamaModel {
         let output_norm = output_norm_tv.as_f32_vec()?;
 
         let tied_output = !gguf.has_tensor("output.weight");
-        if !tied_output {
-            check_matrix(&gguf, "output.weight", vocab_size, n_embd)?;
-        }
+        let out_span = if tied_output {
+            emb_span
+        } else {
+            check_matrix(&gguf, "output.weight", vocab_size, n_embd)?
+        };
 
         let mut layers = Vec::with_capacity(n_layer);
         let kv_dim = n_kv_head * head_dim;
@@ -157,32 +161,39 @@ impl LlamaModel {
                 return Err(format!("blk.{i}.ffn_norm.weight wrong size"));
             }
 
-            let q_name = format!("blk.{i}.attn_q.weight");
-            let k_name = format!("blk.{i}.attn_k.weight");
-            let v_name = format!("blk.{i}.attn_v.weight");
-            let o_name = format!("blk.{i}.attn_output.weight");
-            let gate_name = format!("blk.{i}.ffn_gate.weight");
-            let up_name = format!("blk.{i}.ffn_up.weight");
-            let down_name = format!("blk.{i}.ffn_down.weight");
-
-            check_matrix(&gguf, &q_name, n_embd, n_embd)?;
-            check_matrix(&gguf, &k_name, kv_dim, n_embd)?;
-            check_matrix(&gguf, &v_name, kv_dim, n_embd)?;
-            check_matrix(&gguf, &o_name, n_embd, n_embd)?;
-            check_matrix(&gguf, &gate_name, ffn_hidden, n_embd)?;
-            check_matrix(&gguf, &up_name, ffn_hidden, n_embd)?;
-            check_matrix(&gguf, &down_name, n_embd, ffn_hidden)?;
+            let q = check_matrix(&gguf, &format!("blk.{i}.attn_q.weight"), n_embd, n_embd)?;
+            let k = check_matrix(&gguf, &format!("blk.{i}.attn_k.weight"), kv_dim, n_embd)?;
+            let v = check_matrix(&gguf, &format!("blk.{i}.attn_v.weight"), kv_dim, n_embd)?;
+            let o = check_matrix(
+                &gguf,
+                &format!("blk.{i}.attn_output.weight"),
+                n_embd,
+                n_embd,
+            )?;
+            let gate = check_matrix(
+                &gguf,
+                &format!("blk.{i}.ffn_gate.weight"),
+                ffn_hidden,
+                n_embd,
+            )?;
+            let up = check_matrix(&gguf, &format!("blk.{i}.ffn_up.weight"), ffn_hidden, n_embd)?;
+            let down = check_matrix(
+                &gguf,
+                &format!("blk.{i}.ffn_down.weight"),
+                n_embd,
+                ffn_hidden,
+            )?;
 
             layers.push(LayerWeights {
                 attn_norm: attn_norm_tv.as_f32_vec()?,
                 ffn_norm: ffn_norm_tv.as_f32_vec()?,
-                q_name,
-                k_name,
-                v_name,
-                o_name,
-                gate_name,
-                up_name,
-                down_name,
+                q,
+                k,
+                v,
+                o,
+                gate,
+                up,
+                down,
             });
         }
 
@@ -219,6 +230,8 @@ impl LlamaModel {
                 tied_output,
             },
             gguf,
+            emb_span,
+            out_span,
             output_norm,
             layers,
             rope_cos,
@@ -266,17 +279,25 @@ impl LlamaModel {
             .collect()
     }
 
-    fn tensor_matvec(
+    #[inline]
+    fn span_matvec(
         &self,
-        name: &str,
+        span: TensorSpan,
         rows: usize,
         cols: usize,
         x: &[f32],
         out: &mut [f32],
         threads: usize,
     ) -> Result<(), String> {
-        let tv = self.gguf.tensor(name)?;
-        matvec(tv.gtype, tv.bytes, rows, cols, x, out, threads)
+        matvec(
+            span.gtype,
+            self.gguf.span_bytes(span),
+            rows,
+            cols,
+            x,
+            out,
+            threads,
+        )
     }
 
     pub fn forward_token<'s>(
@@ -300,10 +321,9 @@ impl LlamaModel {
             ));
         }
 
-        let emb = self.gguf.tensor("token_embd.weight")?;
         read_row_f32(
-            emb.gtype,
-            emb.bytes,
+            self.emb_span.gtype,
+            self.gguf.span_bytes(self.emb_span),
             token_id as usize,
             c.n_embd,
             &mut state.x,
@@ -320,30 +340,9 @@ impl LlamaModel {
         for (li, lw) in self.layers.iter().enumerate() {
             rmsnorm(&mut state.xb, &state.x, &lw.attn_norm, c.rms_eps);
 
-            self.tensor_matvec(
-                &lw.q_name,
-                c.n_embd,
-                c.n_embd,
-                &state.xb,
-                &mut state.q,
-                threads,
-            )?;
-            self.tensor_matvec(
-                &lw.k_name,
-                kv_dim,
-                c.n_embd,
-                &state.xb,
-                &mut state.k,
-                threads,
-            )?;
-            self.tensor_matvec(
-                &lw.v_name,
-                kv_dim,
-                c.n_embd,
-                &state.xb,
-                &mut state.v,
-                threads,
-            )?;
+            self.span_matvec(lw.q, c.n_embd, c.n_embd, &state.xb, &mut state.q, threads)?;
+            self.span_matvec(lw.k, kv_dim, c.n_embd, &state.xb, &mut state.k, threads)?;
+            self.span_matvec(lw.v, kv_dim, c.n_embd, &state.xb, &mut state.v, threads)?;
 
             apply_rope_interleaved(&mut state.q, c.n_head, c.head_dim, cos_row, sin_row);
             apply_rope_interleaved(&mut state.k, c.n_kv_head, c.head_dim, cos_row, sin_row);
@@ -386,70 +385,53 @@ impl LlamaModel {
                     let a = state.att[t];
                     let v_off = cache_base + t * kv_dim + k_head_off;
                     let v_t = &state.v_cache[v_off..v_off + c.head_dim];
-                    for d in 0..c.head_dim {
-                        out_h[d] += a * v_t[d];
-                    }
+                    axpy_f32_slice(out_h, v_t, a);
                 }
             }
 
-            self.tensor_matvec(
-                &lw.o_name,
-                c.n_embd,
-                c.n_embd,
-                &state.xb,
-                &mut state.xb2,
-                threads,
-            )?;
-            for i in 0..c.n_embd {
-                state.x[i] += state.xb2[i];
+            self.span_matvec(lw.o, c.n_embd, c.n_embd, &state.xb, &mut state.xb2, threads)?;
+            for (dst, &src) in state.x.iter_mut().zip(state.xb2.iter()) {
+                *dst += src;
             }
 
             rmsnorm(&mut state.xb, &state.x, &lw.ffn_norm, c.rms_eps);
-            self.tensor_matvec(
-                &lw.gate_name,
+            self.span_matvec(
+                lw.gate,
                 c.ffn_hidden,
                 c.n_embd,
                 &state.xb,
                 &mut state.hb,
                 threads,
             )?;
-            self.tensor_matvec(
-                &lw.up_name,
+            self.span_matvec(
+                lw.up,
                 c.ffn_hidden,
                 c.n_embd,
                 &state.xb,
                 &mut state.hb2,
                 threads,
             )?;
-            for i in 0..c.ffn_hidden {
-                let g = state.hb[i];
+            for (h_dst, &up_v) in state.hb.iter_mut().zip(state.hb2.iter()) {
+                let g = *h_dst;
                 let silu = g / (1.0_f32 + (-g).exp());
-                state.hb[i] = silu * state.hb2[i];
+                *h_dst = silu * up_v;
             }
-            self.tensor_matvec(
-                &lw.down_name,
+            self.span_matvec(
+                lw.down,
                 c.n_embd,
                 c.ffn_hidden,
                 &state.hb,
                 &mut state.xb2,
                 threads,
             )?;
-            for i in 0..c.n_embd {
-                state.x[i] += state.xb2[i];
+            for (dst, &src) in state.x.iter_mut().zip(state.xb2.iter()) {
+                *dst += src;
             }
         }
 
         rmsnorm(&mut state.xb, &state.x, &self.output_norm, c.rms_eps);
-        let out_name = if c.tied_output {
-            "token_embd.weight"
-        } else {
-            "output.weight"
-        };
-        let out_tv = self.gguf.tensor(out_name)?;
-        let out_type: GgmlType = out_tv.gtype;
-        matvec(
-            out_type,
-            out_tv.bytes,
+        self.span_matvec(
+            self.out_span,
             c.vocab_size,
             c.n_embd,
             &state.xb,

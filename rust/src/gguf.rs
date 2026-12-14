@@ -45,6 +45,13 @@ pub struct TensorView<'a> {
     pub bytes: &'a [u8],
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TensorSpan {
+    pub gtype: GgmlType,
+    pub abs_start: usize,
+    pub byte_len: usize,
+}
+
 impl<'a> TensorView<'a> {
     pub fn cols(&self) -> Result<usize, String> {
         self.ne
@@ -365,6 +372,23 @@ impl GgufFile {
             gtype: info.gtype,
             bytes: &self.data[info.abs_start..info.abs_start + info.byte_len],
         })
+    }
+
+    pub fn tensor_span(&self, name: &str) -> Result<TensorSpan, String> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing tensor '{name}'"))?;
+        Ok(TensorSpan {
+            gtype: info.gtype,
+            abs_start: info.abs_start,
+            byte_len: info.byte_len,
+        })
+    }
+
+    #[inline]
+    pub fn span_bytes(&self, span: TensorSpan) -> &[u8] {
+        &self.data[span.abs_start..span.abs_start + span.byte_len]
     }
 
     pub fn get_str(&self, key: &str) -> Result<&str, String> {
