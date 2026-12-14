@@ -12,6 +12,7 @@ use crate::chat::{
 };
 use crate::hub::{format_handoff_result_json, summarize_history, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
+use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
 use crate::quant::simd_backend_name;
 use crate::sampler::SampleConfig;
 use crate::server::{json_escape, parse_json, JsonVal};
@@ -87,6 +88,13 @@ fn tools_list_json() -> &'static str {
         "\"peer\":{\"type\":\"string\",\"description\":\"Optional explicit peer agent name\"},",
         "\"capability\":{\"type\":\"string\",\"description\":\"Optional capability tag (code, research, deep-reasoning, general)\"},",
         "\"context\":{\"type\":\"string\",\"description\":\"Optional extra context (defaults to recent chat history)\"}",
+        "},\"required\":[\"task\"]}},",
+        "{\"name\":\"minibrain_orchestrate\",",
+        "\"description\":\"Decompose a complex task into subtasks, dispatch them in parallel across configured specialist peers (CLI/MCP/HTTP) with failover, and return a unified synthesis.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"task\":{\"type\":\"string\",\"description\":\"Complex or multi-part task (supports newlines, ';', '[cap]', '@peer')\"},",
+        "\"context\":{\"type\":\"string\",\"description\":\"Optional extra context (defaults to recent chat history)\"},",
+        "\"max_subtasks\":{\"type\":\"integer\",\"description\":\"Maximum parallel subtasks (1-8, default 4)\"}",
         "},\"required\":[\"task\"]}},",
         "{\"name\":\"minibrain_tokenize\",",
         "\"description\":\"Encode text into MiniBrain GGUF token IDs and count tokens.\",",
@@ -342,6 +350,63 @@ fn handle_tool_call(
                 Err(e) => Ok(tool_text_result(&e, true)),
             }
         }
+        "minibrain_orchestrate" => {
+            let task = args.get("task").and_then(JsonVal::as_str).ok_or_else(|| {
+                (
+                    -32602,
+                    "minibrain_orchestrate requires string 'task'".to_string(),
+                )
+            })?;
+            let context_summary = args
+                .get("context")
+                .and_then(JsonVal::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| summarize_history(history, 6, 1200));
+            let max_subtasks = args
+                .get("max_subtasks")
+                .and_then(JsonVal::as_f64)
+                .map(|v| (v.max(1.0) as usize).min(8))
+                .unwrap_or(4);
+            let ocfg = OrchestrateConfig {
+                max_subtasks,
+                parallel: true,
+                source_agent: model.cfg.name.clone(),
+            };
+            let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
+                let msgs = vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: rendered.to_string(),
+                }];
+                let prompt_ids =
+                    encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+                let gcfg = GenerateConfig {
+                    max_tokens: 128.min(model.cfg.context_length),
+                    sample: SampleConfig {
+                        temperature: 0.7,
+                        top_k: 40,
+                        top_p: 0.95,
+                    },
+                    threads: cfg.threads,
+                    raw_mode: cfg.default_raw,
+                    ignore_eos: false,
+                };
+                generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+            });
+            match res {
+                Ok(or) => {
+                    history.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: task.to_string(),
+                    });
+                    history.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: or.final_reply.clone(),
+                    });
+                    Ok(tool_text_result(&format_orchestration_json(&or), false))
+                }
+                Err(e) => Ok(tool_text_result(&e, true)),
+            }
+        }
         other => Err((-32602, format!("unknown tool {other:?}"))),
     }
 }
@@ -442,6 +507,6 @@ mod tests {
             .get("tools")
             .and_then(JsonVal::as_arr)
             .unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
     }
 }
