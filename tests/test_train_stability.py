@@ -703,7 +703,9 @@ def test_heap_rebuild_keeps_merges_identical(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(bpe.heapq, "heapify", counting)
     monkeypatch.setattr(bpe, "HEAP_REBUILD_SLACK", 0)  # force frequent rebuilds
-    tok = ByteBPETokenizer.train(text, vocab_size=1500, min_freq=2)
+    # Pin the Python trainer: with a built rust/target/release binary, backend="auto" hands
+    # texts this large to Rust and the heap being counted here is never used.
+    tok = ByteBPETokenizer.train(text, vocab_size=1500, min_freq=2, backend="python")
     assert tok.merges == ref and pushes["n"] >= 3  # initial heapify + rebuilds
 
 
