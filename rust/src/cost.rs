@@ -65,16 +65,59 @@ pub fn classify_complexity(task: &str, explicit_capability: Option<&str>) -> Tas
     let char_count = trimmed.chars().count();
     let lower = trimmed.to_ascii_lowercase();
 
-    // Complex structural cues even without explicit capability keywords
+    // Complex structural, academic, math, science, or strategy cues
+    const COMPLEX_ASCII: &[&str] = &[
+        "step by step",
+        "compare",
+        "tradeoff",
+        "derive",
+        "lemma",
+        "topology",
+        "algebra",
+        "integral",
+        "matrix",
+        "entropy",
+        "cryptography",
+        "mechanism",
+        "strategy",
+        "economics",
+        "explain why",
+    ];
+    const COMPLEX_KO: &[&str] = &[
+        "비교",
+        "아키텍처",
+        "최적화",
+        "증명",
+        "반증",
+        "수식",
+        "공식",
+        "소수",
+        "적분",
+        "미분",
+        "확률",
+        "통계",
+        "행렬",
+        "벡터",
+        "위상",
+        "기하",
+        "대수",
+        "엔트로피",
+        "열역학",
+        "화학",
+        "유전자",
+        "신경망",
+        "트랜스포머",
+        "암호학",
+        "원리",
+        "메커니즘",
+        "전략",
+        "경제학",
+        "어떻게 작동",
+    ];
     if char_count > 220
         || trimmed.contains("```")
-        || lower.contains("step by step")
-        || lower.contains("compare")
-        || lower.contains("tradeoff")
-        || trimmed.contains("비교")
-        || trimmed.contains("아키텍처")
-        || trimmed.contains("최적화")
-        || trimmed.contains("증명")
+        || COMPLEX_ASCII.iter().any(|k| lower.contains(k))
+        || COMPLEX_KO.iter().any(|k| trimmed.contains(k))
     {
         return TaskComplexity::Complex;
     }
@@ -340,6 +383,18 @@ mod tests {
         assert_eq!(classify_complexity("안녕", None), TaskComplexity::Simple);
         assert_eq!(
             classify_complexity("파이썬으로 버그 수정해줘", None),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            classify_complexity("리만 가설 설명해줘", None),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            classify_complexity("Explain the Riemann hypothesis", None),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            classify_complexity("양자 얽힘 원리 알려줘", None),
             TaskComplexity::Complex
         );
         assert_eq!(
