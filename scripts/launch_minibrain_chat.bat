@@ -4,6 +4,7 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "REPO_DIR=%%~fI"
 set "RUST_BIN=%REPO_DIR%\rust\target\release\minibrain-rs.exe"
 if "%MINIBRAIN_PORT%"=="" (set "PORT=8787") else (set "PORT=%MINIBRAIN_PORT%")
+if "%MINIBRAIN_PEERS%"=="" (set "PEERS_JSON=%REPO_DIR%\minibrain.peers.json") else (set "PEERS_JSON=%MINIBRAIN_PEERS%")
 set "MODEL=%~1"
 
 if not exist "%RUST_BIN%" (
@@ -12,6 +13,12 @@ if not exist "%RUST_BIN%" (
   if errorlevel 1 exit /b 1
 )
 
+if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\mid_ko_chat_q4.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko_chat_q4.gguf"
+)
+if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\low_ko_chat_q4.gguf" set "MODEL=%REPO_DIR%\runs\low_ko_chat_q4.gguf"
+)
 if "%MODEL%"=="" (
   for /f "delims=" %%F in ('dir /b /o-d "%REPO_DIR%\runs\*.gguf" 2^>nul') do (
     if "!MODEL!"=="" set "MODEL=%REPO_DIR%\runs\%%F"
@@ -25,6 +32,12 @@ if "%MODEL%"=="" (
   exit /b 1
 )
 
+if not exist "%PEERS_JSON%" (
+  echo [MiniBrain] Detecting local agent peers ^> "%PEERS_JSON%"
+  "%RUST_BIN%" peers init --out "%PEERS_JSON%"
+)
+
 echo [MiniBrain] Opening http://127.0.0.1:%PORT%/ with "%MODEL%"
+echo [MiniBrain] Peers: "%PEERS_JSON%"
 start "" "http://127.0.0.1:%PORT%/"
-"%RUST_BIN%" serve --model "%MODEL%" --host 127.0.0.1 --port %PORT%
+"%RUST_BIN%" serve --model "%MODEL%" --peers "%PEERS_JSON%" --host 127.0.0.1 --port %PORT%
