@@ -10,6 +10,7 @@ use crate::chat::{
     encode_messages_fit, generate_reply, resolve_system_prompt, ChatMessage, GenerateConfig,
     InferenceSession,
 };
+use crate::hub::{format_handoff_result_json, summarize_history, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
 use crate::quant::simd_backend_name;
 use crate::sampler::SampleConfig;
@@ -23,6 +24,7 @@ pub struct McpConfig {
     pub threads: usize,
     pub default_raw: bool,
     pub seed: u64,
+    pub peers: PeerHub,
 }
 
 fn format_json_id(id: Option<&JsonVal>) -> String {
@@ -78,6 +80,14 @@ fn tools_list_json() -> &'static str {
         "\"max_tokens\":{\"type\":\"integer\",\"description\":\"Max tokens to generate (default 64)\"},",
         "\"temperature\":{\"type\":\"number\",\"description\":\"Sampling temperature (0 = greedy, default 0.7)\"}",
         "},\"required\":[\"prompt\"]}},",
+        "{\"name\":\"minibrain_handoff\",",
+        "\"description\":\"Delegate a subtask to the best-suited configured peer agent (CLI/MCP/HTTP, zero API keys) with automatic failover to local MiniBrain.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"task\":{\"type\":\"string\",\"description\":\"Subtask to delegate\"},",
+        "\"peer\":{\"type\":\"string\",\"description\":\"Optional explicit peer agent name\"},",
+        "\"capability\":{\"type\":\"string\",\"description\":\"Optional capability tag (code, research, deep-reasoning, general)\"},",
+        "\"context\":{\"type\":\"string\",\"description\":\"Optional extra context (defaults to recent chat history)\"}",
+        "},\"required\":[\"task\"]}},",
         "{\"name\":\"minibrain_tokenize\",",
         "\"description\":\"Encode text into MiniBrain GGUF token IDs and count tokens.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
@@ -268,6 +278,70 @@ fn handle_tool_call(
                 }
             }
         }
+        "minibrain_handoff" => {
+            let task = args.get("task").and_then(JsonVal::as_str).ok_or_else(|| {
+                (
+                    -32602,
+                    "minibrain_handoff requires string 'task'".to_string(),
+                )
+            })?;
+            let context_summary = args
+                .get("context")
+                .and_then(JsonVal::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| summarize_history(history, 6, 1200));
+            let requested_peer = args
+                .get("peer")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let target_capability = args
+                .get("capability")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let pkt = HandoffPacket {
+                task: task.to_string(),
+                context_summary,
+                requested_peer,
+                target_capability,
+                source_agent: model.cfg.name.clone(),
+            };
+            let res = cfg.peers.dispatch_with_fallback(&pkt, |rendered| {
+                let msgs = vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: rendered.to_string(),
+                }];
+                let prompt_ids =
+                    encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+                let gcfg = GenerateConfig {
+                    max_tokens: 128.min(model.cfg.context_length),
+                    sample: SampleConfig {
+                        temperature: 0.7,
+                        top_k: 40,
+                        top_p: 0.95,
+                    },
+                    threads: cfg.threads,
+                    raw_mode: cfg.default_raw,
+                    ignore_eos: false,
+                };
+                generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+            });
+            match res {
+                Ok(hr) => {
+                    history.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: task.to_string(),
+                    });
+                    history.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: hr.reply.clone(),
+                    });
+                    Ok(tool_text_result(&format_handoff_result_json(&hr), false))
+                }
+                Err(e) => Ok(tool_text_result(&e, true)),
+            }
+        }
         other => Err((-32602, format!("unknown tool {other:?}"))),
     }
 }
@@ -368,6 +442,6 @@ mod tests {
             .get("tools")
             .and_then(JsonVal::as_arr)
             .unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
     }
 }

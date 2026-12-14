@@ -1,6 +1,7 @@
 pub mod bpe_train;
 pub mod chat;
 pub mod gguf;
+pub mod hub;
 pub mod mcp;
 pub mod model;
 pub mod quant;
