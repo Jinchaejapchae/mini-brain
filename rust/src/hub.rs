@@ -657,6 +657,30 @@ fn decode_chunked_body(raw: &str) -> String {
     }
 }
 
+/// Build a concise system instruction ensuring the peer replies in the exact same language
+/// as the user's message (Korean, Japanese, Chinese, or any other language).
+pub fn language_instruction_for(prompt: &str) -> &'static str {
+    let has_hangul = prompt
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c));
+    if has_hangul {
+        return "Reply concisely in Korean only (한국어로만 간결하고 자연스럽게 답하세요).";
+    }
+    let has_kana = prompt
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
+    if has_kana {
+        return "Reply concisely in Japanese only (日本語のみで簡潔に答えてください).";
+    }
+    let has_cjk = prompt
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    if has_cjk {
+        return "Reply concisely in Chinese only (请仅用中文简洁回答).";
+    }
+    "Reply concisely in the exact same language as the user's message."
+}
+
 fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     let (host, port, path) = parse_http_url(&peer.url)?;
     if !peer.allow_remote && !is_loopback_host(&host) {
@@ -676,20 +700,12 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     } else {
         format!("\"model\":\"{}\",", json_escape(&peer.model))
     };
-    let has_hangul = prompt
-        .chars()
-        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-    let messages_json = if has_hangul {
-        format!(
-            "[{{\"role\":\"system\",\"content\":\"간결하고 자연스러운 한국어로 답하세요.\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
-            json_escape(prompt)
-        )
-    } else {
-        format!(
-            "[{{\"role\":\"user\",\"content\":\"{}\"}}]",
-            json_escape(prompt)
-        )
-    };
+    let lang_sys = language_instruction_for(prompt);
+    let messages_json = format!(
+        "[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
+        json_escape(lang_sys),
+        json_escape(prompt)
+    );
     let body = format!(
         "{{{model_field}\"messages\":{messages_json},\"stream\":false,\"temperature\":0.7,\"max_tokens\":256}}"
     );
@@ -833,5 +849,15 @@ mod tests {
         let tpl = PeerHub::discover_template_json();
         let hub = PeerHub::from_json(&tpl).unwrap();
         assert_eq!(hub.peers.len(), 4);
+    }
+
+    #[test]
+    fn language_instruction_matches_prompt_language() {
+        assert!(language_instruction_for("하이").contains("Korean"));
+        assert!(language_instruction_for("ㅋㅋㅋ").contains("Korean"));
+        assert!(language_instruction_for("こんにちは").contains("Japanese"));
+        assert!(language_instruction_for("你好").contains("Chinese"));
+        assert!(language_instruction_for("Hello, how are you?").contains("exact same language"));
+        assert!(language_instruction_for("Bonjour").contains("exact same language"));
     }
 }
