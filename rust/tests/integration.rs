@@ -1589,3 +1589,85 @@ fn http_server_auto_shutdown_grace_and_reload_cancel() {
     assert!(bye.starts_with("HTTP/1.1 200 OK"), "{bye}");
     handle.join().unwrap();
 }
+
+#[test]
+fn http_server_econ_cascade_cache_and_savings_endpoint() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{serve_with_listener, ServeConfig};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let model_bg = Arc::clone(&model);
+    let tok_bg = Arc::clone(&tok);
+
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+            vault_dir: None,
+            auto_shutdown: false,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. First econ handoff (Simple query -> local-minibrain $0, cached)
+    let b1 = r#"{"task":"abc?","context":"user: dup\nuser: dup\n","econ":true,"max_tokens":4,"temperature":0}"#;
+    let r1 = send_raw(&format!(
+        "POST /v1/handoff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        b1.len(),
+        b1
+    ));
+    assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+    assert!(r1.contains("\"handled_by\":\"local-minibrain\""), "{r1}");
+
+    // 2. Second econ handoff with normalized punctuation ("abc!" matches "abc?") -> instant $0 cache hit
+    let b2 = r#"{"task":"abc!","context":"user: dup\nuser: dup\n","econ":true,"max_tokens":4,"temperature":0}"#;
+    let r2 = send_raw(&format!(
+        "POST /v1/handoff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        b2.len(),
+        b2
+    ));
+    assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+    assert!(
+        r2.contains("\"handled_by\":\"cache(local-minibrain)\""),
+        "{r2}"
+    );
+
+    // 3. Verify GET /v1/savings reflects cache_hits >= 1, local_free_hits >= 1, savings_pct = 100.00
+    let sav = send_raw("GET /v1/savings HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(sav.starts_with("HTTP/1.1 200 OK"), "{sav}");
+    assert!(sav.contains("\"cache_hits\":1"), "{sav}");
+    assert!(sav.contains("\"local_free_hits\":1"), "{sav}");
+    assert!(sav.contains("\"frontier_calls\":0"), "{sav}");
+    assert!(sav.contains("\"savings_pct\":100.00"), "{sav}");
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
