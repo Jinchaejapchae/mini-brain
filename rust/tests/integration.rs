@@ -816,6 +816,11 @@ fn http_server_endpoints_and_sse_streaming() {
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
     assert!(ui.contains("MiniBrain Rust Local Chat"), "{ui}");
+    assert!(ui.contains("id=\"acMenu\""), "{ui}");
+    assert!(
+        ui.contains("id=\"autoRoute\" type=\"checkbox\" checked"),
+        "{ui}"
+    );
 
     let body_cmpl = r#"{"prompt":"abc","max_tokens":4,"temperature":0}"#;
     let req_cmpl = format!(

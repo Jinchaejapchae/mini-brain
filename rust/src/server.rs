@@ -1217,7 +1217,14 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .user{align-self:flex-end;background:var(--user);border:1px solid #2f5c94}
   .assistant{align-self:flex-start;background:var(--bot);border:1px solid var(--border)}
   .meta{font-size:11px;color:var(--muted);margin-top:6px}
-  form{display:flex;gap:8px;padding:12px 16px;background:var(--panel);border-top:1px solid var(--border);max-width:860px;width:100%;margin:0 auto}
+  .composer{position:relative;max-width:860px;width:100%;margin:0 auto;background:var(--panel);border-top:1px solid var(--border)}
+  #acMenu{display:none;position:absolute;left:16px;right:16px;bottom:100%;margin-bottom:6px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:220px;overflow-y:auto;z-index:20}
+  .ac-item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 12px;cursor:pointer;font-size:13px;border-bottom:1px solid #21262d}
+  .ac-item:last-child{border-bottom:none}
+  .ac-item.active,.ac-item:hover{background:#1f3a5f}
+  .ac-name{color:var(--accent);font-weight:700}
+  .ac-desc{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  form{display:flex;gap:8px;padding:12px 16px;width:100%}
   textarea{flex:1;resize:none;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:inherit;min-height:44px;max-height:140px}
   button.send{background:var(--accent);color:#0d1117;font-weight:700;border:none;border-radius:10px;padding:0 18px;cursor:pointer}
   button.send:disabled{opacity:.5;cursor:not-allowed}
@@ -1227,6 +1234,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <header>
   <div class="brand">MiniBrain Rust <span id="info" class="pill">loading...</span> <span id="peersBadge" class="pill">local only</span></div>
   <div class="controls">
+    <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="512" value="96"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
@@ -1234,35 +1242,94 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   </div>
 </header>
 <div id="log"></div>
-<form id="f">
-  <textarea id="inp" rows="1" placeholder="메시지 입력 (@claude/@auto 단일 위임 · @team 또는 /plan 병렬 협업)..."></textarea>
-  <button id="send" class="send" type="submit">전송</button>
-</form>
+<div class="composer">
+  <div id="acMenu" role="listbox" aria-label="에이전트 자동완성"></div>
+  <form id="f">
+    <textarea id="inp" rows="1" placeholder="기본 Auto 모드 · @ 입력으로 에이전트 자동완성 (@c → @claude/@codex, @team 병렬, @local 직접)"></textarea>
+    <button id="send" class="send" type="submit">전송</button>
+  </form>
+</div>
 <script>
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw');
-let history=[];
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),autoEl=document.getElementById('autoRoute');
+const tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
+let history=[],acAll=[],acMatches=[],acIdx=0;
+const builtinTargets=[
+  {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
+  {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
+  {name:'local',desc:'로컬 MiniBrain 직접 대화 (스트리밍)'}
+];
+acAll=[...builtinTargets];
 fetch('/health').then(r=>r.json()).then(d=>{
   info.textContent=`${d.model} · ${d.simd} · ctx ${d.ctx}`;
   rawEl.checked=!!d.default_raw;
 }).catch(()=>{info.textContent='offline';});
 fetch('/v1/peers').then(r=>r.json()).then(d=>{
-  const on=(d.peers||[]).filter(p=>p.enabled).map(p=>'@'+p.name);
+  const enabled=(d.peers||[]).filter(p=>p.enabled);
+  const on=enabled.map(p=>'@'+p.name);
   peersBadge.textContent=on.length?('peers: '+on.join(', ')):'local only';
+  const peerItems=enabled.map(p=>({name:p.name,desc:`${p.kind} · ${(p.capabilities||[]).join(', ')||'general'}`}));
+  acAll=[...peerItems,...builtinTargets];
 }).catch(()=>{});
+function hideAc(){acMenu.style.display='none';acMatches=[];acIdx=0;}
+function renderAc(){
+  if(!acMatches.length){hideAc();return;}
+  acMenu.innerHTML='';
+  acMatches.forEach((item,idx)=>{
+    const row=document.createElement('div');
+    row.className='ac-item'+(idx===acIdx?' active':'');
+    const nm=document.createElement('span');nm.className='ac-name';nm.textContent='@'+item.name;
+    const ds=document.createElement('span');ds.className='ac-desc';ds.textContent=item.desc;
+    row.appendChild(nm);row.appendChild(ds);
+    row.addEventListener('mousedown',ev=>{ev.preventDefault();applyAc(idx);});
+    acMenu.appendChild(row);
+  });
+  acMenu.style.display='block';
+}
+function applyAc(idx){
+  const item=acMatches[idx];if(!item)return;
+  const v=inp.value;
+  const sp=v.search(/\s/);
+  const tail=sp>=0?v.slice(sp):'';
+  inp.value='@'+item.name+(tail?tail:' ');
+  hideAc();inp.focus();
+}
+function updateAc(){
+  const v=inp.value;
+  if(!v.startsWith('@')||/\s/.test(v)){hideAc();return;}
+  const q=v.slice(1).toLowerCase();
+  acMatches=acAll.filter(x=>x.name.toLowerCase().startsWith(q));
+  if(!acMatches.length){hideAc();return;}
+  if(acIdx>=acMatches.length)acIdx=0;
+  renderAc();
+}
+inp.addEventListener('input',updateAc);
+inp.addEventListener('blur',()=>setTimeout(hideAc,120));
 function addMsg(role,text){
   const el=document.createElement('div');el.className='msg '+role;el.textContent=text;
   log.appendChild(el);log.scrollTop=log.scrollHeight;return el;
 }
 document.getElementById('resetBtn').onclick=()=>{history=[];log.innerHTML='';};
-inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit();}});
+inp.addEventListener('keydown',e=>{
+  if(e.isComposing)return;
+  if(acMenu.style.display==='block'&&acMatches.length){
+    if(e.key==='ArrowDown'){e.preventDefault();acIdx=(acIdx+1)%acMatches.length;renderAc();return;}
+    if(e.key==='ArrowUp'){e.preventDefault();acIdx=(acIdx-1+acMatches.length)%acMatches.length;renderAc();return;}
+    if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){e.preventDefault();applyAc(acIdx);return;}
+    if(e.key==='Escape'){e.preventDefault();hideAc();return;}
+  }
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit();}
+});
 document.getElementById('f').onsubmit=async e=>{
-  e.preventDefault();
+  e.preventDefault();hideAc();
   const text=inp.value.trim();if(!text||send.disabled)return;
   inp.value='';send.disabled=true;
   const ctxSummary=history.slice(-6).map(m=>`${m.role}: ${m.content}`).join('\n');
-  history.push({role:'user',content:text});
-  addMsg('user',text);
+  const isLocalDirect=text.startsWith('@local ');
+  const userVisible=text;
+  const localMsg=isLocalDirect?text.slice(7).trim():text;
+  history.push({role:'user',content:localMsg});
+  addMsg('user',userVisible);
   const botEl=addMsg('assistant','');
   let full='',stats=null;
   try{
@@ -1281,10 +1348,13 @@ document.getElementById('f').onsubmit=async e=>{
       botEl.appendChild(m);
       send.disabled=false;inp.focus();return;
     }
-    if(text.startsWith('@')){
-      const sp=text.indexOf(' ');
-      const target=sp>1?text.slice(1,sp).trim():'';
-      const task=sp>1?text.slice(sp+1).trim():text;
+    if(!isLocalDirect&&(text.startsWith('@')||autoEl.checked)){
+      let target='auto',task=text;
+      if(text.startsWith('@')){
+        const sp=text.indexOf(' ');
+        target=sp>1?text.slice(1,sp).trim():'auto';
+        task=sp>1?text.slice(sp+1).trim():text;
+      }
       const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
       if(target&&target.toLowerCase()!=='auto')body.peer=target;
       const res=await fetch('/v1/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
