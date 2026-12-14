@@ -325,7 +325,7 @@ impl PeerHub {
         let ollama_ok = command_on_path("ollama");
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"cli\",\n      \"command\": \"ollama\",\n      \"args\": [\"run\", \"qwen2.5:3b\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"cli\",\n      \"command\": \"ollama\",\n      \"args\": [\"run\", \"qwen2.5:3b\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
         )
     }
 
@@ -454,8 +454,22 @@ fn call_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     }
 }
 
+fn truncate_diag(s: &str, max_chars: usize) -> String {
+    let single = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn call_cli_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     let mut cmd = Command::new(&peer.command);
+    cmd.env_remove("CLAUDECODE");
     cmd.args(&peer.args);
     if peer.prompt_mode == "arg" {
         cmd.arg(prompt);
@@ -481,17 +495,31 @@ fn call_cli_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
         .wait_with_output()
         .map_err(|e| format!("failed waiting for {:?}: {e}", peer.name))?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr_s = truncate_diag(&String::from_utf8_lossy(&output.stderr), 220);
+        let stdout_s = truncate_diag(&String::from_utf8_lossy(&output.stdout), 220);
+        let detail = match (stderr_s.is_empty(), stdout_s.is_empty()) {
+            (false, false) => format!("{stderr_s} | {stdout_s}"),
+            (false, true) => stderr_s,
+            (true, false) => stdout_s,
+            (true, true) => "no output".to_string(),
+        };
         return Err(format!(
             "cli peer {:?} exited with {}: {}",
-            peer.name,
-            output.status,
-            if err.is_empty() { "no stderr" } else { &err }
+            peer.name, output.status, detail
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if text.is_empty() {
-        return Err(format!("cli peer {:?} returned empty stdout", peer.name));
+        let stderr_s = truncate_diag(&String::from_utf8_lossy(&output.stderr), 220);
+        return Err(format!(
+            "cli peer {:?} returned empty stdout{}",
+            peer.name,
+            if stderr_s.is_empty() {
+                String::new()
+            } else {
+                format!(" (stderr: {stderr_s})")
+            }
+        ));
     }
     Ok(text)
 }

@@ -1275,8 +1275,9 @@ document.getElementById('f').onsubmit=async e=>{
       botEl.textContent=full;
       history.push({role:'assistant',content:full});
       const who=(j.outcomes||[]).map(o=>`${o.handled_by}(${o.capability})`).join(' + ');
+      const fails=(j.outcomes||[]).flatMap(o=>(o.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`));
       const m=document.createElement('div');m.className='meta';
-      m.textContent=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`;
+      m.textContent=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'');
       botEl.appendChild(m);
       send.disabled=false;inp.focus();return;
     }
@@ -1291,8 +1292,9 @@ document.getElementById('f').onsubmit=async e=>{
       full=j.reply||(j.error&&j.error.message)||'';
       botEl.textContent=full;
       history.push({role:'assistant',content:full});
+      const fails=(j.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`);
       const m=document.createElement('div');m.className='meta';
-      m.textContent=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`;
+      m.textContent=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`+(fails.length?` (${fails.join(' | ')})`:'');
       botEl.appendChild(m);
       send.disabled=false;inp.focus();return;
     }
