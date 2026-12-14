@@ -14,6 +14,9 @@ use minibrain_rs::chat::{
     InferenceSession,
 };
 use minibrain_rs::gguf::GgufFile;
+use minibrain_rs::hub::{
+    format_handoff_result_json, parse_at_mention, summarize_history, HandoffPacket, PeerHub,
+};
 use minibrain_rs::mcp::{run_mcp_io, McpConfig};
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::quant::simd_backend_name;
@@ -27,9 +30,12 @@ fn print_usage() {
   minibrain-rs inspect --model <path>
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
-  minibrain-rs chat --model <path> [--system default|compact|TEXT] [--raw] [sampling options]
-  minibrain-rs serve --model <path> [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
-  minibrain-rs mcp --model <path> [--threads T] [--ctx C] [--seed S] [--raw]
+  minibrain-rs chat --model <path> [--peers <peers.json>] [--system default|compact|TEXT] [--raw] [sampling options]
+  minibrain-rs serve --model <path> [--peers <peers.json>] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
+  minibrain-rs mcp --model <path> [--peers <peers.json>] [--threads T] [--ctx C] [--seed S] [--raw]
+  minibrain-rs peers init [--out minibrain.peers.json]
+  minibrain-rs peers list --peers <peers.json>
+  minibrain-rs handoff --model <path> [--peers <peers.json>] --task <str> [--peer <name>] [--capability <cap>] [--context <str>] [--json]
   minibrain-rs agent-config --model <path> [--port 8787]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
   minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
@@ -38,6 +44,7 @@ Options for run / chat:
   --prompt <str>         Prompt string (encoded via GGUF tokenizer, run only)
   --token-ids <csv>      Comma-separated token IDs (instead of --prompt, run only)
   --system <str>         System prompt preset ('default'|'compact') or text (chat only)
+  --peers <path>         JSON file describing connected agent peers (cli / mcp / http, zero API keys)
   --raw                  Disable ChatML tags and continue raw text directly (chat/serve)
   --max-tokens <N>       Maximum new tokens to generate (default: 64, chat: 128)
   --temperature <F>      Sampling temperature (0 = greedy, default: 0.8, chat: 0.7)
@@ -516,8 +523,16 @@ fn cmd_bpe_encode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_peers_opt(peers_path: Option<&PathBuf>) -> Result<PeerHub, String> {
+    match peers_path {
+        Some(p) => PeerHub::from_file(p),
+        None => Ok(PeerHub::empty()),
+    }
+}
+
 fn cmd_chat(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
+    let mut peers_path: Option<PathBuf> = None;
     let mut system_arg: Option<String> = None;
     let mut raw_mode = false;
     let mut max_tokens: usize = 128;
@@ -538,6 +553,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             "--model" | "-m" => {
                 model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
             }
+            "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
             "--system" => system_arg = Some(next_arg(args, &mut i, "--system")?),
             "--raw" => raw_mode = true,
             "--max-tokens" | "-n" => {
@@ -582,6 +598,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
     }
 
     let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let peers = load_peers_opt(peers_path.as_ref())?;
     let system_prompt = match system_arg {
         Some(s) => Some(resolve_system_prompt(&s)?),
         None => None,
@@ -601,11 +618,12 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
     }
 
     eprintln!(
-        "MiniBrain chat ready: model={} ctx={} simd={} mode={} (commands: /reset, /stats, /quit)",
+        "MiniBrain chat ready: model={} ctx={} simd={} mode={} peers={} (commands: /peers, @peer, /delegate, /reset, /stats, /quit)",
         model.cfg.name,
         model.cfg.context_length,
         simd_backend_name(),
-        if raw_mode { "raw" } else { "chatml" }
+        if raw_mode { "raw" } else { "chatml" },
+        peers.peers.len()
     );
 
     let gcfg = GenerateConfig {
@@ -661,6 +679,67 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             }
             continue;
         }
+        if trimmed == "/peers" {
+            writeln!(stdout, "{}", peers.to_summary_json()).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        // Check for `@<peer> <task>`, `@auto <task>`, or `/delegate <cap> <task>`
+        let delegated: Option<(Option<String>, Option<String>, String)> =
+            if let Some((peer, task)) = parse_at_mention(trimmed) {
+                if peer.eq_ignore_ascii_case("auto") {
+                    Some((None, None, task))
+                } else {
+                    Some((Some(peer), None, task))
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("/delegate ") {
+                let mut parts = rest.trim().splitn(2, char::is_whitespace);
+                let cap = parts.next().unwrap_or("").trim().to_string();
+                let task = parts.next().unwrap_or("").trim().to_string();
+                if cap.is_empty() || task.is_empty() {
+                    writeln!(stdout, "[usage: /delegate <capability> <task>]")
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+                Some((None, Some(cap), task))
+            } else {
+                None
+            };
+
+        if let Some((req_peer, req_cap, task)) = delegated {
+            let ctx_summary = summarize_history(&messages, 6, 1200);
+            let packet = HandoffPacket {
+                task: task.clone(),
+                context_summary: ctx_summary,
+                requested_peer: req_peer,
+                target_capability: req_cap,
+                source_agent: "minibrain-chat".to_string(),
+            };
+            let hres = peers.dispatch_with_fallback(&packet, |prompt| {
+                let mut local_msgs = messages.clone();
+                local_msgs.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: prompt.to_string(),
+                });
+                let pids = encode_messages_fit(&tok, &local_msgs, raw_mode, session.state.max_ctx);
+                let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
+                Ok(r.text)
+            })?;
+            eprintln!(
+                "[handled by {} | cap={} | fallback={}]",
+                hres.handled_by, hres.capability, hres.fallback_used
+            );
+            writeln!(stdout, "{}", hres.reply).map_err(|e| e.to_string())?;
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: task,
+            });
+            messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: hres.reply,
+            });
+            continue;
+        }
 
         messages.push(ChatMessage {
             role: "user".to_string(),
@@ -700,6 +779,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
+    let mut peers_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut threads = std::thread::available_parallelism()
@@ -716,6 +796,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--model" | "-m" => {
                 model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
             }
+            "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
             "--host" => host = next_arg(args, &mut i, "--host")?,
             "--port" => {
                 let v = next_arg(args, &mut i, "--port")?;
@@ -749,6 +830,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let peers = load_peers_opt(peers_path.as_ref())?;
     let gguf = GgufFile::open(&path)?;
     let model = LlamaModel::from_gguf(gguf, ctx_override)?;
     let tok = Tokenizer::from_gguf(model.gguf())?;
@@ -760,12 +842,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         default_raw,
         allow_remote,
         seed,
+        peers,
     };
     serve(&model, &tok, &cfg)
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
+    let mut peers_path: Option<PathBuf> = None;
     let mut threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -779,6 +863,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             "--model" | "-m" => {
                 model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
             }
+            "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
             "--threads" => {
                 let v = next_arg(args, &mut i, "--threads")?;
                 threads = parse_usize(&v, "--threads")?.max(1);
@@ -804,6 +889,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     }
 
     let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let peers = load_peers_opt(peers_path.as_ref())?;
     let gguf = GgufFile::open(&path)?;
     let model = LlamaModel::from_gguf(gguf, ctx_override)?;
     let tok = Tokenizer::from_gguf(model.gguf())?;
@@ -812,10 +898,184 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         threads,
         default_raw,
         seed,
+        peers,
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
     run_mcp_io(stdin.lock(), stdout.lock(), &model, &tok, &cfg)
+}
+
+fn cmd_peers(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("peers requires a subcommand: 'init' or 'list'".to_string());
+    }
+    match args[0].as_str() {
+        "init" => {
+            let mut out_path = PathBuf::from("minibrain.peers.json");
+            let mut force = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" | "-o" => {
+                        out_path = PathBuf::from(next_arg(args, &mut i, "--out")?);
+                    }
+                    "--force" => force = true,
+                    "--help" | "-h" => {
+                        print_usage();
+                        return Ok(());
+                    }
+                    other => return Err(format!("unknown option for peers init: {other}")),
+                }
+                i += 1;
+            }
+            if out_path.exists() && !force {
+                return Err(format!(
+                    "{} already exists (pass --force to overwrite)",
+                    out_path.display()
+                ));
+            }
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed creating parent dir {}: {e}", parent.display())
+                    })?;
+                }
+            }
+            let template = PeerHub::discover_template_json();
+            fs::write(&out_path, template.as_bytes())
+                .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+            println!("WROTE_PEERS={}", out_path.display());
+            Ok(())
+        }
+        "list" => {
+            let mut peers_path = PathBuf::from("minibrain.peers.json");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--peers" => peers_path = PathBuf::from(next_arg(args, &mut i, "--peers")?),
+                    "--help" | "-h" => {
+                        print_usage();
+                        return Ok(());
+                    }
+                    other => return Err(format!("unknown option for peers list: {other}")),
+                }
+                i += 1;
+            }
+            let hub = PeerHub::from_file(&peers_path)?;
+            println!("{}", hub.to_summary_json());
+            Ok(())
+        }
+        "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown peers subcommand {other:?} (expected 'init' or 'list')"
+        )),
+    }
+}
+
+fn cmd_handoff(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut peers_path: Option<PathBuf> = None;
+    let mut task: Option<String> = None;
+    let mut peer: Option<String> = None;
+    let mut capability: Option<String> = None;
+    let mut context = String::new();
+    let mut max_tokens: usize = 128;
+    let mut temperature = 0.7_f32;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut seed = 42_u64;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
+            "--task" | "-t" => task = Some(next_arg(args, &mut i, "--task")?),
+            "--peer" => peer = Some(next_arg(args, &mut i, "--peer")?),
+            "--capability" | "--cap" => capability = Some(next_arg(args, &mut i, "--capability")?),
+            "--context" => context = next_arg(args, &mut i, "--context")?,
+            "--max-tokens" | "-n" => {
+                let v = next_arg(args, &mut i, "--max-tokens")?;
+                max_tokens = parse_usize(&v, "--max-tokens")?;
+            }
+            "--temperature" => {
+                let v = next_arg(args, &mut i, "--temperature")?;
+                temperature = parse_f32(&v, "--temperature")?;
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--json" => json_out = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for handoff: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let task_str = task.ok_or_else(|| "--task <str> is required".to_string())?;
+    let peers = load_peers_opt(peers_path.as_ref())?;
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, None)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+
+    let packet = HandoffPacket {
+        task: task_str,
+        context_summary: context,
+        requested_peer: peer,
+        target_capability: capability,
+        source_agent: "minibrain-cli".to_string(),
+    };
+
+    let hres = peers.dispatch_with_fallback(&packet, |prompt| {
+        let mut session = InferenceSession::new(&model, seed);
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }];
+        let pids = encode_messages_fit(&tok, &msgs, false, session.state.max_ctx);
+        let gcfg = GenerateConfig {
+            max_tokens,
+            sample: SampleConfig {
+                temperature,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            threads,
+            raw_mode: false,
+            ignore_eos: false,
+        };
+        let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
+        Ok(r.text)
+    })?;
+
+    if json_out {
+        println!("{}", format_handoff_result_json(&hres));
+    } else {
+        eprintln!(
+            "HANDLED_BY={} CAPABILITY={} FALLBACK={}",
+            hres.handled_by, hres.capability, hres.fallback_used
+        );
+        println!("{}", hres.reply);
+    }
+    Ok(())
 }
 
 fn cmd_agent_config(args: &[String]) -> Result<(), String> {
@@ -869,6 +1129,8 @@ fn main() -> ExitCode {
         "chat" => cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "mcp" => cmd_mcp(&args[2..]),
+        "peers" => cmd_peers(&args[2..]),
+        "handoff" => cmd_handoff(&args[2..]),
         "agent-config" => cmd_agent_config(&args[2..]),
         "bpe-train" => cmd_bpe_train(&args[2..]),
         "bpe-encode" => cmd_bpe_encode(&args[2..]),

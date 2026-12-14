@@ -743,6 +743,7 @@ fn http_server_endpoints_and_sse_streaming() {
     use std::sync::Arc;
     use std::thread;
 
+    use minibrain_rs::hub::PeerHub;
     use minibrain_rs::server::{serve, serve_with_listener, ServeConfig};
 
     let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
@@ -758,6 +759,7 @@ fn http_server_endpoints_and_sse_streaming() {
         default_raw: false,
         allow_remote: false,
         seed: 42,
+        peers: PeerHub::empty(),
     };
     assert!(serve(&model, &tok, &bad_cfg).is_err());
 
@@ -776,6 +778,7 @@ fn http_server_endpoints_and_sse_streaming() {
             default_raw: false,
             allow_remote: false,
             seed: 42,
+            peers: PeerHub::empty(),
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
     });
@@ -808,6 +811,7 @@ fn http_server_endpoints_and_sse_streaming() {
         agent_card.contains("\"openai_compatible\":true"),
         "{agent_card}"
     );
+    assert!(agent_card.contains("\"peer_handoff\":true"), "{agent_card}");
 
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
@@ -955,7 +959,11 @@ fn cli_mcp_stdio_roundtrip_and_agent_config() {
     }
     assert!(lines[0].contains("\"protocolVersion\":\"2024-11-05\""));
     assert!(lines[1].contains("\"id\":2") && lines[1].contains("\"result\":{}"));
-    assert!(lines[2].contains("minibrain_chat") && lines[2].contains("minibrain_tokenize"));
+    assert!(
+        lines[2].contains("minibrain_chat")
+            && lines[2].contains("minibrain_tokenize")
+            && lines[2].contains("minibrain_handoff")
+    );
     assert!(lines[3].contains("synthetic-test") && lines[3].contains("\"isError\":false"));
     assert!(lines[4].contains("[256,257,99]"));
     assert!(lines[5].contains("\"id\":\"chat-1\"") && lines[5].contains("\"isError\":false"));
@@ -963,4 +971,272 @@ fn cli_mcp_stdio_roundtrip_and_agent_config() {
     assert!(lines[7].contains("\"code\":-32601"));
 
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn hub_mcp_http_and_failover_end_to_end() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use minibrain_rs::hub::{HandoffPacket, PeerConfig, PeerHub, PeerKind};
+    use minibrain_rs::server::{parse_json, serve_with_listener, ServeConfig};
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let gguf_path = temp_gguf_path("hub_e2e");
+    let gguf_bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    fs::write(&gguf_path, &gguf_bytes).unwrap();
+
+    // 1. Start a live loopback HTTP peer (a second MiniBrain server)
+    let gf = GgufFile::from_bytes(gguf_bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let peer_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_stop = Arc::new(AtomicBool::new(false));
+    let peer_stop_bg = Arc::clone(&peer_stop);
+    let peer_model_bg = Arc::clone(&model);
+    let peer_tok_bg = Arc::clone(&tok);
+    let peer_handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: peer_addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+        };
+        serve_with_listener(
+            peer_listener,
+            &peer_model_bg,
+            &peer_tok_bg,
+            &cfg,
+            &peer_stop_bg,
+        )
+        .unwrap();
+    });
+
+    // 2. Construct a PeerHub with:
+    //    - broken-primary (CLI nonexistent binary, priority 100, cap: code)
+    //    - self-mcp (live minibrain-rs mcp stdio peer, priority 80, cap: code)
+    //    - self-http (live loopback HTTP peer above, priority 70, cap: research)
+    let hub = PeerHub {
+        peers: vec![
+            PeerConfig {
+                name: "broken-primary".to_string(),
+                kind: PeerKind::Cli,
+                capabilities: vec!["code".to_string()],
+                priority: 100,
+                enabled: true,
+                command: "__minibrain_nonexistent_peer_bin__".to_string(),
+                args: vec![],
+                prompt_mode: "stdin".to_string(),
+                url: String::new(),
+                tool_name: String::new(),
+                timeout_sec: 10,
+                allow_remote: false,
+            },
+            PeerConfig {
+                name: "self-mcp".to_string(),
+                kind: PeerKind::Mcp,
+                capabilities: vec!["code".to_string()],
+                priority: 80,
+                enabled: true,
+                command: bin.to_string(),
+                args: vec![
+                    "mcp".to_string(),
+                    "--model".to_string(),
+                    gguf_path.to_string_lossy().to_string(),
+                ],
+                prompt_mode: "stdin".to_string(),
+                url: String::new(),
+                tool_name: "minibrain_complete".to_string(),
+                timeout_sec: 30,
+                allow_remote: false,
+            },
+            PeerConfig {
+                name: "self-http".to_string(),
+                kind: PeerKind::Http,
+                capabilities: vec!["research".to_string()],
+                priority: 70,
+                enabled: true,
+                command: String::new(),
+                args: vec![],
+                prompt_mode: "stdin".to_string(),
+                url: format!("http://{}/v1/chat/completions", peer_addr),
+                tool_name: String::new(),
+                timeout_sec: 30,
+                allow_remote: false,
+            },
+        ],
+    };
+
+    // 3. Failover test: code task tries broken-primary -> fails -> seamlessly hands off to self-mcp
+    let pkt_code = HandoffPacket {
+        task: "abc".to_string(),
+        context_summary: "user: prev turn".to_string(),
+        requested_peer: None,
+        target_capability: Some("code".to_string()),
+        source_agent: "test".to_string(),
+    };
+    let res_code = hub
+        .dispatch_with_fallback(&pkt_code, |_| Ok("local-fallback".to_string()))
+        .unwrap();
+    assert_eq!(res_code.handled_by, "self-mcp");
+    assert!(res_code.fallback_used, "attempts={:?}", res_code.attempts);
+    assert_eq!(res_code.attempts.len(), 2);
+    assert!(!res_code.attempts[0].ok);
+    assert!(res_code.attempts[1].ok);
+
+    // 4. Direct capability routing to live HTTP peer
+    let pkt_res = HandoffPacket {
+        task: "abc".to_string(),
+        context_summary: String::new(),
+        requested_peer: None,
+        target_capability: Some("research".to_string()),
+        source_agent: "test".to_string(),
+    };
+    let res_http = hub
+        .dispatch_with_fallback(&pkt_res, |_| Ok("local-fallback".to_string()))
+        .unwrap();
+    assert_eq!(res_http.handled_by, "self-http");
+    assert!(!res_http.fallback_used);
+
+    // 5. Fallback to local MiniBrain when no peer matches / all fail
+    let pkt_local = HandoffPacket {
+        task: "abc".to_string(),
+        context_summary: String::new(),
+        requested_peer: Some("broken-primary".to_string()),
+        target_capability: Some("unmatched-cap".to_string()),
+        source_agent: "test".to_string(),
+    };
+    let res_local = hub
+        .dispatch_with_fallback(&pkt_local, |_| Ok("handled-locally".to_string()))
+        .unwrap();
+    assert_eq!(res_local.handled_by, "local-minibrain");
+    assert!(res_local.fallback_used);
+    assert_eq!(res_local.reply, "handled-locally");
+
+    // 6. Live Hub HTTP server exposing GET /v1/peers and POST /v1/handoff
+    let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_stop = Arc::new(AtomicBool::new(false));
+    let hub_stop_bg = Arc::clone(&hub_stop);
+    let hub_model_bg = Arc::clone(&model);
+    let hub_tok_bg = Arc::clone(&tok);
+    let hub_peers = PeerHub {
+        peers: vec![hub.peers[2].clone()],
+    };
+    let hub_handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: hub_addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: hub_peers,
+        };
+        serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
+    });
+
+    let send_hub = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(hub_addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let peers_resp = send_hub("GET /v1/peers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(peers_resp.starts_with("HTTP/1.1 200 OK"), "{peers_resp}");
+    assert!(peers_resp.contains("\"self-http\""), "{peers_resp}");
+
+    let handoff_body = r#"{"task":"abc","capability":"research"}"#;
+    let handoff_req = format!(
+        "POST /v1/handoff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        handoff_body.len(),
+        handoff_body
+    );
+    let handoff_resp = send_hub(&handoff_req);
+    assert!(
+        handoff_resp.starts_with("HTTP/1.1 200 OK"),
+        "{handoff_resp}"
+    );
+    assert!(
+        handoff_resp.contains("\"handled_by\":\"self-http\""),
+        "{handoff_resp}"
+    );
+
+    hub_stop.store(true, Ordering::Relaxed);
+    hub_handle.join().unwrap();
+    peer_stop.store(true, Ordering::Relaxed);
+    peer_handle.join().unwrap();
+
+    // 7. CLI `peers init` -> `peers list` -> `handoff --json`
+    let peers_tmp = std::env::temp_dir().join(format!(
+        "minibrain_rs_peers_test_{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&peers_tmp);
+
+    let init_out = Command::new(bin)
+        .args(["peers", "init", "--out"])
+        .arg(&peers_tmp)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&init_out.stdout).contains("WROTE_PEERS="));
+
+    let list_out = Command::new(bin)
+        .args(["peers", "list", "--peers"])
+        .arg(&peers_tmp)
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(parse_json(&list_str).is_ok(), "{list_str}");
+    assert!(list_str.contains("\"claude\"") && list_str.contains("\"gemini\""));
+
+    let cli_handoff = Command::new(bin)
+        .args(["handoff", "--model"])
+        .arg(&gguf_path)
+        .args([
+            "--task",
+            "abc",
+            "--max-tokens",
+            "4",
+            "--temperature",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_handoff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_handoff.stderr)
+    );
+    let handoff_str = String::from_utf8_lossy(&cli_handoff.stdout);
+    assert!(parse_json(&handoff_str).is_ok(), "{handoff_str}");
+    assert!(
+        handoff_str.contains("\"handled_by\":\"local-minibrain\""),
+        "{handoff_str}"
+    );
+
+    let _ = fs::remove_file(&peers_tmp);
+    let _ = fs::remove_file(&gguf_path);
 }
