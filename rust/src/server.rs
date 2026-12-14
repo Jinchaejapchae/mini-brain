@@ -1309,6 +1309,12 @@ function addMsg(role,text){
   const el=document.createElement('div');el.className='msg '+role;el.textContent=text;
   log.appendChild(el);log.scrollTop=log.scrollHeight;return el;
 }
+function startWaiting(el,label){
+  let sec=0;
+  el.textContent=`⏳ ${label}...`;
+  const id=setInterval(()=>{sec+=1;el.textContent=`⏳ ${label}... (${sec}초)`;},1000);
+  return ()=>clearInterval(id);
+}
 document.getElementById('resetBtn').onclick=()=>{history=[];log.innerHTML='';};
 inp.addEventListener('keydown',e=>{
   if(e.isComposing)return;
@@ -1331,13 +1337,15 @@ document.getElementById('f').onsubmit=async e=>{
   history.push({role:'user',content:localMsg});
   addMsg('user',userVisible);
   const botEl=addMsg('assistant','');
-  let full='',stats=null;
+  let full='',stats=null,stopWait=()=>{};
   try{
     if(text.startsWith('@team ')||text.startsWith('/plan ')){
+      stopWait=startWaiting(botEl,'병렬 팀 협업 중');
       const task=text.slice(6).trim();
       const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
       const res=await fetch('/v1/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await res.json();
+      stopWait();
       full=j.final_reply||(j.error&&j.error.message)||'';
       botEl.textContent=full;
       history.push({role:'assistant',content:full});
@@ -1355,10 +1363,12 @@ document.getElementById('f').onsubmit=async e=>{
         target=sp>1?text.slice(1,sp).trim():'auto';
         task=sp>1?text.slice(sp+1).trim():text;
       }
+      stopWait=startWaiting(botEl,target==='auto'?'에이전트 자동 연결 중':`@${target} 응답 대기 중`);
       const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
       if(target&&target.toLowerCase()!=='auto')body.peer=target;
       const res=await fetch('/v1/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await res.json();
+      stopWait();
       full=j.reply||(j.error&&j.error.message)||'';
       botEl.textContent=full;
       history.push({role:'assistant',content:full});
@@ -1368,6 +1378,7 @@ document.getElementById('f').onsubmit=async e=>{
       botEl.appendChild(m);
       send.disabled=false;inp.focus();return;
     }
+    stopWait=startWaiting(botEl,'로컬 MiniBrain 생성 중');
     const res=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({messages:history,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10),raw:rawEl.checked,stream:true})
@@ -1383,17 +1394,19 @@ document.getElementById('f').onsubmit=async e=>{
         const data=line.slice(6);if(data==='[DONE]')continue;
         const j=JSON.parse(data);
         const delta=j.choices&&j.choices[0]&&j.choices[0].delta&&j.choices[0].delta.content;
-        if(delta){full+=delta;botEl.textContent=full;log.scrollTop=log.scrollHeight;}
+        if(delta){stopWait();full+=delta;botEl.textContent=full;log.scrollTop=log.scrollHeight;}
         if(j.minibrain_stats)stats=j.minibrain_stats;
       }
     }
+    stopWait();
+    if(!full)botEl.textContent='(빈 응답)';
     history.push({role:'assistant',content:full});
     if(stats){
       const m=document.createElement('div');m.className='meta';
       m.textContent=`${stats.generated_tokens} tok · ${stats.tok_per_sec} tok/s · prefill ${stats.prefill_ms}ms (cached ${stats.cached_prefix_tokens}) · ${stats.simd}`;
       botEl.appendChild(m);
     }
-  }catch(err){botEl.textContent='Error: '+err;}
+  }catch(err){stopWait();botEl.textContent='Error: '+err;}
   send.disabled=false;inp.focus();
 };
 </script>
