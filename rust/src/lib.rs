@@ -4,6 +4,7 @@ pub mod gguf;
 pub mod hub;
 pub mod mcp;
 pub mod model;
+pub mod orchestrator;
 pub mod quant;
 pub mod sampler;
 pub mod server;

@@ -12,6 +12,7 @@ use crate::chat::{
 };
 use crate::hub::{format_handoff_result_json, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
+use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
 use crate::quant::simd_backend_name;
 use crate::sampler::SampleConfig;
 use crate::tokenizer::Tokenizer;
@@ -884,6 +885,121 @@ fn handle_handoff(
     }
 }
 
+fn handle_orchestrate(
+    stream: &mut TcpStream,
+    cors: &str,
+    body: &[u8],
+    model: &LlamaModel,
+    tok: &Tokenizer,
+    session: &mut InferenceSession,
+    cfg: &ServeConfig,
+) {
+    let body_str = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_json_error(stream, 400, "Bad Request", cors, "body must be valid UTF-8");
+            return;
+        }
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                cors,
+                &format!("invalid JSON: {e}"),
+            );
+            return;
+        }
+    };
+    let Some(obj) = root.as_obj() else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "JSON root must be an object",
+        );
+        return;
+    };
+    let Some(task) = obj.get("task").and_then(JsonVal::as_str) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "'task' must be a non-empty string",
+        );
+        return;
+    };
+    let context_summary = obj
+        .get("context")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let max_subtasks = obj
+        .get("max_subtasks")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as usize).min(8))
+        .unwrap_or(4);
+    let parallel = obj
+        .get("parallel")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(true);
+    let max_tokens = obj
+        .get("max_tokens")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as usize).min(model.cfg.context_length))
+        .unwrap_or(128.min(model.cfg.context_length));
+    let temperature = obj
+        .get("temperature")
+        .and_then(JsonVal::as_f64)
+        .map(|v| v.max(0.0) as f32)
+        .unwrap_or(0.7);
+
+    let ocfg = OrchestrateConfig {
+        max_subtasks,
+        parallel,
+        source_agent: model.cfg.name.clone(),
+    };
+    let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: rendered.to_string(),
+        }];
+        let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+        let gcfg = GenerateConfig {
+            max_tokens,
+            sample: SampleConfig {
+                temperature,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            threads: cfg.threads,
+            raw_mode: cfg.default_raw,
+            ignore_eos: false,
+        };
+        generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+    });
+
+    match res {
+        Ok(or) => {
+            let out = format_orchestration_json(&or);
+            write_response(
+                stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                cors,
+                out.as_bytes(),
+            );
+        }
+        Err(e) => write_json_error(stream, 500, "Internal Server Error", cors, &e),
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     model: &LlamaModel,
@@ -944,8 +1060,9 @@ fn handle_client(
         ("GET", "/.well-known/agent.json") => {
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"handoff\":\"{}/v1/handoff\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
                 json_escape(&model.cfg.name),
+                json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
@@ -1015,6 +1132,9 @@ fn handle_client(
         }
         ("POST", "/v1/handoff") => {
             handle_handoff(&mut stream, &cors, &req.body, model, tok, session, cfg);
+        }
+        ("POST", "/v1/orchestrate") => {
+            handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, cfg);
         }
         _ => {
             write_json_error(&mut stream, 404, "Not Found", &cors, "endpoint not found");
@@ -1115,7 +1235,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 </header>
 <div id="log"></div>
 <form id="f">
-  <textarea id="inp" rows="1" placeholder="메시지 입력 (다른 에이전트 위임: @claude 질문 / @auto 질문)..."></textarea>
+  <textarea id="inp" rows="1" placeholder="메시지 입력 (@claude/@auto 단일 위임 · @team 또는 /plan 병렬 협업)..."></textarea>
   <button id="send" class="send" type="submit">전송</button>
 </form>
 <script>
@@ -1146,6 +1266,20 @@ document.getElementById('f').onsubmit=async e=>{
   const botEl=addMsg('assistant','');
   let full='',stats=null;
   try{
+    if(text.startsWith('@team ')||text.startsWith('/plan ')){
+      const task=text.slice(6).trim();
+      const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
+      const res=await fetch('/v1/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const j=await res.json();
+      full=j.final_reply||(j.error&&j.error.message)||'';
+      botEl.textContent=full;
+      history.push({role:'assistant',content:full});
+      const who=(j.outcomes||[]).map(o=>`${o.handled_by}(${o.capability})`).join(' + ');
+      const m=document.createElement('div');m.className='meta';
+      m.textContent=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`;
+      botEl.appendChild(m);
+      send.disabled=false;inp.focus();return;
+    }
     if(text.startsWith('@')){
       const sp=text.indexOf(' ');
       const target=sp>1?text.slice(1,sp).trim():'';

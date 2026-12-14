@@ -1240,3 +1240,192 @@ fn hub_mcp_http_and_failover_end_to_end() {
     let _ = fs::remove_file(&peers_tmp);
     let _ = fs::remove_file(&gguf_path);
 }
+
+#[test]
+fn orchestrator_parallel_fanout_http_mcp_and_cli() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use minibrain_rs::hub::{PeerConfig, PeerHub, PeerKind};
+    use minibrain_rs::orchestrator::{orchestrate, OrchestrateConfig};
+    use minibrain_rs::server::{parse_json, serve_with_listener, ServeConfig};
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let gguf_path = temp_gguf_path("orch_e2e");
+    let gguf_bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    fs::write(&gguf_path, &gguf_bytes).unwrap();
+
+    let gf = GgufFile::from_bytes(gguf_bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    // Live loopback HTTP peer handling "research"
+    let peer_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_stop = Arc::new(AtomicBool::new(false));
+    let peer_stop_bg = Arc::clone(&peer_stop);
+    let peer_model_bg = Arc::clone(&model);
+    let peer_tok_bg = Arc::clone(&tok);
+    let peer_handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: peer_addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+        };
+        serve_with_listener(
+            peer_listener,
+            &peer_model_bg,
+            &peer_tok_bg,
+            &cfg,
+            &peer_stop_bg,
+        )
+        .unwrap();
+    });
+
+    let hub = PeerHub {
+        peers: vec![
+            PeerConfig {
+                name: "broken-code".to_string(),
+                kind: PeerKind::Cli,
+                capabilities: vec!["code".to_string()],
+                priority: 100,
+                enabled: true,
+                command: "__minibrain_nonexistent_orch_bin__".to_string(),
+                args: vec![],
+                prompt_mode: "stdin".to_string(),
+                url: String::new(),
+                tool_name: String::new(),
+                timeout_sec: 10,
+                allow_remote: false,
+            },
+            PeerConfig {
+                name: "self-mcp".to_string(),
+                kind: PeerKind::Mcp,
+                capabilities: vec!["code".to_string()],
+                priority: 80,
+                enabled: true,
+                command: bin.to_string(),
+                args: vec![
+                    "mcp".to_string(),
+                    "--model".to_string(),
+                    gguf_path.to_string_lossy().to_string(),
+                ],
+                prompt_mode: "stdin".to_string(),
+                url: String::new(),
+                tool_name: "minibrain_complete".to_string(),
+                timeout_sec: 30,
+                allow_remote: false,
+            },
+            PeerConfig {
+                name: "self-http".to_string(),
+                kind: PeerKind::Http,
+                capabilities: vec!["research".to_string()],
+                priority: 70,
+                enabled: true,
+                command: String::new(),
+                args: vec![],
+                prompt_mode: "stdin".to_string(),
+                url: format!("http://{}/v1/chat/completions", peer_addr),
+                tool_name: String::new(),
+                timeout_sec: 30,
+                allow_remote: false,
+            },
+        ],
+    };
+
+    // 1. Parallel library orchestration: [research] -> self-http, [code] -> broken-code failover -> self-mcp
+    let ocfg = OrchestrateConfig::default();
+    let res = orchestrate(
+        &hub,
+        "[research] abc ; [code] abc",
+        "user: previous context",
+        &ocfg,
+        |_| Ok("local-fallback".to_string()),
+    )
+    .unwrap();
+    assert_eq!(res.outcomes.len(), 2);
+    assert_eq!(res.outcomes[0].handled_by, "self-http");
+    assert!(!res.outcomes[0].fallback_used);
+    assert_eq!(res.outcomes[1].handled_by, "self-mcp");
+    assert!(res.outcomes[1].fallback_used);
+    assert!(res.final_reply.contains("[1/2]") && res.final_reply.contains("[2/2]"));
+
+    // 2. Live HTTP POST /v1/orchestrate on hub server
+    let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_stop = Arc::new(AtomicBool::new(false));
+    let hub_stop_bg = Arc::clone(&hub_stop);
+    let hub_model_bg = Arc::clone(&model);
+    let hub_tok_bg = Arc::clone(&tok);
+    let hub_peers = hub.clone();
+    let hub_handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: hub_addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: hub_peers,
+        };
+        serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
+    });
+
+    let body = r#"{"task":"[research] abc ; [code] abc","max_tokens":4,"temperature":0}"#;
+    let req = format!(
+        "POST /v1/orchestrate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut s = TcpStream::connect(hub_addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("\"subtask_count\":2"), "{resp}");
+    assert!(resp.contains("\"self-http\""), "{resp}");
+    assert!(resp.contains("\"self-mcp\""), "{resp}");
+
+    hub_stop.store(true, Ordering::Relaxed);
+    hub_handle.join().unwrap();
+    peer_stop.store(true, Ordering::Relaxed);
+    peer_handle.join().unwrap();
+
+    // 3. CLI `minibrain-rs orchestrate --json` with local MiniBrain fallback
+    let cli = Command::new(bin)
+        .args(["orchestrate", "--model"])
+        .arg(&gguf_path)
+        .args([
+            "--task",
+            "[research] abc ; [code] abc",
+            "--max-tokens",
+            "4",
+            "--temperature",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let out_str = String::from_utf8_lossy(&cli.stdout);
+    assert!(parse_json(&out_str).is_ok(), "{out_str}");
+    assert!(out_str.contains("\"subtask_count\":2"), "{out_str}");
+    assert!(
+        out_str.contains("\"handled_by\":\"local-minibrain\""),
+        "{out_str}"
+    );
+
+    let _ = fs::remove_file(&gguf_path);
+}

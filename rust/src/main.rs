@@ -19,6 +19,7 @@ use minibrain_rs::hub::{
 };
 use minibrain_rs::mcp::{run_mcp_io, McpConfig};
 use minibrain_rs::model::LlamaModel;
+use minibrain_rs::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
 use minibrain_rs::quant::simd_backend_name;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
 use minibrain_rs::server::{json_escape, serve, ServeConfig};
@@ -36,6 +37,7 @@ fn print_usage() {
   minibrain-rs peers init [--out minibrain.peers.json]
   minibrain-rs peers list --peers <peers.json>
   minibrain-rs handoff --model <path> [--peers <peers.json>] --task <str> [--peer <name>] [--capability <cap>] [--context <str>] [--json]
+  minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--json]
   minibrain-rs agent-config --model <path> [--port 8787]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
   minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
@@ -684,6 +686,56 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             continue;
         }
 
+        // Check for `@team <task>`, `/team <task>`, or `/plan <task>` parallel orchestration
+        if let Some(team_task) = trimmed
+            .strip_prefix("@team ")
+            .or_else(|| trimmed.strip_prefix("/team "))
+            .or_else(|| trimmed.strip_prefix("/plan "))
+        {
+            let task = team_task.trim().to_string();
+            if task.is_empty() {
+                writeln!(stdout, "[usage: @team <complex task>]").map_err(|e| e.to_string())?;
+                continue;
+            }
+            let ctx_summary = summarize_history(&messages, 6, 1200);
+            let ocfg = OrchestrateConfig {
+                max_subtasks: 4,
+                parallel: true,
+                source_agent: "minibrain-chat".to_string(),
+            };
+            let ores = orchestrate(&peers, &task, &ctx_summary, &ocfg, |prompt| {
+                let mut local_msgs = messages.clone();
+                local_msgs.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: prompt.to_string(),
+                });
+                let pids = encode_messages_fit(&tok, &local_msgs, raw_mode, session.state.max_ctx);
+                let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
+                Ok(r.text)
+            })?;
+            let summary_agents: Vec<String> = ores
+                .outcomes
+                .iter()
+                .map(|o| format!("{}({})", o.handled_by, o.capability))
+                .collect();
+            eprintln!(
+                "[team: {} subtasks | {:.0}ms | {}]",
+                ores.outcomes.len(),
+                ores.total_ms,
+                summary_agents.join(" + ")
+            );
+            writeln!(stdout, "{}", ores.final_reply).map_err(|e| e.to_string())?;
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: task,
+            });
+            messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: ores.final_reply,
+            });
+            continue;
+        }
+
         // Check for `@<peer> <task>`, `@auto <task>`, or `/delegate <cap> <task>`
         let delegated: Option<(Option<String>, Option<String>, String)> =
             if let Some((peer, task)) = parse_at_mention(trimmed) {
@@ -1078,6 +1130,117 @@ fn cmd_handoff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut peers_path: Option<PathBuf> = None;
+    let mut task: Option<String> = None;
+    let mut context = String::new();
+    let mut max_subtasks: usize = 4;
+    let mut parallel = true;
+    let mut max_tokens: usize = 128;
+    let mut temperature = 0.7_f32;
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut seed = 42_u64;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
+            }
+            "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
+            "--task" | "-t" => task = Some(next_arg(args, &mut i, "--task")?),
+            "--context" => context = next_arg(args, &mut i, "--context")?,
+            "--max-subtasks" => {
+                let v = next_arg(args, &mut i, "--max-subtasks")?;
+                max_subtasks = parse_usize(&v, "--max-subtasks")?.clamp(1, 8);
+            }
+            "--sequential" => parallel = false,
+            "--max-tokens" | "-n" => {
+                let v = next_arg(args, &mut i, "--max-tokens")?;
+                max_tokens = parse_usize(&v, "--max-tokens")?;
+            }
+            "--temperature" => {
+                let v = next_arg(args, &mut i, "--temperature")?;
+                temperature = parse_f32(&v, "--temperature")?;
+            }
+            "--threads" => {
+                let v = next_arg(args, &mut i, "--threads")?;
+                threads = parse_usize(&v, "--threads")?.max(1);
+            }
+            "--seed" => {
+                let v = next_arg(args, &mut i, "--seed")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for --seed: {v:?}"))?;
+            }
+            "--json" => json_out = true,
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown option for orchestrate: {other}")),
+        }
+        i += 1;
+    }
+
+    let path = model_path.ok_or_else(|| "--model <path> is required".to_string())?;
+    let task_str = task.ok_or_else(|| "--task <str> is required".to_string())?;
+    let peers = load_peers_opt(peers_path.as_ref())?;
+    let gguf = GgufFile::open(&path)?;
+    let model = LlamaModel::from_gguf(gguf, None)?;
+    let tok = Tokenizer::from_gguf(model.gguf())?;
+
+    let ocfg = OrchestrateConfig {
+        max_subtasks,
+        parallel,
+        source_agent: "minibrain-cli".to_string(),
+    };
+    let mut session = InferenceSession::new(&model, seed);
+    let gcfg = GenerateConfig {
+        max_tokens,
+        sample: SampleConfig {
+            temperature,
+            top_k: 40,
+            top_p: 0.95,
+        },
+        threads,
+        raw_mode: false,
+        ignore_eos: false,
+    };
+
+    let ores = orchestrate(&peers, &task_str, &context, &ocfg, |prompt| {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }];
+        let pids = encode_messages_fit(&tok, &msgs, false, session.state.max_ctx);
+        let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
+        Ok(r.text)
+    })?;
+
+    if json_out {
+        println!("{}", format_orchestration_json(&ores));
+    } else {
+        let agents: Vec<String> = ores
+            .outcomes
+            .iter()
+            .map(|o| format!("{}({})", o.handled_by, o.capability))
+            .collect();
+        eprintln!(
+            "SUBTASKS={} TOTAL_MS={:.1} AGENTS={}",
+            ores.outcomes.len(),
+            ores.total_ms,
+            agents.join(",")
+        );
+        println!("{}", ores.final_reply);
+    }
+    Ok(())
+}
+
 fn cmd_agent_config(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
     let mut port: u16 = 8787;
@@ -1131,6 +1294,7 @@ fn main() -> ExitCode {
         "mcp" => cmd_mcp(&args[2..]),
         "peers" => cmd_peers(&args[2..]),
         "handoff" => cmd_handoff(&args[2..]),
+        "orchestrate" => cmd_orchestrate(&args[2..]),
         "agent-config" => cmd_agent_config(&args[2..]),
         "bpe-train" => cmd_bpe_train(&args[2..]),
         "bpe-encode" => cmd_bpe_encode(&args[2..]),
