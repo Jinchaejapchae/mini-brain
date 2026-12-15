@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -58,6 +58,7 @@ pub struct PeerConfig {
     pub model: String,       // optional model name for Http (e.g. Ollama/LM Studio)
     pub tool_name: String,   // for Mcp (default: "minibrain_chat")
     pub timeout_sec: u64,
+    pub max_tokens: usize, // for Http (default: 2048 so 8B reasoning models do not truncate)
     pub allow_remote: bool,
 }
 
@@ -320,7 +321,12 @@ impl PeerHub {
                 .get("timeout_sec")
                 .and_then(JsonVal::as_f64)
                 .map(|v| (v.max(1.0) as u64).min(600))
-                .unwrap_or(60);
+                .unwrap_or(120);
+            let max_tokens = po
+                .get("max_tokens")
+                .and_then(JsonVal::as_f64)
+                .map(|v| (v.max(1.0) as usize).min(16384))
+                .unwrap_or(2048);
             let allow_remote = po
                 .get("allow_remote")
                 .and_then(JsonVal::as_bool)
@@ -349,24 +355,58 @@ impl PeerHub {
                 model,
                 tool_name,
                 timeout_sec,
+                max_tokens,
                 allow_remote,
             });
         }
         Ok(Self { peers })
     }
 
-    /// Generate a ready-to-use zero-API-key `minibrain.peers.json` detecting installed local CLIs.
+    /// Generate a ready-to-use zero-API-key `minibrain.peers.json` detecting installed local CLIs
+    /// and probing local Ollama (`127.0.0.1:11434/api/tags`) to pick the strongest installed model.
     pub fn discover_template_json() -> String {
+        let ollama_ok = command_on_path("ollama");
+        let installed = if ollama_ok {
+            probe_local_ollama_models()
+        } else {
+            Vec::new()
+        };
+        Self::discover_template_json_with_ollama(&installed, ollama_ok)
+    }
+
+    /// Deterministic template builder parameterized by installed Ollama model tags.
+    pub fn discover_template_json_with_ollama(installed: &[String], ollama_ok: bool) -> String {
         let claude_ok = command_on_path("claude");
         let antigravity_ok = command_on_path("agy");
         let codex_ok = command_on_path("codex");
         let gemini_ok = command_on_path("gemini")
             && (std::env::var_os("GEMINI_API_KEY").is_some()
                 || std::env::var_os("GOOGLE_CLOUD_PROJECT").is_some());
-        let ollama_ok = command_on_path("ollama");
+
+        let ollama_model =
+            select_best_ollama_model(installed).unwrap_or_else(|| "qwen3:8b".to_string());
+        let strong = is_strong_local_model(&ollama_model);
+        let ollama_caps = if strong {
+            "[\"general\", \"fast-local\", \"writing\", \"code\"]"
+        } else {
+            "[\"general\", \"fast-local\"]"
+        };
+        let ollama_max_tok = if strong { 2048 } else { 1024 };
+        let ollama_timeout = if strong { 120 } else { 90 };
+
+        let reasoner_block = select_ollama_reasoner_model(installed)
+            .filter(|m| !m.eq_ignore_ascii_case(&ollama_model))
+            .map(|rm| {
+                format!(
+                    ",\n    {{\n      \"name\": \"ollama-reason\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 65,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": {ollama_ok}\n    }}",
+                    json_escape(&rm)
+                )
+            })
+            .unwrap_or_default();
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"qwen2.5:3b\",\n      \"capabilities\": [\"general\", \"fast-local\"],\n      \"priority\": 60,\n      \"enabled\": {ollama_ok}\n    }}\n  ]\n}}"
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {ollama_caps},\n      \"priority\": 60,\n      \"max_tokens\": {ollama_max_tok},\n      \"timeout_sec\": {ollama_timeout},\n      \"enabled\": {ollama_ok}\n    }}{reasoner_block}\n  ]\n}}",
+            json_escape(&ollama_model)
         )
     }
 
@@ -689,6 +729,132 @@ fn decode_chunked_body(raw: &str) -> String {
     }
 }
 
+/// Parse Ollama `GET /api/tags` JSON response into installed model tag names.
+pub fn parse_ollama_tags_json(raw: &str) -> Vec<String> {
+    let Ok(val) = parse_json(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(models) = val
+        .as_obj()
+        .and_then(|o| o.get("models"))
+        .and_then(JsonVal::as_arr)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in models {
+        if let Some(name) = item
+            .as_obj()
+            .and_then(|m| m.get("name"))
+            .and_then(JsonVal::as_str)
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns true if an Ollama model tag represents a 7B+ general or reasoning model
+/// suitable for local coding, writing, and multi-step answers.
+pub fn is_strong_local_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("qwen3")
+        || lower.starts_with("deepseek-r1")
+        || lower.contains(":7b")
+        || lower.contains(":8b")
+        || lower.contains(":9b")
+        || lower.contains(":12b")
+        || lower.contains(":14b")
+        || lower.contains(":32b")
+        || lower.contains(":70b")
+}
+
+/// Pick the strongest all-rounder Ollama model from a list of installed tags.
+pub fn select_best_ollama_model(installed: &[String]) -> Option<String> {
+    const PREF: &[&str] = &[
+        "qwen3:14b",
+        "qwen3:8b",
+        "qwen3:4b",
+        "qwen3:",
+        "qwen2.5:14b",
+        "qwen2.5:7b",
+        "qwen2.5-coder:7b",
+        "gemma3:12b",
+        "llama3.1:8b",
+        "llama3.2:8b",
+        "gemma3:4b",
+        "deepseek-r1:14b",
+        "deepseek-r1:8b",
+        "deepseek-r1:7b",
+        "qwen2.5:3b",
+        "llama3.2:3b",
+    ];
+    for pref in PREF {
+        if let Some(found) = installed.iter().find(|m| {
+            let l = m.to_ascii_lowercase();
+            l == *pref || l.starts_with(pref)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    installed.first().cloned()
+}
+
+/// Pick an installed local reasoning specialist (e.g. DeepSeek-R1) if present.
+pub fn select_ollama_reasoner_model(installed: &[String]) -> Option<String> {
+    const PREF: &[&str] = &[
+        "deepseek-r1:14b",
+        "deepseek-r1:8b",
+        "deepseek-r1:7b",
+        "deepseek-r1:",
+    ];
+    for pref in PREF {
+        if let Some(found) = installed.iter().find(|m| {
+            let l = m.to_ascii_lowercase();
+            l == *pref || l.starts_with(pref)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+fn probe_local_ollama_models() -> Vec<String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 11434));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return Vec::new();
+    };
+    let io_timeout = Duration::from_millis(350);
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    let req = "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return Vec::new();
+    }
+    let mut raw = String::new();
+    if stream.read_to_string(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+        return Vec::new();
+    };
+    if !head.lines().next().unwrap_or("").contains(" 200 ") {
+        return Vec::new();
+    }
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked_body(resp_body)
+    } else {
+        resp_body.to_string()
+    };
+    parse_ollama_tags_json(&body)
+}
+
 /// Build a concise system instruction ensuring the peer replies in the exact same language
 /// as the user's message (Korean, Japanese, Chinese, or any other language).
 pub fn language_instruction_for(prompt: &str) -> &'static str {
@@ -696,21 +862,63 @@ pub fn language_instruction_for(prompt: &str) -> &'static str {
         .chars()
         .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c));
     if has_hangul {
-        return "Reply concisely in Korean only (한국어로만 간결하고 자연스럽게 답하세요).";
+        return "Reply clearly in Korean (한국어로 명확하고 자연스럽게 답하세요).";
     }
     let has_kana = prompt
         .chars()
         .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
     if has_kana {
-        return "Reply concisely in Japanese only (日本語のみで簡潔に答えてください).";
+        return "Reply clearly in Japanese (日本語で明確かつ自然に答えてください).";
     }
     let has_cjk = prompt
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     if has_cjk {
-        return "Reply concisely in Chinese only (请仅用中文简洁回答).";
+        return "Reply clearly in Chinese (请用中文清晰自然地回答).";
     }
-    "Reply concisely in the exact same language as the user's message."
+    "Reply clearly in the exact same language as the user's message."
+}
+
+/// Extract assistant text from an OpenAI-compatible HTTP chat/completion JSON payload.
+/// Preserves optional `reasoning` / `reasoning_content` emitted by local thinking models
+/// (Qwen3, DeepSeek-R1) inside `<think>...</think>` blocks for clean collapsible UI rendering.
+pub fn extract_http_reply(parsed: &JsonVal) -> Result<String, String> {
+    let obj = parsed
+        .as_obj()
+        .ok_or_else(|| "http peer JSON response not an object".to_string())?;
+    if let Some(choices) = obj.get("choices").and_then(JsonVal::as_arr) {
+        if let Some(first) = choices.first().and_then(JsonVal::as_obj) {
+            if let Some(msg) = first.get("message").and_then(JsonVal::as_obj) {
+                let content = msg
+                    .get("content")
+                    .and_then(JsonVal::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let reasoning = msg
+                    .get("reasoning")
+                    .or_else(|| msg.get("reasoning_content"))
+                    .and_then(JsonVal::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !reasoning.is_empty() && !content.is_empty() && !content.contains("<think>") {
+                    return Ok(format!("<think>\n{reasoning}\n</think>\n\n{content}"));
+                }
+                if !content.is_empty() {
+                    return Ok(content.to_string());
+                }
+                if !reasoning.is_empty() {
+                    return Ok(format!("<think>\n{reasoning}\n</think>"));
+                }
+            }
+            if let Some(text) = first.get("text").and_then(JsonVal::as_str) {
+                return Ok(text.to_string());
+            }
+        }
+    }
+    if let Some(reply) = obj.get("reply").and_then(JsonVal::as_str) {
+        return Ok(reply.to_string());
+    }
+    Err("http peer response missing choices[0].message.content".to_string())
 }
 
 fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
@@ -738,8 +946,9 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
         json_escape(lang_sys),
         json_escape(prompt)
     );
+    let max_tokens = peer.max_tokens.max(1);
     let body = format!(
-        "{{{model_field}\"messages\":{messages_json},\"stream\":false,\"temperature\":0.7,\"max_tokens\":256}}"
+        "{{{model_field}\"messages\":{messages_json},\"stream\":false,\"temperature\":0.7,\"max_tokens\":{max_tokens}}}"
     );
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -777,28 +986,7 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
         resp_body.to_string()
     };
     let parsed = parse_json(clean_body.trim())?;
-    let obj = parsed
-        .as_obj()
-        .ok_or_else(|| "http peer JSON response not an object".to_string())?;
-    if let Some(choices) = obj.get("choices").and_then(JsonVal::as_arr) {
-        if let Some(first) = choices.first().and_then(JsonVal::as_obj) {
-            if let Some(content) = first
-                .get("message")
-                .and_then(JsonVal::as_obj)
-                .and_then(|m| m.get("content"))
-                .and_then(JsonVal::as_str)
-            {
-                return Ok(content.to_string());
-            }
-            if let Some(text) = first.get("text").and_then(JsonVal::as_str) {
-                return Ok(text.to_string());
-            }
-        }
-    }
-    if let Some(reply) = obj.get("reply").and_then(JsonVal::as_str) {
-        return Ok(reply.to_string());
-    }
-    Err("http peer response missing choices[0].message.content".to_string())
+    extract_http_reply(&parsed)
 }
 
 pub fn format_handoff_result_json(res: &HandoffResult) -> String {
@@ -880,11 +1068,64 @@ mod tests {
     fn discover_template_is_valid_peer_hub_json() {
         let tpl = PeerHub::discover_template_json();
         let hub = PeerHub::from_json(&tpl).unwrap();
-        assert_eq!(hub.peers.len(), 5);
+        assert!(hub.peers.len() >= 5);
         assert!(hub
             .peers
             .iter()
             .any(|p| p.name == "antigravity" && p.command == "agy"));
+        let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+        assert!(ollama.max_tokens >= 1024);
+    }
+
+    #[test]
+    fn ollama_tags_parsing_and_model_selection() {
+        let raw =
+            r#"{"models":[{"name":"qwen2.5:3b"},{"name":"deepseek-r1:8b"},{"name":"qwen3:8b"}]}"#;
+        let tags = parse_ollama_tags_json(raw);
+        assert_eq!(tags, vec!["qwen2.5:3b", "deepseek-r1:8b", "qwen3:8b"]);
+        assert_eq!(select_best_ollama_model(&tags).as_deref(), Some("qwen3:8b"));
+        assert_eq!(
+            select_ollama_reasoner_model(&tags).as_deref(),
+            Some("deepseek-r1:8b")
+        );
+        assert!(is_strong_local_model("qwen3:8b"));
+        assert!(is_strong_local_model("qwen2.5:7b"));
+        assert!(!is_strong_local_model("qwen2.5:3b"));
+
+        let tpl = PeerHub::discover_template_json_with_ollama(&tags, true);
+        let hub = PeerHub::from_json(&tpl).unwrap();
+        assert_eq!(hub.peers.len(), 6);
+        let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+        assert_eq!(ollama.model, "qwen3:8b");
+        assert_eq!(ollama.max_tokens, 2048);
+        assert!(ollama.capabilities.iter().any(|c| c == "code"));
+        let reasoner = hub
+            .peers
+            .iter()
+            .find(|p| p.name == "ollama-reason")
+            .unwrap();
+        assert_eq!(reasoner.model, "deepseek-r1:8b");
+        assert_eq!(reasoner.max_tokens, 4096);
+        assert!(reasoner.capabilities.iter().any(|c| c == "deep-reasoning"));
+    }
+
+    #[test]
+    fn extract_http_reply_combines_reasoning_and_content() {
+        let j = parse_json(
+            r#"{"choices":[{"message":{"reasoning":"step 1 -> 2","content":"최종 답은 42입니다."}}]}"#,
+        )
+        .unwrap();
+        let reply = extract_http_reply(&j).unwrap();
+        assert!(reply.contains("<think>\nstep 1 -> 2\n</think>"));
+        assert!(reply.contains("최종 답은 42입니다."));
+
+        let inline =
+            parse_json(r#"{"choices":[{"message":{"content":"<think>내부 추론</think>\n결과"}}]}"#)
+                .unwrap();
+        assert_eq!(
+            extract_http_reply(&inline).unwrap(),
+            "<think>내부 추론</think>\n결과"
+        );
     }
 
     #[test]

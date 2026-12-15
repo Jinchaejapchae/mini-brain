@@ -1087,6 +1087,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
                 tool_name: String::new(),
                 model: String::new(),
                 timeout_sec: 10,
+                max_tokens: 2048,
                 allow_remote: false,
             },
             PeerConfig {
@@ -1106,6 +1107,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
                 tool_name: "minibrain_complete".to_string(),
                 model: String::new(),
                 timeout_sec: 30,
+                max_tokens: 2048,
                 allow_remote: false,
             },
             PeerConfig {
@@ -1121,6 +1123,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
                 tool_name: String::new(),
                 model: String::new(),
                 timeout_sec: 30,
+                max_tokens: 2048,
                 allow_remote: false,
             },
         ],
@@ -1391,6 +1394,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
                 tool_name: String::new(),
                 model: String::new(),
                 timeout_sec: 10,
+                max_tokens: 2048,
                 allow_remote: false,
             },
             PeerConfig {
@@ -1410,6 +1414,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
                 tool_name: "minibrain_complete".to_string(),
                 model: String::new(),
                 timeout_sec: 30,
+                max_tokens: 2048,
                 allow_remote: false,
             },
             PeerConfig {
@@ -1425,6 +1430,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
                 tool_name: String::new(),
                 model: String::new(),
                 timeout_sec: 30,
+                max_tokens: 2048,
                 allow_remote: false,
             },
         ],

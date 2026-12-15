@@ -1722,6 +1722,11 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .m-den{padding:1px 3px 0}
   .m-sqrt{border-top:1px solid currentColor;padding:0 2px}
   .katex-display{margin:0!important}
+  .think-box{margin:0 0 10px;border:1px solid #2b3544;border-radius:8px;background:rgba(13,17,23,.55);font-size:12.5px}
+  .think-box summary{cursor:pointer;padding:6px 10px;color:var(--muted);user-select:none;font-weight:600}
+  .think-box summary:hover{color:var(--fg)}
+  .think-box[open] summary{border-bottom:1px solid #26303d;color:var(--accent)}
+  .think-body{padding:8px 12px;color:#9da7b3;line-height:1.55;max-height:260px;overflow-y:auto}
   .meta{font-size:11px;color:var(--muted);margin-top:8px;padding-top:6px;border-top:1px solid rgba(48,54,61,.55)}
   .composer{position:relative;max-width:860px;width:100%;margin:0 auto;background:var(--panel);border-top:1px solid var(--border)}
   #acMenu{display:none;position:absolute;left:16px;right:16px;bottom:100%;margin-bottom:6px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:220px;overflow-y:auto;z-index:20}
@@ -1751,7 +1756,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
     <label title="비용 절감 캐스케이드: 반복=캐시($0), 일반=로컬/Ollama($0), 고난도만 @claude/@codex 호출"><input id="econMode" type="checkbox" checked> Econ(100×)</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
-    <label>Max <input id="maxtok" type="number" step="16" min="8" max="1024" value="256"></label>
+    <label>Max <input id="maxtok" type="number" step="16" min="8" max="2048" value="256"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
     <button id="resetBtn" class="btn" type="button">Reset</button>
     <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="MiniBrain 로컬 서버를 완전히 종료합니다">종료</button>
@@ -1944,28 +1949,39 @@ function renderInlineMd(s,slots){
   t=t.replace(/\x00MB(\d+)\x00/g,(_,idx)=>slots[Number(idx)]||'');
   return t;
 }
-function renderRichHtml(raw){
+function renderRichHtml(raw,allowThink){
+  if(allowThink===undefined)allowThink=true;
   const slots=[];
   const stash=html=>{const idx=slots.length;slots.push(html);return `\x00MB${idx}\x00`;};
   let s=String(raw||'').replace(/\r\n/g,'\n');
   // 1. Protect fenced code blocks first
   s=s.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g,(_,lang,code)=>stash(`<pre><code>${escHtml(code.replace(/\n$/,''))}</code></pre>`));
-  // 2. Protect inline code
+  // 2. Collapsible <think>...</think> reasoning blocks (Qwen3 / DeepSeek-R1)
+  if(allowThink){
+    const mkThink=inner=>{
+      const t=String(inner||'').trim();
+      if(!t)return '';
+      return '\n'+stash(`<details class="think-box"><summary>💭 사고 과정 보기</summary><div class="think-body">${renderRichHtml(t,false)}</div></details>`)+'\n';
+    };
+    s=s.replace(/<think>([\s\S]*?)<\/think>/gi,(_,inner)=>mkThink(inner));
+    s=s.replace(/<think>([\s\S]+)$/i,(_,inner)=>mkThink(inner));
+  }
+  // 3. Protect inline code
   s=s.replace(/`([^`\n]+)`/g,(_,code)=>stash(`<code>${escHtml(code)}</code>`));
-  // 3. Protect display math: $$...$$ and \[...\]
+  // 4. Protect display math: $$...$$ and \[...\]
   s=s.replace(/\$\$([\s\S]+?)\$\$/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
   s=s.replace(/\\\[([\s\S]+?)\\\]/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
-  // 4. Protect inline math: \(...\) and $...$ (avoiding currency prices like "$10에서 $20")
+  // 5. Protect inline math: \(...\) and $...$ (avoiding currency prices like "$10에서 $20")
   s=s.replace(/\\\((.+?)\\\)/g,(_,tex)=>stash(renderMathHtml(tex,false)));
   s=s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g,(m,pre,tex)=>{
     if(/[가-힣]/.test(tex)&&!tex.includes('\\'))return m;
     if(/^\d[\d,.\s]*$/.test(tex))return m;
     return pre+stash(renderMathHtml(tex,false));
   });
-  // 5. Block-level Markdown rendering
+  // 6. Block-level Markdown rendering
   const lines=s.split('\n');
   let html='',i=0;
-  const isSlotBlock=ln=>/^\s*\x00MB(\d+)\x00\s*$/.test(ln)&&(slots[Number(ln.trim().slice(3,-1))]||'').match(/^<(pre|div)\b/);
+  const isSlotBlock=ln=>/^\s*\x00MB(\d+)\x00\s*$/.test(ln)&&(slots[Number(ln.trim().slice(3,-1))]||'').match(/^<(pre|div|details)\b/);
   while(i<lines.length){
     const ln=lines[i];
     if(!ln.trim()){i++;continue;}
