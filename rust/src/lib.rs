@@ -2,6 +2,7 @@ pub mod board;
 pub mod bpe_train;
 pub mod chat;
 pub mod cost;
+pub mod distill;
 pub mod gguf;
 pub mod hub;
 pub mod mcp;

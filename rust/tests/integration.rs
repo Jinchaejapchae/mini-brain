@@ -761,6 +761,7 @@ fn http_server_endpoints_and_sse_streaming() {
         seed: 42,
         peers: PeerHub::empty(),
         vault_dir: None,
+        distill_path: None,
         auto_shutdown: false,
     };
     assert!(serve(&model, &tok, &bad_cfg).is_err());
@@ -794,6 +795,7 @@ fn http_server_endpoints_and_sse_streaming() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: Some(vault_bg),
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1056,6 +1058,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(
@@ -1195,6 +1198,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             seed: 42,
             peers: hub_peers,
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
@@ -1367,6 +1371,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(
@@ -1471,6 +1476,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             seed: 42,
             peers: hub_peers,
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
@@ -1561,6 +1567,7 @@ fn http_server_auto_shutdown_grace_and_reload_cancel() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: true,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1631,6 +1638,7 @@ fn http_server_econ_cascade_cache_and_savings_endpoint() {
             seed: 42,
             peers: PeerHub::empty(),
             vault_dir: None,
+            distill_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();

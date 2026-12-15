@@ -39,7 +39,7 @@ fn print_usage() {
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
   minibrain-rs chat --model <path> [--peers <peers.json>] [--system default|compact|TEXT] [--raw] [sampling options]
-  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
+  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--distill <jsonl>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
   minibrain-rs mcp --model <path> [--peers <peers.json>] [--threads T] [--ctx C] [--seed S] [--raw]
   minibrain-rs peers init [--out minibrain.peers.json]
   minibrain-rs peers list --peers <peers.json>
@@ -849,6 +849,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
     let mut peers_path: Option<PathBuf> = None;
     let mut vault_dir: Option<PathBuf> = None;
+    let mut distill_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut threads = std::thread::available_parallelism()
@@ -868,6 +869,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
             "--vault" => vault_dir = Some(PathBuf::from(next_arg(args, &mut i, "--vault")?)),
+            "--distill" => distill_path = Some(PathBuf::from(next_arg(args, &mut i, "--distill")?)),
             "--host" => host = next_arg(args, &mut i, "--host")?,
             "--port" => {
                 let v = next_arg(args, &mut i, "--port")?;
@@ -916,6 +918,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         seed,
         peers,
         vault_dir,
+        distill_path,
         auto_shutdown,
     };
     serve(&model, &tok, &cfg)

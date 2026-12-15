@@ -16,7 +16,10 @@ use crate::cost::{
     classify_complexity, compress_context, estimate_tokens, is_volatile_query, normalize_cache_key,
     peer_cost_tier, CachedReply, PeerCostTier, ResponseCache, SavingsLedger, TaskComplexity,
 };
-use crate::hub::{format_handoff_result_json, HandoffPacket, HandoffResult, PeerHub};
+use crate::distill::{append_distill_record, count_distill_records};
+use crate::hub::{
+    format_handoff_result_json, HandoffPacket, HandoffResult, HandoffStreamEvent, PeerHub,
+};
 use crate::model::LlamaModel;
 use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
 use crate::quant::simd_backend_name;
@@ -36,6 +39,7 @@ pub struct ServeConfig {
     pub seed: u64,
     pub peers: PeerHub,
     pub vault_dir: Option<PathBuf>,
+    pub distill_path: Option<PathBuf>,
     pub auto_shutdown: bool,
 }
 
@@ -329,7 +333,7 @@ struct HttpRequest {
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
 
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0_u8; 4096];
@@ -782,6 +786,7 @@ struct ServerRuntime {
     cfg: ServeConfig,
     cache: ResponseCache,
     ledger: SavingsLedger,
+    distill_count: usize,
     shutdown_deadline: Option<Instant>,
 }
 
@@ -850,6 +855,11 @@ fn handle_handoff(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
     let econ = obj.get("econ").and_then(JsonVal::as_bool).unwrap_or(false);
+    let want_stream = obj
+        .get("stream")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let think_override = obj.get("think").and_then(JsonVal::as_bool);
     let max_tokens = obj
         .get("max_tokens")
         .and_then(JsonVal::as_f64)
@@ -863,7 +873,19 @@ fn handle_handoff(
 
     let raw_in_tok = estimate_tokens(task) + estimate_tokens(&raw_context);
     let volatile = is_volatile_query(task);
-    let cache_key = normalize_cache_key(task, &raw_context);
+    let mut cache_key = normalize_cache_key(task, &raw_context);
+    if think_override == Some(true) {
+        cache_key.push_str("||think");
+    }
+
+    if want_stream {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n"
+        );
+        if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+    }
 
     // Layer 1: Normalized response cache ($0, 0ms) when econ mode is active and no explicit peer forced.
     if econ && requested_peer.is_none() && !volatile {
@@ -877,15 +899,34 @@ fn handle_handoff(
                 fallback_used: false,
                 attempts: Vec::new(),
             };
-            let out = format_handoff_result_json(&hr);
-            write_response(
-                stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                cors,
-                out.as_bytes(),
-            );
+            if want_stream {
+                let status_ev = format!(
+                    "data: {{\"status\":\"{}\"}}\n\n",
+                    json_escape(&format!(
+                        "⚡ [MiniBrain] 이전 동일 질문 캐시({} · $0 · 0ms)에서 즉시 응답합니다.",
+                        hit.original_peer
+                    ))
+                );
+                let delta_ev = format!("data: {{\"delta\":\"{}\"}}\n\n", json_escape(&hr.reply));
+                let done_ev = format!(
+                    "data: {{\"done\":true,\"result\":{}}}\n\ndata: [DONE]\n\n",
+                    format_handoff_result_json(&hr)
+                );
+                let _ = stream.write_all(status_ev.as_bytes());
+                let _ = stream.write_all(delta_ev.as_bytes());
+                let _ = stream.write_all(done_ev.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let out = format_handoff_result_json(&hr);
+                write_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    cors,
+                    out.as_bytes(),
+                );
+            }
             return;
         }
     }
@@ -922,7 +963,29 @@ fn handle_handoff(
     }
 
     let cfg = &rt.cfg;
+    let mut emit_event = |ev: HandoffStreamEvent<'_>| {
+        if !want_stream {
+            return;
+        }
+        match ev {
+            HandoffStreamEvent::Status(msg) if !msg.is_empty() => {
+                let s = format!("data: {{\"status\":\"{}\"}}\n\n", json_escape(msg));
+                let _ = stream.write_all(s.as_bytes());
+                let _ = stream.flush();
+            }
+            HandoffStreamEvent::Delta(chunk) if !chunk.is_empty() => {
+                let s = format!("data: {{\"delta\":\"{}\"}}\n\n", json_escape(chunk));
+                let _ = stream.write_all(s.as_bytes());
+                let _ = stream.flush();
+            }
+            _ => {}
+        }
+    };
+
     let res = if force_local_only {
+        emit_event(HandoffStreamEvent::Status(
+            "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.",
+        ));
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
             content: task.to_string(),
@@ -939,7 +1002,11 @@ fn handle_handoff(
             raw_mode: cfg.default_raw,
             ignore_eos: false,
         };
-        generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| HandoffResult {
+        generate_reply(model, tok, session, &prompt_ids, &gcfg, |piece| {
+            emit_event(HandoffStreamEvent::Delta(piece));
+            Ok(())
+        })
+        .map(|r| HandoffResult {
             reply: r.text,
             handled_by: "local-minibrain".to_string(),
             capability: target_capability.unwrap_or_else(|| "general".to_string()),
@@ -954,26 +1021,36 @@ fn handle_handoff(
             target_capability,
             source_agent: model.cfg.name.clone(),
         };
-        cfg.peers.dispatch_with_fallback(&pkt, |rendered| {
-            let msgs = vec![ChatMessage {
-                role: "user".to_string(),
-                content: rendered.to_string(),
-            }];
-            let prompt_ids =
-                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
-            let gcfg = GenerateConfig {
-                max_tokens,
-                sample: SampleConfig {
-                    temperature,
-                    top_k: 40,
-                    top_p: 0.95,
-                },
-                threads: cfg.threads,
-                raw_mode: cfg.default_raw,
-                ignore_eos: false,
-            };
-            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
-        })
+        cfg.peers.dispatch_with_fallback_streaming(
+            &pkt,
+            think_override,
+            want_stream,
+            emit_event,
+            |rendered, emit| {
+                let msgs = vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: rendered.to_string(),
+                }];
+                let prompt_ids =
+                    encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+                let gcfg = GenerateConfig {
+                    max_tokens,
+                    sample: SampleConfig {
+                        temperature,
+                        top_k: 40,
+                        top_p: 0.95,
+                    },
+                    threads: cfg.threads,
+                    raw_mode: cfg.default_raw,
+                    ignore_eos: false,
+                };
+                generate_reply(model, tok, session, &prompt_ids, &gcfg, |piece| {
+                    emit(HandoffStreamEvent::Delta(piece));
+                    Ok(())
+                })
+                .map(|r| r.text)
+            },
+        )
     };
 
     match res {
@@ -994,6 +1071,14 @@ fn handle_handoff(
             };
             let out_tok = estimate_tokens(&hr.reply);
             rt.ledger.record(tier, raw_in_tok, sent_in_tok, out_tok);
+            if let Some(ref dpath) = rt.cfg.distill_path {
+                if matches!(
+                    append_distill_record(dpath, task, &hr.reply, &hr.handled_by, &hr.capability),
+                    Ok(true)
+                ) {
+                    rt.distill_count += 1;
+                }
+            }
             if econ && !volatile && !hr.reply.trim().is_empty() {
                 rt.cache.insert(
                     cache_key,
@@ -1004,17 +1089,37 @@ fn handle_handoff(
                     },
                 );
             }
-            let out = format_handoff_result_json(&hr);
-            write_response(
-                stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                cors,
-                out.as_bytes(),
-            );
+            if want_stream {
+                let done_ev = format!(
+                    "data: {{\"done\":true,\"result\":{}}}\n\ndata: [DONE]\n\n",
+                    format_handoff_result_json(&hr)
+                );
+                let _ = stream.write_all(done_ev.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let out = format_handoff_result_json(&hr);
+                write_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    cors,
+                    out.as_bytes(),
+                );
+            }
         }
-        Err(e) => write_json_error(stream, 500, "Internal Server Error", cors, &e),
+        Err(e) => {
+            if want_stream {
+                let err_ev = format!(
+                    "data: {{\"error\":\"{}\"}}\n\ndata: [DONE]\n\n",
+                    json_escape(&e)
+                );
+                let _ = stream.write_all(err_ev.as_bytes());
+                let _ = stream.flush();
+            } else {
+                write_json_error(stream, 500, "Internal Server Error", cors, &e);
+            }
+        }
     }
 }
 
@@ -1460,7 +1565,7 @@ fn handle_client(
         ("GET", "/health") => {
             let cfg = &rt.cfg;
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"auto_shutdown\":{}}}",
+                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"distill_enabled\":{},\"distill_count\":{},\"auto_shutdown\":{}}}",
                 json_escape(&model.cfg.name),
                 simd_backend_name(),
                 model.cfg.context_length,
@@ -1469,6 +1574,8 @@ fn handle_client(
                 cfg.default_raw,
                 cfg.peers.peers.iter().filter(|p| p.enabled).count(),
                 cfg.vault_dir.is_some(),
+                cfg.distill_path.is_some(),
+                rt.distill_count,
                 cfg.auto_shutdown,
             );
             write_response(
@@ -1491,14 +1598,38 @@ fn handle_client(
                 body.as_bytes(),
             );
         }
+        ("GET", "/v1/distill") => {
+            let enabled = rt.cfg.distill_path.is_some();
+            let path_str = rt
+                .cfg
+                .distill_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let body = format!(
+                "{{\"enabled\":{},\"count\":{},\"path\":\"{}\"}}",
+                enabled,
+                rt.distill_count,
+                json_escape(&path_str),
+            );
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &cors,
+                body.as_bytes(),
+            );
+        }
         ("GET", "/.well-known/agent.json") => {
             let cfg = &rt.cfg;
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"distill\":\"{}/v1/distill\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
                 json_escape(&model.cfg.name),
                 json_escape(&base),
                 cfg.vault_dir.is_some(),
+                json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
@@ -1597,10 +1728,16 @@ pub fn serve_with_listener(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut session = InferenceSession::new(model, cfg.seed);
+    let initial_distill = cfg
+        .distill_path
+        .as_deref()
+        .map(count_distill_records)
+        .unwrap_or(0);
     let mut rt = ServerRuntime {
         cfg: cfg.clone(),
         cache: ResponseCache::default(),
         ledger: SavingsLedger::default(),
+        distill_count: initial_distill,
         shutdown_deadline: None,
     };
     listener
@@ -1727,6 +1864,10 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .think-box summary:hover{color:var(--fg)}
   .think-box[open] summary{border-bottom:1px solid #26303d;color:var(--accent)}
   .think-body{padding:8px 12px;color:#9da7b3;line-height:1.55;max-height:260px;overflow-y:auto}
+  .handoff-notice{font-size:12px;color:#79c0ff;background:rgba(56,139,253,.1);border:1px solid rgba(56,139,253,.28);border-radius:8px;padding:6px 10px;margin:0 0 9px;line-height:1.45}
+  .proactive-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .proactive-chip{background:#21262d;color:#c9d1d9;border:1px solid var(--border);border-radius:999px;padding:4px 10px;font-size:11.5px;cursor:pointer;transition:border-color .15s,color .15s}
+  .proactive-chip:hover{border-color:var(--accent);color:var(--accent)}
   .meta{font-size:11px;color:var(--muted);margin-top:8px;padding-top:6px;border-top:1px solid rgba(48,54,61,.55)}
   .composer{position:relative;max-width:860px;width:100%;margin:0 auto;background:var(--panel);border-top:1px solid var(--border)}
   #acMenu{display:none;position:absolute;left:16px;right:16px;bottom:100%;margin-bottom:6px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:220px;overflow-y:auto;z-index:20}
@@ -1751,10 +1892,12 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
     <span id="savingsBadge" class="pill pill-ok" title="캐시·로컬 우선 캐스케이드로 절감된 누적 비용">💰 절감 대기</span>
+    <span id="distillBadge" class="pill" style="display:none" title="외부/상위 에이전트 답변이 자동 수집되는 내 모델 성장 데이터 (bash scripts/grow_my_models.sh 로 학습)">📚 학습 0건</span>
   </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
     <label title="비용 절감 캐스케이드: 반복=캐시($0), 일반=로컬/Ollama($0), 고난도만 @claude/@codex 호출"><input id="econMode" type="checkbox" checked> Econ(100×)</label>
+    <label title="끄면 로컬(Qwen3/MLX) 고속 응답(3~6× 빠름), 켜면 깊은 <think> 사고 과정 활성화"><input id="thinkMode" type="checkbox"> 🧠 Think</label>
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="2048" value="256"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
@@ -1782,9 +1925,9 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <script>
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),quitBtn=document.getElementById('quitBtn');
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),quitBtn=document.getElementById('quitBtn');
 const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
-const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
+const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),thinkEl=document.getElementById('thinkMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
 let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
@@ -1798,6 +1941,13 @@ function refreshSavings(){
     const mult=s.savings_multiplier>=999?'∞':`${s.savings_multiplier}×`;
     savingsBadge.textContent=`💰 ${s.savings_pct}% 절감 (${mult})`;
     savingsBadge.title=`총 ${s.total_requests}회 · 캐시 ${s.cache_hits} · 로컬무료 ${s.local_free_hits} · 유료 ${s.frontier_calls} · 압축절감 ${s.tokens_saved_compression} tok`;
+  }).catch(()=>{});
+  fetch('/v1/distill').then(r=>r.json()).then(d=>{
+    if(d&&d.enabled){
+      distillBadge.style.display='';
+      distillBadge.textContent=`📚 학습 ${d.count||0}건`;
+      distillBadge.title=`외부 에이전트 답변 자동 수집 중 (${d.path}) — bash scripts/grow_my_models.sh 로 내 모델 성장`;
+    }
   }).catch(()=>{});
 }
 
@@ -2030,11 +2180,54 @@ function renderRichHtml(raw,allowThink){
   }
   return html||`<p>${escHtml(raw)}</p>`;
 }
-function setBotContent(el,text,metaText){
+function runProactivePrompt(promptText){
+  if(send.disabled)return;
+  inp.value=promptText;
+  document.getElementById('f').requestSubmit();
+}
+function buildProactiveActions(task,handledBy,cap){
+  const actions=[];
+  const q=String(task||'').trim();
+  if(!q)return actions;
+  const hb=String(handledBy||'').toLowerCase();
+  const enabled=(peersData||[]).filter(p=>p.enabled).map(p=>p.name);
+  const has=n=>enabled.includes(n);
+  const shortQ=q.length>90?q.slice(0,90)+'...':q;
+  const isLocal=hb.includes('ollama')||hb.includes('mlx')||hb.includes('local')||hb.startsWith('cache(');
+  if(isLocal&&has('claude')&&!hb.includes('claude')){
+    actions.push({label:'🤝 @claude에게 심층 검증 맡기기',prompt:`@claude 다음 질문에 대한 이전 답변을 더 깊이 검증하고 보완해줘: ${shortQ}`});
+  }
+  if(has('ollama-reason')&&!hb.includes('ollama-reason')){
+    actions.push({label:'🧠 @ollama-reason 오프라인 추론',prompt:`@ollama-reason ${shortQ}`});
+  }
+  if(vaultEnabled&&!q.startsWith('/vault')){
+    const kw=q.split(/\s+/).slice(0,3).join(' ');
+    actions.push({label:'🔎 /vault 내 노트와 교차 확인',prompt:`/vault ${kw} | 내 노트와 연결해서 핵심을 정리해줘`});
+  }
+  if(enabled.length>=2&&cap!=='team'){
+    actions.push({label:'👥 @team 병렬 협업으로 확장',prompt:`@team ${shortQ}`});
+  }
+  return actions.slice(0,3);
+}
+function setBotContent(el,text,metaText,noticeText,actions){
   el.innerHTML='';
+  if(noticeText){
+    const n=document.createElement('div');n.className='handoff-notice';n.textContent=noticeText;
+    el.appendChild(n);
+  }
   const body=document.createElement('div');body.className='msg-body';
   body.innerHTML=renderRichHtml(text);
   el.appendChild(body);
+  if(actions&&actions.length){
+    const bar=document.createElement('div');bar.className='proactive-bar';
+    actions.forEach(a=>{
+      const btn=document.createElement('button');btn.type='button';btn.className='proactive-chip';
+      btn.textContent=a.label;
+      btn.onclick=()=>runProactivePrompt(a.prompt);
+      bar.appendChild(btn);
+    });
+    el.appendChild(bar);
+  }
   if(metaText){
     const m=document.createElement('div');m.className='meta';m.textContent=metaText;
     el.appendChild(m);
@@ -2266,16 +2459,59 @@ document.getElementById('f').onsubmit=async e=>{
         task=sp>1?text.slice(sp+1).trim():text;
       }
       stopWait=startWaiting(botEl,target==='auto'?'에이전트 자동 연결 중':`@${target} 응답 대기 중`);
-      const body={task,context:ctxSummary,econ:econEl.checked,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10)};
+      const body={task,context:ctxSummary,econ:econEl.checked,stream:true,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10)};
+      if(thinkEl.checked)body.think=true;
       if(target&&target.toLowerCase()!=='auto')body.peer=target;
       const res=await fetch('/v1/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const j=await res.json();
+      let j={},noticeText='',liveNoticeEl=null,liveTextEl=null;
+      const ensureLiveNodes=()=>{
+        if(!liveTextEl){
+          botEl.innerHTML='';
+          liveNoticeEl=document.createElement('div');liveNoticeEl.className='handoff-notice';liveNoticeEl.style.display='none';
+          liveTextEl=document.createElement('div');liveTextEl.style.whiteSpace='pre-wrap';
+          botEl.appendChild(liveNoticeEl);botEl.appendChild(liveTextEl);
+        }
+      };
+      const ctype=(res.headers.get('content-type')||'').toLowerCase();
+      if(ctype.includes('text/event-stream')&&res.body){
+        const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
+        while(true){
+          const {value,done}=await reader.read();if(done)break;
+          buf+=dec.decode(value,{stream:true});
+          let idx;
+          while((idx=buf.indexOf('\n\n'))>=0){
+            const line=buf.slice(0,idx).trim();buf=buf.slice(idx+2);
+            if(!line.startsWith('data: '))continue;
+            const data=line.slice(6);if(data==='[DONE]')continue;
+            const ev=JSON.parse(data);
+            if(ev.status){
+              stopWait();noticeText=ev.status;
+              ensureLiveNodes();
+              liveNoticeEl.style.display='block';
+              liveNoticeEl.textContent=noticeText;
+              log.scrollTop=log.scrollHeight;
+            }else if(ev.delta){
+              stopWait();full+=ev.delta;
+              ensureLiveNodes();
+              liveTextEl.textContent=full;
+              log.scrollTop=log.scrollHeight;
+            }else if(ev.done&&ev.result){
+              j=ev.result;
+            }else if(ev.error){
+              j={error:{message:ev.error}};
+            }
+          }
+        }
+      }else{
+        j=await res.json();
+      }
       stopWait();
-      full=j.reply||(j.error&&j.error.message)||'';
+      full=j.reply||full||(j.error&&j.error.message)||'';
       history.push({role:'assistant',content:full});
       const fails=(j.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`);
       metaText=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`+(fails.length?` (${fails.join(' | ')})`:'')+(vaultNote?` · ${vaultNote}`:'');
-      setBotContent(botEl,full,metaText);
+      const actions=buildProactiveActions(task,j.handled_by||'local',j.capability||'general');
+      setBotContent(botEl,full,metaText,noticeText,actions);
       persistTurn(rawText,localMsg,full,metaText);
       refreshSavings();
       send.disabled=false;inp.focus();return;
