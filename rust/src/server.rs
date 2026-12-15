@@ -1956,24 +1956,32 @@ function renderRichHtml(raw,allowThink){
   let s=String(raw||'').replace(/\r\n/g,'\n');
   // 1. Protect fenced code blocks first
   s=s.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g,(_,lang,code)=>stash(`<pre><code>${escHtml(code.replace(/\n$/,''))}</code></pre>`));
-  // 2. Collapsible <think>...</think> reasoning blocks (Qwen3 / DeepSeek-R1)
+  // 2. Collapsible <think>...</think> reasoning blocks (Qwen3 / DeepSeek-R1 / MLX)
   if(allowThink){
+    const hasVisible=s.replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/<think>[\s\S]+$/i,'').replace(/<\/?answer>/gi,'').trim().length>0;
     const mkThink=inner=>{
       const t=String(inner||'').trim();
       if(!t)return '';
-      return '\n'+stash(`<details class="think-box"><summary>💭 사고 과정 보기</summary><div class="think-body">${renderRichHtml(t,false)}</div></details>`)+'\n';
+      const openAttr=hasVisible?'':' open';
+      const label=hasVisible?'💭 사고 과정 보기':'💭 사고 과정 (최종 답변 전 토큰 상한 도달)';
+      return '\n'+stash(`<details class="think-box"${openAttr}><summary>${label}</summary><div class="think-body">${renderRichHtml(t,false)}</div></details>`)+'\n';
     };
     s=s.replace(/<think>([\s\S]*?)<\/think>/gi,(_,inner)=>mkThink(inner));
     s=s.replace(/<think>([\s\S]+)$/i,(_,inner)=>mkThink(inner));
+    s=s.replace(/<\/?answer>/gi,'');
   }
   // 3. Protect inline code
   s=s.replace(/`([^`\n]+)`/g,(_,code)=>stash(`<code>${escHtml(code)}</code>`));
   // 4. Protect display math: $$...$$ and \[...\]
   s=s.replace(/\$\$([\s\S]+?)\$\$/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
   s=s.replace(/\\\[([\s\S]+?)\\\]/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
-  // 5. Protect inline math: \(...\) and $...$ (avoiding currency prices like "$10에서 $20")
+  // 5. Protect inline math: \(...\) and $...$ (supports spaced "$ \zeta(s) $" while preserving currency like "$10에서 $20")
   s=s.replace(/\\\((.+?)\\\)/g,(_,tex)=>stash(renderMathHtml(tex,false)));
-  s=s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g,(m,pre,tex)=>{
+  s=s.replace(/(^|[^\\$])\$([^$\n]+?)\$/g,(m,pre,rawTex)=>{
+    const tex=rawTex.trim();
+    if(!tex)return m;
+    const hasMath=/[\\^_=<>]/.test(tex);
+    if((/^\s/.test(rawTex)||/\s$/.test(rawTex))&&!hasMath)return m;
     if(/[가-힣]/.test(tex)&&!tex.includes('\\'))return m;
     if(/^\d[\d,.\s]*$/.test(tex))return m;
     return pre+stash(renderMathHtml(tex,false));
@@ -2009,7 +2017,8 @@ function renderRichHtml(raw,allowThink){
       html+='</ul>';continue;
     }
     if(/^\s*\d+\.\s+/.test(ln)){
-      html+='<ol>';
+      const startNum=parseInt(ln.trim(),10);
+      html+=startNum>1?`<ol start="${startNum}">`:'<ol>';
       while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i])){html+=`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/,''),slots)}</li>`;i++;}
       html+='</ol>';continue;
     }

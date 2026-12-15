@@ -353,6 +353,13 @@ impl FileLock {
                     thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(20);
                 }
+                #[cfg(windows)]
+                Err(e) if e.kind() == ErrorKind::PermissionDenied && start.elapsed() < timeout => {
+                    // On Windows, `create_new` on a concurrently unlinked lock file transiently
+                    // returns ERROR_ACCESS_DENIED (os error 5 / STATUS_DELETE_PENDING).
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(20);
+                }
                 Err(e) => return Err(format!("cannot create board lock {}: {e}", path.display())),
             }
         }
