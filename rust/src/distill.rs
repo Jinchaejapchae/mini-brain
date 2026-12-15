@@ -44,10 +44,33 @@ pub fn contains_secret(text: &str) -> bool {
             return true;
         }
     }
+    // Check `Authorization: Bearer <token>` style headers (>= 16 token chars).
+    for (idx, _) in lower.match_indices("bearer ") {
+        let run = text[idx + 7..]
+            .trim_start()
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/')
+            })
+            .count();
+        if run >= 16 {
+            return true;
+        }
+    }
     // Check `api_key=`, `secret=`, `password=`, `token=` followed by >= 12 non-space chars.
-    for key in ["api_key", "secret", "password", "token"] {
+    // A `_`/`-` suffix on the name is allowed (`secret_access_key=`, `token_v2:`), but a
+    // letter is not, so prose such as `tokenizer: ...` is not flagged.
+    for key in [
+        "api_key", "api-key", "apikey", "secret", "password", "token",
+    ] {
         for (idx, _) in lower.match_indices(key) {
-            let after = text[idx + key.len()..].trim_start();
+            let mut after = &text[idx + key.len()..];
+            if after.starts_with(['_', '-']) {
+                after = after.trim_start_matches(|c: char| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+                });
+            }
+            let after = after.trim_start();
             let Some(val_part) = after.strip_prefix('=').or_else(|| after.strip_prefix(':')) else {
                 continue;
             };
@@ -152,6 +175,14 @@ mod tests {
         assert!(contains_secret(&fake_pw));
         let fake_gh = ["gh", "p_abcdefghijklmnopqrstuvwxyz"].concat();
         assert!(contains_secret(&fake_gh));
+        let fake_bearer = ["Authorization: Bear", "er eyJhbGciOiJIUzI1NiJ9.abcdefgh"].concat();
+        assert!(contains_secret(&fake_bearer));
+        let fake_aws = ["aws_secret", "_access_key = wJalrXUtnFEMI0K7MDENG"].concat();
+        assert!(contains_secret(&fake_aws));
+        let fake_hdr = ["x-api", "-key: abcdef0123456789"].concat();
+        assert!(contains_secret(&fake_hdr));
+        assert!(!contains_secret("tokenizer: sentencepiece_unigram_model"));
+        assert!(!contains_secret("a bearer of good news arrives"));
     }
 
     #[test]
