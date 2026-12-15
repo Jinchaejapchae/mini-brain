@@ -837,6 +837,8 @@ fn http_server_endpoints_and_sse_streaming() {
     assert!(ui.contains("id=\"acMenu\""), "{ui}");
     assert!(ui.contains("id=\"sidebar\""), "{ui}");
     assert!(ui.contains("id=\"peersPanel\""), "{ui}");
+    assert!(ui.contains("katex.min.js"), "{ui}");
+    assert!(ui.contains("renderRichHtml"), "{ui}");
     assert!(
         ui.contains("id=\"autoRoute\" type=\"checkbox\" checked"),
         "{ui}"
