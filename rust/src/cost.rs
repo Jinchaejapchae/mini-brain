@@ -43,6 +43,7 @@ pub fn peer_cost_tier(peer: &PeerConfig) -> PeerCostTier {
     if lower == "local-minibrain"
         || lower == "ollama"
         || lower.starts_with("ollama")
+        || lower.contains("mlx")
         || lower.contains("local")
         || lower.contains("lmstudio")
         || lower.contains("llama")

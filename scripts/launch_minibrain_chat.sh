@@ -45,7 +45,10 @@ fi
 
 if [[ -z "${MODEL}" ]]; then
   for preferred in \
+    "${REPO_DIR}/runs/mid_ko_chat_q8.gguf" \
     "${REPO_DIR}/runs/mid_ko_chat_q4.gguf" \
+    "${REPO_DIR}/runs/mid_ko/minibrain-mid-ko-q8_0.gguf" \
+    "${REPO_DIR}/runs/mid_ko/minibrain-mid-ko-q4_0.gguf" \
     "${REPO_DIR}/runs/low_ko_chat_q4.gguf" \
     "${REPO_DIR}/runs/low_ko_sft_q4.gguf"; do
     if [[ -f "${preferred}" ]]; then
