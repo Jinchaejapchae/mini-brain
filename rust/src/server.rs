@@ -1659,6 +1659,8 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MiniBrain Rust Local Chat</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(window.rerenderAllMath)window.rerenderAllMath()"></script>
 <style>
   :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--user:#1f3a5f;--bot:#1b222c;--ok:#3fb950}
   *{box-sizing:border-box}
@@ -1693,10 +1695,34 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .sess-del:hover{color:#f85149;background:rgba(248,81,73,.12)}
   .main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
   #log{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:12px;max-width:860px;width:100%;margin:0 auto}
-  .msg{padding:11px 14px;border-radius:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-width:85%}
-  .user{align-self:flex-end;background:var(--user);border:1px solid #2f5c94}
+  .msg{padding:12px 15px;border-radius:12px;line-height:1.62;word-break:break-word;max-width:88%}
+  .user{align-self:flex-end;background:var(--user);border:1px solid #2f5c94;white-space:pre-wrap}
   .assistant{align-self:flex-start;background:var(--bot);border:1px solid var(--border)}
-  .meta{font-size:11px;color:var(--muted);margin-top:6px}
+  .msg-body p{margin:0 0 8px}
+  .msg-body p:last-child{margin-bottom:0}
+  .msg-body h1,.msg-body h2,.msg-body h3,.msg-body h4{margin:12px 0 6px;font-weight:700;line-height:1.35;color:#f0f6fc}
+  .msg-body h1:first-child,.msg-body h2:first-child,.msg-body h3:first-child{margin-top:0}
+  .msg-body h1{font-size:1.22em}.msg-body h2{font-size:1.12em}.msg-body h3{font-size:1.04em}
+  .msg-body ul,.msg-body ol{margin:4px 0 8px;padding-left:22px}
+  .msg-body li{margin:3px 0}
+  .msg-body blockquote{margin:6px 0;padding:5px 12px;border-left:3px solid var(--accent);color:#c9d1d9;background:rgba(88,166,255,.07);border-radius:0 6px 6px 0}
+  .msg-body pre{margin:8px 0;padding:10px 12px;background:#0d1117;border:1px solid var(--border);border-radius:8px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5;white-space:pre}
+  .msg-body code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;background:#21262d;padding:1px 5px;border-radius:4px}
+  .msg-body pre code{background:none;padding:0;font-size:inherit}
+  .msg-body table{border-collapse:collapse;margin:8px 0;font-size:13px;max-width:100%;overflow-x:auto;display:block}
+  .msg-body th,.msg-body td{border:1px solid var(--border);padding:6px 10px;text-align:left}
+  .msg-body th{background:#21262d;font-weight:700}
+  .msg-body hr{border:none;border-top:1px solid var(--border);margin:10px 0}
+  .math-block{display:block;overflow-x:auto;text-align:center;margin:10px 0;padding:10px 14px;background:rgba(13,17,23,.65);border:1px solid #26303d;border-radius:8px;font-size:1.08em}
+  .math-inline{font-family:"STIX Two Math","Cambria Math","Times New Roman",serif;font-size:1.05em;padding:0 1px}
+  .math-fb{font-family:"STIX Two Math","Cambria Math","Times New Roman",serif}
+  .m-rm{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-style:normal}
+  .m-frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px;line-height:1.15;font-size:.92em}
+  .m-num{border-bottom:1px solid currentColor;padding:0 3px 1px}
+  .m-den{padding:1px 3px 0}
+  .m-sqrt{border-top:1px solid currentColor;padding:0 2px}
+  .katex-display{margin:0!important}
+  .meta{font-size:11px;color:var(--muted);margin-top:8px;padding-top:6px;border-top:1px solid rgba(48,54,61,.55)}
   .composer{position:relative;max-width:860px;width:100%;margin:0 auto;background:var(--panel);border-top:1px solid var(--border)}
   #acMenu{display:none;position:absolute;left:16px;right:16px;bottom:100%;margin-bottom:6px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:220px;overflow-y:auto;z-index:20}
   .ac-item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 12px;cursor:pointer;font-size:13px;border-bottom:1px solid #21262d}
@@ -1815,11 +1841,191 @@ function renderSessionList(){
     sessionList.appendChild(row);
   });
 }
-function addMsg(role,text,metaText){
-  const el=document.createElement('div');el.className='msg '+role;el.textContent=text;
+function escHtml(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+const TEX_SYM={
+  alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',vartheta:'ϑ',
+  iota:'ι',kappa:'κ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',pi:'π',rho:'ρ',sigma:'σ',tau:'τ',upsilon:'υ',
+  phi:'φ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω',
+  Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
+  infty:'∞',sum:'∑',prod:'∏',int:'∫',oint:'∮',partial:'∂',nabla:'∇',
+  pm:'±',mp:'∓',times:'×',cdot:'·',div:'÷',neq:'≠',ne:'≠',le:'≤',leq:'≤',ge:'≥',geq:'≥',
+  approx:'≈',equiv:'≡',sim:'∼',simeq:'≃',propto:'∝',
+  to:'→',rightarrow:'→',leftarrow:'←',Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',iff:'⇔',mapsto:'↦',
+  in:'∈',notin:'∉',subset:'⊂',subseteq:'⊆',supset:'⊃',cup:'∪',cap:'∩',emptyset:'∅',
+  forall:'∀',exists:'∃',neg:'¬',land:'∧',lor:'∨',
+  Re:'Re',Im:'Im',ell:'ℓ',hbar:'ℏ',aleph:'ℵ',dots:'…',ldots:'…',cdots:'⋯',vdots:'⋮',
+  langle:'⟨',rangle:'⟩',lfloor:'⌊',rfloor:'⌋',lceil:'⌈',rceil:'⌉'
+};
+const BB_MAP={C:'ℂ',R:'ℝ',Z:'ℤ',N:'ℕ',Q:'ℚ',P:'ℙ',H:'ℍ',F:'𝔽'};
+function takeTexArg(s,pos){
+  let i=pos;while(i<s.length&&s[i]===' ')i++;
+  if(i>=s.length)return['',i];
+  if(s[i]==='{'){
+    let d=1,j=i+1;
+    while(j<s.length&&d>0){if(s[j]==='\\'){j+=2;continue;}if(s[j]==='{')d++;else if(s[j]==='}')d--;j++;}
+    return[s.slice(i+1,j-1),j];
+  }
+  if(s[i]==='\\'){
+    let j=i+1;while(j<s.length&&/[A-Za-z]/.test(s[j]))j++;
+    return[s.slice(i,j),j];
+  }
+  return[s[i],i+1];
+}
+function latexFallbackHtml(tex){
+  let out='',i=0,s=String(tex||'').trim();
+  while(i<s.length){
+    const ch=s[i];
+    if(ch==='\\'){
+      if(s[i+1]==='\\'){out+='<br>';i+=2;continue;}
+      if(',;:! '.includes(s[i+1]||'')){out+=s[i+1]==='!'?'':'&thinsp;';i+=2;continue;}
+      if('{}[]()|%$_&#'.includes(s[i+1]||'')){out+=escHtml(s[i+1]);i+=2;continue;}
+      let j=i+1;while(j<s.length&&/[A-Za-z]/.test(s[j]))j++;
+      const cmd=s.slice(i+1,j);i=j;
+      if(cmd==='frac'||cmd==='dfrac'||cmd==='tfrac'){
+        const [a,n1]=takeTexArg(s,i);const [b,n2]=takeTexArg(s,n1);i=n2;
+        out+=`<span class="m-frac"><span class="m-num">${latexFallbackHtml(a)}</span><span class="m-den">${latexFallbackHtml(b)}</span></span>`;
+      }else if(cmd==='sqrt'){
+        const [a,n1]=takeTexArg(s,i);i=n1;
+        out+=`√<span class="m-sqrt">${latexFallbackHtml(a)}</span>`;
+      }else if(cmd==='text'||cmd==='mathrm'||cmd==='operatorname'||cmd==='textbf'||cmd==='mathbf'){
+        const [a,n1]=takeTexArg(s,i);i=n1;
+        out+=`<span class="m-rm">${escHtml(a)}</span>`;
+      }else if(cmd==='mathbb'){
+        const [a,n1]=takeTexArg(s,i);i=n1;
+        out+=escHtml(a.split('').map(c=>BB_MAP[c]||c).join(''));
+      }else if(cmd==='left'||cmd==='right'||cmd==='displaystyle'||cmd==='limits'||cmd==='nolimits'){
+        continue;
+      }else if(cmd==='quad'||cmd==='qquad'){
+        out+='&emsp;';
+      }else if(TEX_SYM[cmd]){
+        out+=TEX_SYM[cmd];
+      }else{
+        out+=escHtml(cmd);
+      }
+    }else if(ch==='^'||ch==='_'){
+      const tag=ch==='^'?'sup':'sub';
+      const [a,n1]=takeTexArg(s,i+1);i=n1;
+      out+=`<${tag}>${latexFallbackHtml(a)}</${tag}>`;
+    }else if(ch==='{'||ch==='}'){
+      i++;
+    }else{
+      out+=escHtml(ch);i++;
+    }
+  }
+  return out;
+}
+function renderMathHtml(tex,displayMode){
+  const clean=String(tex||'').trim();
+  const attr=`data-tex="${escHtml(clean)}" data-display="${displayMode?1:0}"`;
+  if(window.katex&&typeof window.katex.renderToString==='function'){
+    try{
+      const rendered=window.katex.renderToString(clean,{displayMode,throwOnError:false});
+      return displayMode?`<div class="math-block" ${attr}>${rendered}</div>`:`<span class="math-inline" ${attr}>${rendered}</span>`;
+    }catch(_){}
+  }
+  const fb=`<span class="math-fb">${latexFallbackHtml(clean)}</span>`;
+  return displayMode?`<div class="math-block" ${attr}>${fb}</div>`:`<span class="math-inline" ${attr}>${fb}</span>`;
+}
+window.rerenderAllMath=function(){
+  if(!window.katex||typeof window.katex.renderToString!=='function')return;
+  document.querySelectorAll('[data-tex]').forEach(el=>{
+    const tex=el.getAttribute('data-tex')||'';
+    const disp=el.getAttribute('data-display')==='1';
+    try{el.innerHTML=window.katex.renderToString(tex,{displayMode:disp,throwOnError:false});}catch(_){}
+  });
+};
+function renderInlineMd(s,slots){
+  let t=escHtml(s);
+  t=t.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
+  t=t.replace(/~~(.+?)~~/g,'<del>$1</del>');
+  t=t.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g,'$1<em>$2</em>');
+  t=t.replace(/\x00MB(\d+)\x00/g,(_,idx)=>slots[Number(idx)]||'');
+  return t;
+}
+function renderRichHtml(raw){
+  const slots=[];
+  const stash=html=>{const idx=slots.length;slots.push(html);return `\x00MB${idx}\x00`;};
+  let s=String(raw||'').replace(/\r\n/g,'\n');
+  // 1. Protect fenced code blocks first
+  s=s.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g,(_,lang,code)=>stash(`<pre><code>${escHtml(code.replace(/\n$/,''))}</code></pre>`));
+  // 2. Protect inline code
+  s=s.replace(/`([^`\n]+)`/g,(_,code)=>stash(`<code>${escHtml(code)}</code>`));
+  // 3. Protect display math: $$...$$ and \[...\]
+  s=s.replace(/\$\$([\s\S]+?)\$\$/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
+  s=s.replace(/\\\[([\s\S]+?)\\\]/g,(_,tex)=>'\n'+stash(renderMathHtml(tex,true))+'\n');
+  // 4. Protect inline math: \(...\) and $...$ (avoiding currency prices like "$10에서 $20")
+  s=s.replace(/\\\((.+?)\\\)/g,(_,tex)=>stash(renderMathHtml(tex,false)));
+  s=s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$/g,(m,pre,tex)=>{
+    if(/[가-힣]/.test(tex)&&!tex.includes('\\'))return m;
+    if(/^\d[\d,.\s]*$/.test(tex))return m;
+    return pre+stash(renderMathHtml(tex,false));
+  });
+  // 5. Block-level Markdown rendering
+  const lines=s.split('\n');
+  let html='',i=0;
+  const isSlotBlock=ln=>/^\s*\x00MB(\d+)\x00\s*$/.test(ln)&&(slots[Number(ln.trim().slice(3,-1))]||'').match(/^<(pre|div)\b/);
+  while(i<lines.length){
+    const ln=lines[i];
+    if(!ln.trim()){i++;continue;}
+    if(isSlotBlock(ln)){html+=slots[Number(ln.trim().slice(3,-1))];i++;continue;}
+    const hm=ln.match(/^(#{1,4})\s+(.+)$/);
+    if(hm){const lv=hm[1].length;html+=`<h${lv}>${renderInlineMd(hm[2],slots)}</h${lv}>`;i++;continue;}
+    if(/^\s*([-*_])\1{2,}\s*$/.test(ln)){html+='<hr>';i++;continue;}
+    if(ln.trim().startsWith('>')){
+      const bq=[];
+      while(i<lines.length&&lines[i].trim().startsWith('>')){bq.push(lines[i].replace(/^\s*>\s?/,''));i++;}
+      html+=`<blockquote>${bq.map(x=>renderInlineMd(x,slots)).join('<br>')}</blockquote>`;
+      continue;
+    }
+    if(ln.includes('|')&&i+1<lines.length&&/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i+1])){
+      const splitRow=r=>r.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim());
+      const head=splitRow(ln);i+=2;
+      const bodyRows=[];
+      while(i<lines.length&&lines[i].includes('|')&&lines[i].trim()){bodyRows.push(splitRow(lines[i]));i++;}
+      html+='<table><thead><tr>'+head.map(c=>`<th>${renderInlineMd(c,slots)}</th>`).join('')+'</tr></thead><tbody>'+bodyRows.map(r=>'<tr>'+r.map(c=>`<td>${renderInlineMd(c,slots)}</td>`).join('')+'</tr>').join('')+'</tbody></table>';
+      continue;
+    }
+    if(/^\s*[-*•]\s+/.test(ln)){
+      html+='<ul>';
+      while(i<lines.length&&/^\s*[-*•]\s+/.test(lines[i])){html+=`<li>${renderInlineMd(lines[i].replace(/^\s*[-*•]\s+/,''),slots)}</li>`;i++;}
+      html+='</ul>';continue;
+    }
+    if(/^\s*\d+\.\s+/.test(ln)){
+      html+='<ol>';
+      while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i])){html+=`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/,''),slots)}</li>`;i++;}
+      html+='</ol>';continue;
+    }
+    const para=[];
+    while(i<lines.length&&lines[i].trim()&&!isSlotBlock(lines[i])&&!/^(#{1,4})\s+/.test(lines[i])&&!/^\s*([-*•]|\d+\.)\s+/.test(lines[i])&&!lines[i].trim().startsWith('>')&&!/^\s*([-*_])\1{2,}\s*$/.test(lines[i])){
+      para.push(lines[i]);i++;
+    }
+    html+=`<p>${para.map(x=>renderInlineMd(x,slots)).join('<br>')}</p>`;
+  }
+  return html||`<p>${escHtml(raw)}</p>`;
+}
+function setBotContent(el,text,metaText){
+  el.innerHTML='';
+  const body=document.createElement('div');body.className='msg-body';
+  body.innerHTML=renderRichHtml(text);
+  el.appendChild(body);
   if(metaText){
     const m=document.createElement('div');m.className='meta';m.textContent=metaText;
     el.appendChild(m);
+  }
+  log.scrollTop=log.scrollHeight;
+}
+function addMsg(role,text,metaText){
+  const el=document.createElement('div');el.className='msg '+role;
+  if(role==='assistant'&&text){
+    setBotContent(el,text,metaText);
+  }else{
+    el.textContent=text;
+    if(metaText){
+      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
+      el.appendChild(m);
+    }
   }
   log.appendChild(el);log.scrollTop=log.scrollHeight;return el;
 }
@@ -2014,18 +2220,16 @@ document.getElementById('f').onsubmit=async e=>{
     if(text.startsWith('@team ')||text.startsWith('/plan ')){
       stopWait=startWaiting(botEl,'병렬 팀 협업 중');
       const task=text.slice(6).trim();
-      const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
+      const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10)};
       const res=await fetch('/v1/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await res.json();
       stopWait();
       full=j.final_reply||(j.error&&j.error.message)||'';
-      botEl.textContent=full;
       history.push({role:'assistant',content:full});
       const who=(j.outcomes||[]).map(o=>`${o.handled_by}(${o.capability})`).join(' + ');
       const fails=(j.outcomes||[]).flatMap(o=>(o.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`));
       metaText=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'')+(vaultNote?` · ${vaultNote}`:'');
-      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
-      botEl.appendChild(m);
+      setBotContent(botEl,full,metaText);
       persistTurn(rawText,localMsg,full,metaText);
       send.disabled=false;inp.focus();return;
     }
@@ -2037,18 +2241,16 @@ document.getElementById('f').onsubmit=async e=>{
         task=sp>1?text.slice(sp+1).trim():text;
       }
       stopWait=startWaiting(botEl,target==='auto'?'에이전트 자동 연결 중':`@${target} 응답 대기 중`);
-      const body={task,context:ctxSummary,econ:econEl.checked,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10)};
+      const body={task,context:ctxSummary,econ:econEl.checked,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10)};
       if(target&&target.toLowerCase()!=='auto')body.peer=target;
       const res=await fetch('/v1/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await res.json();
       stopWait();
       full=j.reply||(j.error&&j.error.message)||'';
-      botEl.textContent=full;
       history.push({role:'assistant',content:full});
       const fails=(j.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`);
       metaText=`handled by ${j.handled_by||'local'} · cap=${j.capability||'general'}${j.fallback_used?' · failover':''}`+(fails.length?` (${fails.join(' | ')})`:'')+(vaultNote?` · ${vaultNote}`:'');
-      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
-      botEl.appendChild(m);
+      setBotContent(botEl,full,metaText);
       persistTurn(rawText,localMsg,full,metaText);
       refreshSavings();
       send.disabled=false;inp.focus();return;
@@ -2057,7 +2259,7 @@ document.getElementById('f').onsubmit=async e=>{
     const localHistory=vaultNote?[{role:'system',content:ctxSummary},...history]:history;
     const res=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({messages:localHistory,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'96',10),raw:rawEl.checked,stream:true})
+      body:JSON.stringify({messages:localHistory,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10),raw:rawEl.checked,stream:true})
     });
     const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
     while(true){
@@ -2075,13 +2277,11 @@ document.getElementById('f').onsubmit=async e=>{
       }
     }
     stopWait();
-    if(!full)botEl.textContent='(빈 응답)';
     history.push({role:'assistant',content:full});
     if(stats){
       metaText=`${stats.generated_tokens} tok · ${stats.tok_per_sec} tok/s · prefill ${stats.prefill_ms}ms (cached ${stats.cached_prefix_tokens}) · ${stats.simd}`+(vaultNote?` · ${vaultNote}`:'');
-      const m=document.createElement('div');m.className='meta';m.textContent=metaText;
-      botEl.appendChild(m);
     }
+    setBotContent(botEl,full||'(빈 응답)',metaText);
     persistTurn(rawText,localMsg,full,metaText);
     refreshSavings();
   }catch(err){stopWait();botEl.textContent='Error: '+err;}
