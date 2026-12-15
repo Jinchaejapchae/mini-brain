@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# CWD-independent Self-Growing Model Trainer:
+# Feeds collected teacher-agent replies (`data/distill/collected.jsonl`) + optional vault notes
+# into your own local models:
+#   --target mlx  : fine-tune @my-mlx (Apple Silicon MLX LoRA)
+#   --target mid  : fine-tune 100% self-trained MiniBrain 26M (`runs/mid_ko_chat.pt`) + GGUF export
+#   --target both : grow BOTH models in one command
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+TARGET="both"
+DISTILL_FILE="$REPO_ROOT/data/distill/collected.jsonl"
+VAULT_DIR=""
+OUT_DATA_DIR="$REPO_ROOT/data/distill_sft"
+MID_CKPT="$REPO_ROOT/runs/mid_ko_chat.pt"
+MID_GGUF="$REPO_ROOT/runs/mid_ko_chat_q8.gguf"
+MID_STEPS=40
+MLX_ITERS=120
+DRY_RUN=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target) TARGET="${2:-}"; shift 2 ;;
+    --distill) DISTILL_FILE="${2:-}"; shift 2 ;;
+    --vault) VAULT_DIR="${2:-}"; shift 2 ;;
+    --out-data) OUT_DATA_DIR="${2:-}"; shift 2 ;;
+    --mid-ckpt) MID_CKPT="${2:-}"; shift 2 ;;
+    --mid-gguf) MID_GGUF="${2:-}"; shift 2 ;;
+    --mid-steps) MID_STEPS="${2:-}"; shift 2 ;;
+    --mlx-iters) MLX_ITERS="${2:-}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift 1 ;;
+    -h|--help)
+      echo "Usage: $0 [--target mlx|mid|both] [--distill FILE] [--vault DIR] [--mid-steps 40] [--mlx-iters 120] [--dry-run]"
+      exit 0
+      ;;
+    *) echo "[오류] 알 수 없는 옵션: $1" >&2; exit 1 ;;
+  esac
+done
+
+case "$TARGET" in
+  mlx|mid|both) ;;
+  *) echo "[오류] --target 은 mlx, mid, both 중 하나여야 합니다: $TARGET" >&2; exit 1 ;;
+esac
+
+PY_BIN="python3"
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  PY_BIN="$REPO_ROOT/.venv/bin/python"
+fi
+if [ -n "${MINIBRAIN_PY_BIN:-}" ]; then
+  PY_BIN="$MINIBRAIN_PY_BIN"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "DRY_RUN_OK=1"
+  echo "TARGET=$TARGET"
+  echo "DISTILL_FILE=$DISTILL_FILE"
+  echo "OUT_DATA_DIR=$OUT_DATA_DIR"
+  echo "MID_CKPT=$MID_CKPT"
+  echo "MID_GGUF=$MID_GGUF"
+  exit 0
+fi
+
+if [ ! -s "$DISTILL_FILE" ]; then
+  echo "[안내] 아직 수집된 증류 학습 데이터가 없습니다: $DISTILL_FILE" >&2
+  echo "MiniBrain Chat에서 @claude / @ollama / @ollama-reason 등과 대화하면 자동으로 쌓입니다." >&2
+  exit 2
+fi
+
+mkdir -p "$OUT_DATA_DIR"
+
+# Optional: also export vault notes and merge with collected teacher replies
+VAULT_TMP=""
+if [ -n "$VAULT_DIR" ] && [ -d "$VAULT_DIR" ]; then
+  VAULT_TMP="$OUT_DATA_DIR/_vault_tmp"
+  "$PY_BIN" -m minibrain.posttrain_data --mode local-md --source-dir "$VAULT_DIR" --system-prompt compact --out "$VAULT_TMP"
+fi
+
+"$PY_BIN" - "$DISTILL_FILE" "$OUT_DATA_DIR" "$VAULT_TMP" <<'PY'
+import json
+import random
+import sys
+from pathlib import Path
+
+distill_path = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+vault_tmp = Path(sys.argv[3]) if sys.argv[3] else None
+
+records = []
+seen = set()
+
+def load_jsonl(p: Path) -> None:
+    if not p.is_file():
+        return
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        msgs = obj.get("messages")
+        if not isinstance(msgs, list) or len(msgs) < 2:
+            continue
+        key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append({"messages": msgs})
+
+load_jsonl(distill_path)
+if vault_tmp:
+    load_jsonl(vault_tmp / "train.jsonl")
+    load_jsonl(vault_tmp / "valid.jsonl")
+
+if not records:
+    raise SystemExit("no valid ChatML records found to train on")
+
+rng = random.Random(42)
+rng.shuffle(records)
+val_n = max(1, len(records) // 6) if len(records) >= 4 else 1
+val_recs = records[:val_n]
+train_recs = records[val_n:] if len(records) > val_n else records
+
+(out_dir / "train.jsonl").write_text(
+    "\n".join(json.dumps(r, ensure_ascii=False) for r in train_recs) + "\n",
+    encoding="utf-8",
+)
+(out_dir / "valid.jsonl").write_text(
+    "\n".join(json.dumps(r, ensure_ascii=False) for r in val_recs) + "\n",
+    encoding="utf-8",
+)
+print(f"GROW_DATASET_READY total={len(records)} train={len(train_recs)} valid={len(val_recs)}")
+PY
+
+if [ -n "$VAULT_TMP" ] && [ -d "$VAULT_TMP" ]; then
+  rm -rf "$VAULT_TMP"
+fi
+
+if [ "$TARGET" = "mid" ] || [ "$TARGET" = "both" ]; then
+  if [ -f "$MID_CKPT" ]; then
+    echo "[Grow Track A] Fine-tuning self-trained 26M MiniBrain ($MID_CKPT)..."
+    "$PY_BIN" -m minibrain.sft_torch \
+      --load "$MID_CKPT" \
+      --sft-data "$OUT_DATA_DIR/train.jsonl" \
+      --val-data "$OUT_DATA_DIR/valid.jsonl" \
+      --steps "$MID_STEPS" \
+      --save "$MID_CKPT"
+    "$PY_BIN" -m minibrain.gguf_export \
+      --load "$MID_CKPT" \
+      --out "$MID_GGUF" \
+      --quant q8_0 \
+      --force
+    echo "TRACK_A_GROWN=$MID_GGUF"
+  else
+    echo "[Grow Track A] 건너뜀: $MID_CKPT 파일이 없습니다."
+  fi
+fi
+
+if [ "$TARGET" = "mlx" ] || [ "$TARGET" = "both" ]; then
+  echo "[Grow Track B] Fine-tuning local @my-mlx on collected teacher data..."
+  bash "$REPO_ROOT/scripts/finetune_mlx_mac.sh" \
+    --data-dir "$OUT_DATA_DIR" \
+    --iters "$MLX_ITERS"
+  echo "TRACK_B_GROWN=$REPO_ROOT/runs/MiniBrain-Qwen3.5-4B-MLX"
+fi

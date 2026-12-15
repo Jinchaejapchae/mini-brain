@@ -501,12 +501,64 @@ impl PeerHub {
     where
         F: FnMut(&str) -> Result<String, String>,
     {
+        self.dispatch_with_fallback_streaming(packet, None, false, |_| {}, |r, _| local_fallback(r))
+    }
+
+    /// Streaming variant of `dispatch_with_fallback`: emits proactive handoff status notices
+    /// (`HandoffStreamEvent::Status`) before delegating and incremental text chunks
+    /// (`HandoffStreamEvent::Delta`) as soon as HTTP peers stream tokens.
+    pub fn dispatch_with_fallback_streaming<S, F>(
+        &self,
+        packet: &HandoffPacket,
+        think_override: Option<bool>,
+        stream_http: bool,
+        mut on_event: S,
+        mut local_fallback: F,
+    ) -> Result<HandoffResult, String>
+    where
+        S: FnMut(HandoffStreamEvent<'_>),
+        F: FnMut(&str, &mut S) -> Result<String, String>,
+    {
         let (cap, candidates) = self.select_candidates(packet);
         let rendered = packet.render_prompt();
-        let mut attempts = Vec::new();
+        let mut attempts: Vec<HandoffAttempt> = Vec::new();
 
         for peer in candidates {
-            match call_peer(peer, &rendered) {
+            let prev_failed = attempts.last().filter(|a| !a.ok).map(|a| a.peer.as_str());
+            let notice = format_handoff_notice(&peer.name, &cap, prev_failed);
+            on_event(HandoffStreamEvent::Status(&notice));
+
+            let think = think_override.unwrap_or_else(|| peer_default_think(peer));
+            let res = match peer.kind {
+                PeerKind::Cli => {
+                    let r = call_cli_peer(peer, &rendered);
+                    if let Ok(ref txt) = r {
+                        on_event(HandoffStreamEvent::Delta(txt));
+                    }
+                    r
+                }
+                PeerKind::Mcp => {
+                    let r = call_mcp_peer(peer, &rendered);
+                    if let Ok(ref txt) = r {
+                        on_event(HandoffStreamEvent::Delta(txt));
+                    }
+                    r
+                }
+                PeerKind::Http => {
+                    if stream_http {
+                        call_http_peer_streaming(peer, &rendered, think, |chunk| {
+                            on_event(HandoffStreamEvent::Delta(chunk));
+                        })
+                    } else {
+                        let r = call_http_peer(peer, &rendered, think);
+                        if let Ok(ref txt) = r {
+                            on_event(HandoffStreamEvent::Delta(txt));
+                        }
+                        r
+                    }
+                }
+            };
+            match res {
                 Ok(reply) => {
                     let fallback_used = !attempts.is_empty();
                     attempts.push(HandoffAttempt {
@@ -532,7 +584,10 @@ impl PeerHub {
             }
         }
 
-        let reply = local_fallback(&rendered)?;
+        let prev_failed = attempts.last().filter(|a| !a.ok).map(|a| a.peer.as_str());
+        let local_notice = format_handoff_notice("local-minibrain", &cap, prev_failed);
+        on_event(HandoffStreamEvent::Status(&local_notice));
+        let reply = local_fallback(&rendered, &mut on_event)?;
         let fallback_used = !attempts.is_empty();
         attempts.push(HandoffAttempt {
             peer: "local-minibrain".to_string(),
@@ -549,12 +604,62 @@ impl PeerHub {
     }
 }
 
-fn call_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
-    match peer.kind {
-        PeerKind::Cli => call_cli_peer(peer, prompt),
-        PeerKind::Mcp => call_mcp_peer(peer, prompt),
-        PeerKind::Http => call_http_peer(peer, prompt),
+/// Live events emitted during streaming peer handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffStreamEvent<'a> {
+    Status(&'a str),
+    Delta(&'a str),
+}
+
+/// Build a concise, transparent Korean notice telling the user which specialist agent
+/// MiniBrain is pulling in (or failing over to) before execution begins.
+pub fn format_handoff_notice(
+    peer_name: &str,
+    capability: &str,
+    failed_peer: Option<&str>,
+) -> String {
+    if let Some(prev) = failed_peer {
+        if peer_name == "local-minibrain" {
+            return format!(
+                "🔄 [MiniBrain] @{prev} 연결이 어려워 내장 로컬 MiniBrain으로 자동 전환해 이어서 처리하겠습니다."
+            );
+        }
+        return format!(
+            "🔄 [MiniBrain] @{prev} 연결이 어려워 @{peer_name} 에이전트로 자동 전환해 이어서 처리하겠습니다."
+        );
     }
+    if peer_name == "local-minibrain" {
+        return "⚡ [MiniBrain] 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.".to_string();
+    }
+    match capability {
+        "deep-reasoning" => format!(
+            "🤝 [MiniBrain] 깊은 추론·분석이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
+        ),
+        "code" | "refactor" => format!(
+            "🤝 [MiniBrain] 코드·개발 작업으로 판단되어 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
+        ),
+        "research" => format!(
+            "🤝 [MiniBrain] 조사·리서치가 필요한 작업이라 @{peer_name} 에이전트를 당겨서 확인하겠습니다."
+        ),
+        "writing" => format!(
+            "🤝 [MiniBrain] 문서·작성 작업이라 @{peer_name} 에이전트를 당겨서 정리하겠습니다."
+        ),
+        _ => format!(
+            "⚡ [MiniBrain] 빠른 응답을 위해 @{peer_name} 에이전트를 연결해 처리하겠습니다."
+        ),
+    }
+}
+
+/// Default thinking policy for HTTP peers: dedicated reasoning peers (e.g. `ollama-reason`,
+/// `deepseek-r1`, or peers advertising `deep-reasoning`) keep thinking ON; general fast peers
+/// (`ollama`, `my-mlx`) default to fast no-think mode for 3-6x lower latency.
+pub fn peer_default_think(peer: &PeerConfig) -> bool {
+    let lower_name = peer.name.to_ascii_lowercase();
+    let lower_model = peer.model.to_ascii_lowercase();
+    lower_name.contains("reason")
+        || lower_model.contains("deepseek-r1")
+        || lower_model.contains("qwq")
+        || peer.capabilities.iter().any(|c| c == "deep-reasoning")
 }
 
 fn truncate_diag(s: &str, max_chars: usize) -> String {
@@ -974,7 +1079,133 @@ pub fn extract_http_reply(parsed: &JsonVal) -> Result<String, String> {
     Err("http peer response missing choices[0].message.content".to_string())
 }
 
-fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
+/// Build OpenAI-compatible `/v1/chat/completions` JSON request body for a local HTTP peer.
+/// When `think == false`, emits `"reasoning_effort":"none"` (Ollama `/v1` API),
+/// `"chat_template_kwargs":{"enable_thinking":false}` (MLX/vLLM), and Qwen3 `/no_think`
+/// soft marker so local 4B-8B models answer 3-6x faster without hidden reasoning monologues.
+pub fn build_http_chat_body(peer: &PeerConfig, prompt: &str, stream: bool, think: bool) -> String {
+    let model_field = if peer.model.is_empty() {
+        String::new()
+    } else {
+        format!("\"model\":\"{}\",", json_escape(&peer.model))
+    };
+    let lower_model = peer.model.to_ascii_lowercase();
+    let lang_sys = language_instruction_for(prompt);
+    let sys_content = if !think && lower_model.contains("qwen3") {
+        format!("{lang_sys} /no_think")
+    } else {
+        lang_sys.to_string()
+    };
+    let messages_json = format!(
+        "[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
+        json_escape(&sys_content),
+        json_escape(prompt)
+    );
+    let max_tokens = peer.max_tokens.max(1);
+    let think_fields = if think {
+        String::new()
+    } else {
+        ",\"reasoning_effort\":\"none\",\"chat_template_kwargs\":{\"enable_thinking\":false}"
+            .to_string()
+    };
+    format!(
+        "{{{model_field}\"messages\":{messages_json},\"stream\":{stream},\"temperature\":0.7,\"max_tokens\":{max_tokens}{think_fields}}}"
+    )
+}
+
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder wrapping any `BufRead`.
+struct ChunkedReader<R: BufRead> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut size_line = String::new();
+            let n = self.inner.read_line(&mut size_line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let trimmed = size_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let hex = trimmed.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid chunk size {hex:?}"),
+                )
+            })?;
+            if chunk_len == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = chunk_len;
+        }
+        let want = buf.len().min(self.remaining);
+        let got = self.inner.read(&mut buf[..want])?;
+        if got == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        self.remaining -= got;
+        if self.remaining == 0 {
+            let mut crlf = String::new();
+            let _ = self.inner.read_line(&mut crlf);
+        }
+        Ok(got)
+    }
+}
+
+/// Extract `(content_delta, reasoning_delta)` from an OpenAI-compatible SSE chunk JSON object.
+pub fn extract_sse_delta(parsed: &JsonVal) -> (Option<&str>, Option<&str>) {
+    let Some(first) = parsed
+        .as_obj()
+        .and_then(|o| o.get("choices"))
+        .and_then(JsonVal::as_arr)
+        .and_then(|a| a.first())
+        .and_then(JsonVal::as_obj)
+    else {
+        return (None, None);
+    };
+    let Some(delta) = first.get("delta").and_then(JsonVal::as_obj) else {
+        return (None, None);
+    };
+    let content = delta
+        .get("content")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty());
+    let reasoning = delta
+        .get("reasoning")
+        .or_else(|| delta.get("reasoning_content"))
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty());
+    (content, reasoning)
+}
+
+fn send_http_chat_request(
+    peer: &PeerConfig,
+    prompt: &str,
+    stream_req: bool,
+    think: bool,
+) -> Result<TcpStream, String> {
     let (host, port, path) = parse_http_url(&peer.url)?;
     if !peer.allow_remote && !is_loopback_host(&host) {
         return Err(format!(
@@ -988,21 +1219,7 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let model_field = if peer.model.is_empty() {
-        String::new()
-    } else {
-        format!("\"model\":\"{}\",", json_escape(&peer.model))
-    };
-    let lang_sys = language_instruction_for(prompt);
-    let messages_json = format!(
-        "[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
-        json_escape(lang_sys),
-        json_escape(prompt)
-    );
-    let max_tokens = peer.max_tokens.max(1);
-    let body = format!(
-        "{{{model_field}\"messages\":{messages_json},\"stream\":false,\"temperature\":0.7,\"max_tokens\":{max_tokens}}}"
-    );
+    let body = build_http_chat_body(peer, prompt, stream_req, think);
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1013,7 +1230,11 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     stream
         .flush()
         .map_err(|e| format!("http peer flush error: {e}"))?;
+    Ok(stream)
+}
 
+fn call_http_peer(peer: &PeerConfig, prompt: &str, think: bool) -> Result<String, String> {
+    let mut stream = send_http_chat_request(peer, prompt, false, think)?;
     let mut raw = String::new();
     stream
         .read_to_string(&mut raw)
@@ -1040,6 +1261,130 @@ fn call_http_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
     };
     let parsed = parse_json(clean_body.trim())?;
     extract_http_reply(&parsed)
+}
+
+fn read_sse_stream<R: BufRead, F: FnMut(&str)>(
+    mut reader: R,
+    mut on_delta: F,
+) -> Result<String, String> {
+    let mut full = String::new();
+    let mut in_think = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("http peer stream read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        if payload == "[DONE]" {
+            break;
+        }
+        let Ok(parsed) = parse_json(payload) else {
+            continue;
+        };
+        let (content, reasoning) = extract_sse_delta(&parsed);
+        if let Some(r) = reasoning {
+            if !in_think {
+                in_think = true;
+                full.push_str("<think>\n");
+                on_delta("<think>\n");
+            }
+            full.push_str(r);
+            on_delta(r);
+        }
+        if let Some(c) = content {
+            if in_think {
+                in_think = false;
+                full.push_str("\n</think>\n\n");
+                on_delta("\n</think>\n\n");
+            }
+            full.push_str(c);
+            on_delta(c);
+        }
+    }
+    if in_think {
+        full.push_str("\n</think>");
+        on_delta("\n</think>");
+    }
+    if full.trim().is_empty() {
+        return Err("http peer stream returned empty content".to_string());
+    }
+    Ok(full)
+}
+
+fn call_http_peer_streaming<F>(
+    peer: &PeerConfig,
+    prompt: &str,
+    think: bool,
+    mut on_delta: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    let stream = send_http_chat_request(peer, prompt, true, think)?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("http peer header read error: {e}"))?;
+        if n == 0 {
+            return Err("malformed HTTP response from peer".to_string());
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        head.push_str(&line);
+    }
+    let status_line = head.lines().next().unwrap_or("");
+    let lower_head = head.to_ascii_lowercase();
+    let is_chunked = lower_head.contains("transfer-encoding: chunked");
+    let is_sse = lower_head.contains("text/event-stream");
+
+    if !status_line.contains(" 200 ") {
+        let mut err_body = String::new();
+        let _ = reader.read_to_string(&mut err_body);
+        return Err(format!(
+            "http peer returned {status_line:?}: {}",
+            truncate_diag(&err_body, 180)
+        ));
+    }
+
+    if !is_sse {
+        let mut body = String::new();
+        if is_chunked {
+            ChunkedReader::new(reader)
+                .read_to_string(&mut body)
+                .map_err(|e| format!("http peer chunked read error: {e}"))?;
+        } else {
+            reader
+                .read_to_string(&mut body)
+                .map_err(|e| format!("http peer read error: {e}"))?;
+        }
+        let parsed = parse_json(body.trim())?;
+        let reply = extract_http_reply(&parsed)?;
+        on_delta(&reply);
+        return Ok(reply);
+    }
+
+    if is_chunked {
+        let chunked = BufReader::new(ChunkedReader::new(reader));
+        read_sse_stream(chunked, on_delta)
+    } else {
+        read_sse_stream(reader, on_delta)
+    }
 }
 
 pub fn format_handoff_result_json(res: &HandoffResult) -> String {
@@ -1200,6 +1545,75 @@ mod tests {
         assert!(mlx.enabled);
         assert!(mlx.priority > ollama.priority);
         assert!(mlx.capabilities.iter().any(|c| c == "personal"));
+    }
+
+    #[test]
+    fn fast_nothink_body_and_peer_default_think() {
+        let tpl = PeerHub::discover_template_json_with_local(
+            &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
+            true,
+            Some("runs/MiniBrain-Qwen3.5-4B-MLX"),
+        );
+        let hub = PeerHub::from_json(&tpl).unwrap();
+        let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+        let mlx = hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+        let reasoner = hub
+            .peers
+            .iter()
+            .find(|p| p.name == "ollama-reason")
+            .unwrap();
+
+        assert!(!peer_default_think(ollama));
+        assert!(!peer_default_think(mlx));
+        assert!(peer_default_think(reasoner));
+
+        let fast_body = build_http_chat_body(ollama, "안녕", true, false);
+        assert!(fast_body.contains("\"stream\":true"));
+        assert!(fast_body.contains("\"reasoning_effort\":\"none\""));
+        assert!(fast_body.contains("\"enable_thinking\":false"));
+        assert!(fast_body.contains("/no_think"));
+
+        let think_body = build_http_chat_body(ollama, "리만 가설", true, true);
+        assert!(!think_body.contains("reasoning_effort"));
+        assert!(!think_body.contains("/no_think"));
+    }
+
+    #[test]
+    fn chunked_sse_streaming_with_reasoning_and_content() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"생각1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"생각2\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"최종 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"답변\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        // Split SSE payload across arbitrary small HTTP chunks (mid-JSON boundaries).
+        let bytes = sse.as_bytes();
+        let mut chunked = Vec::new();
+        for part in bytes.chunks(17) {
+            chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            chunked.extend_from_slice(part);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+
+        let reader = BufReader::new(ChunkedReader::new(std::io::Cursor::new(chunked)));
+        let mut streamed = String::new();
+        let full = read_sse_stream(reader, |d| streamed.push_str(d)).unwrap();
+        assert_eq!(full, "<think>\n생각1 생각2\n</think>\n\n최종 답변");
+        assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn handoff_notice_covers_delegation_and_failover() {
+        let n1 = format_handoff_notice("claude", "deep-reasoning", None);
+        assert!(n1.contains("@claude") && n1.contains("당겨서"));
+        let n2 = format_handoff_notice("ollama", "general", None);
+        assert!(n2.contains("@ollama") && n2.contains("빠른 응답"));
+        let n3 = format_handoff_notice("ollama-reason", "deep-reasoning", Some("claude"));
+        assert!(
+            n3.contains("@claude") && n3.contains("@ollama-reason") && n3.contains("자동 전환")
+        );
     }
 
     #[test]
