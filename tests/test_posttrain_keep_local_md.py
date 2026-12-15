@@ -202,3 +202,33 @@ def test_notebook_cell_has_conditional_data_dir() -> None:
     assert "USER_DATA_DIR =" in src
     assert '"train.jsonl").is_file()' in src
     assert '["--data-dir", USER_DATA_DIR]' in src and "+ data_args" in src
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs bash scripts")
+def test_mlx_vault_flag_and_serve_mlx_peer_dry_run(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    _note(vault, "memo.md", "개인 노트 내용입니다. 파인튜닝 테스트용 문장입니다.")
+
+    dry = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "finetune_mlx_mac.sh"), "--vault", str(vault), "--dry-run"],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert dry.returncode == 0
+    assert "DRY_RUN_OK=1" in dry.stdout
+    assert "--mode" in dry.stdout and "local-md" in dry.stdout
+    assert str(vault) in dry.stdout
+    assert "my_vault_sft" in dry.stdout
+
+    srv = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "serve_mlx_peer.sh"), "--port", "11435", "--dry-run"],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert srv.returncode == 0
+    assert "DRY_RUN_OK=1" in srv.stdout
+    assert "http://127.0.0.1:11435/v1/chat/completions" in srv.stdout
+    assert "mlx_lm.server" in srv.stdout

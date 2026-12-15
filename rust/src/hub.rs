@@ -362,8 +362,9 @@ impl PeerHub {
         Ok(Self { peers })
     }
 
-    /// Generate a ready-to-use zero-API-key `minibrain.peers.json` detecting installed local CLIs
-    /// and probing local Ollama (`127.0.0.1:11434/api/tags`) to pick the strongest installed model.
+    /// Generate a ready-to-use zero-API-key `minibrain.peers.json` detecting installed local CLIs,
+    /// probing local Ollama (`127.0.0.1:11434/api/tags`), and probing local fine-tuned MLX server
+    /// (`127.0.0.1:11435/v1/models`).
     pub fn discover_template_json() -> String {
         let ollama_ok = command_on_path("ollama");
         let installed = if ollama_ok {
@@ -371,11 +372,21 @@ impl PeerHub {
         } else {
             Vec::new()
         };
-        Self::discover_template_json_with_ollama(&installed, ollama_ok)
+        let mlx_model = probe_local_mlx_model();
+        Self::discover_template_json_with_local(&installed, ollama_ok, mlx_model.as_deref())
     }
 
     /// Deterministic template builder parameterized by installed Ollama model tags.
     pub fn discover_template_json_with_ollama(installed: &[String], ollama_ok: bool) -> String {
+        Self::discover_template_json_with_local(installed, ollama_ok, None)
+    }
+
+    /// Deterministic template builder parameterized by installed Ollama tags and optional local MLX peer.
+    pub fn discover_template_json_with_local(
+        installed: &[String],
+        ollama_ok: bool,
+        mlx_model: Option<&str>,
+    ) -> String {
         let claude_ok = command_on_path("claude");
         let antigravity_ok = command_on_path("agy");
         let codex_ok = command_on_path("codex");
@@ -394,6 +405,17 @@ impl PeerHub {
         let ollama_max_tok = if strong { 2048 } else { 1024 };
         let ollama_timeout = if strong { 120 } else { 90 };
 
+        let mlx_block = mlx_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| {
+                format!(
+                    ",\n    {{\n      \"name\": \"my-mlx\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11435/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"general\", \"fast-local\", \"writing\", \"code\", \"personal\"],\n      \"priority\": 72,\n      \"max_tokens\": 2048,\n      \"timeout_sec\": 120,\n      \"enabled\": true\n    }}",
+                    json_escape(m)
+                )
+            })
+            .unwrap_or_default();
+
         let reasoner_block = select_ollama_reasoner_model(installed)
             .filter(|m| !m.eq_ignore_ascii_case(&ollama_model))
             .map(|rm| {
@@ -405,7 +427,7 @@ impl PeerHub {
             .unwrap_or_default();
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {ollama_caps},\n      \"priority\": 60,\n      \"max_tokens\": {ollama_max_tok},\n      \"timeout_sec\": {ollama_timeout},\n      \"enabled\": {ollama_ok}\n    }}{reasoner_block}\n  ]\n}}",
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }}{mlx_block},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {ollama_caps},\n      \"priority\": 60,\n      \"max_tokens\": {ollama_max_tok},\n      \"timeout_sec\": {ollama_timeout},\n      \"enabled\": {ollama_ok}\n    }}{reasoner_block}\n  ]\n}}",
             json_escape(&ollama_model)
         )
     }
@@ -822,37 +844,68 @@ pub fn select_ollama_reasoner_model(installed: &[String]) -> Option<String> {
     None
 }
 
-fn probe_local_ollama_models() -> Vec<String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], 11434));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+/// Parse OpenAI-compatible `GET /v1/models` JSON response (`{"data":[{"id":"..."}]}`).
+pub fn parse_openai_models_json(raw: &str) -> Vec<String> {
+    let Ok(val) = parse_json(raw.trim()) else {
         return Vec::new();
     };
+    let Some(data) = val
+        .as_obj()
+        .and_then(|o| o.get("data"))
+        .and_then(JsonVal::as_arr)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in data {
+        if let Some(id) = item
+            .as_obj()
+            .and_then(|m| m.get("id"))
+            .and_then(JsonVal::as_str)
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn probe_loopback_http_get(port: u16, path: &str) -> Option<String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
     let io_timeout = Duration::from_millis(350);
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
-    let req = "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return Vec::new();
-    }
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
     let mut raw = String::new();
-    if stream.read_to_string(&mut raw).is_err() {
-        return Vec::new();
-    }
-    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
-        return Vec::new();
-    };
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n")?;
     if !head.lines().next().unwrap_or("").contains(" 200 ") {
-        return Vec::new();
+        return None;
     }
-    let body = if head
+    if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked_body(resp_body)
+        Some(decode_chunked_body(resp_body))
     } else {
-        resp_body.to_string()
-    };
-    parse_ollama_tags_json(&body)
+        Some(resp_body.to_string())
+    }
+}
+
+fn probe_local_ollama_models() -> Vec<String> {
+    probe_loopback_http_get(11434, "/api/tags")
+        .map(|body| parse_ollama_tags_json(&body))
+        .unwrap_or_default()
+}
+
+fn probe_local_mlx_model() -> Option<String> {
+    let body = probe_loopback_http_get(11435, "/v1/models")?;
+    parse_openai_models_json(&body).into_iter().next()
 }
 
 /// Build a concise system instruction ensuring the peer replies in the exact same language
@@ -1126,6 +1179,27 @@ mod tests {
             extract_http_reply(&inline).unwrap(),
             "<think>내부 추론</think>\n결과"
         );
+    }
+
+    #[test]
+    fn parse_openai_models_and_discover_my_mlx_peer() {
+        let raw = r#"{"object":"list","data":[{"id":"runs/MiniBrain-Qwen3.5-4B-MLX"}]}"#;
+        let ids = parse_openai_models_json(raw);
+        assert_eq!(ids, vec!["runs/MiniBrain-Qwen3.5-4B-MLX"]);
+
+        let tpl = PeerHub::discover_template_json_with_local(
+            &["qwen3:8b".to_string()],
+            true,
+            ids.first().map(String::as_str),
+        );
+        let hub = PeerHub::from_json(&tpl).unwrap();
+        let mlx = hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+        let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+        assert_eq!(mlx.model, "runs/MiniBrain-Qwen3.5-4B-MLX");
+        assert_eq!(mlx.url, "http://127.0.0.1:11435/v1/chat/completions");
+        assert!(mlx.enabled);
+        assert!(mlx.priority > ollama.priority);
+        assert!(mlx.capabilities.iter().any(|c| c == "personal"));
     }
 
     #[test]
