@@ -125,6 +125,10 @@ pub fn append_distill_record(
     Ok(true)
 }
 
+use std::collections::HashSet;
+
+use crate::server::{parse_json, JsonVal};
+
 /// Count valid non-empty JSONL lines currently stored at `path`.
 pub fn count_distill_records(path: &Path) -> usize {
     let Ok(f) = fs::File::open(path) else {
@@ -137,10 +141,156 @@ pub fn count_distill_records(path: &Path) -> usize {
         .count()
 }
 
+/// A recalled past teacher Q&A pair shared immediately with local models on the next turn.
+#[derive(Debug, Clone)]
+pub struct DistillMemoryHit {
+    pub teacher: String,
+    pub question: String,
+    pub answer: String,
+    pub score: f64,
+}
+
+fn char_bigrams(s: &str) -> HashSet<(char, char)> {
+    let chars: Vec<char> = s
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let mut out = HashSet::new();
+    for w in chars.windows(2) {
+        out.insert((w[0], w[1]));
+    }
+    out
+}
+
+fn strip_think_blocks(text: &str) -> String {
+    let mut s = text.to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = lower[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Immediately search collected teacher answers (`collected.jsonl`) for relevant knowledge
+/// so even a single answer from `@claude` or `@ollama-reason` makes local models smarter
+/// on the very next turn (0ms episodic memory sharing).
+pub fn search_distill_memory(path: &Path, query: &str, max_hits: usize) -> Vec<DistillMemoryHit> {
+    if max_hits == 0 {
+        return Vec::new();
+    }
+    let q_grams = char_bigrams(query);
+    if q_grams.is_empty() {
+        return Vec::new();
+    }
+    let Ok(f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+
+    let mut hits: Vec<DistillMemoryHit> = Vec::new();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = parse_json(trimmed) else {
+            continue;
+        };
+        let Some(obj) = val.as_obj() else {
+            continue;
+        };
+        let teacher = obj
+            .get("teacher")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("teacher")
+            .to_string();
+        let Some(msgs) = obj.get("messages").and_then(JsonVal::as_arr) else {
+            continue;
+        };
+        let mut q_text = String::new();
+        let mut a_text = String::new();
+        for m in msgs {
+            let Some(mo) = m.as_obj() else {
+                continue;
+            };
+            let role = mo.get("role").and_then(JsonVal::as_str).unwrap_or("");
+            let content = mo.get("content").and_then(JsonVal::as_str).unwrap_or("");
+            if role == "user" {
+                q_text = content.to_string();
+            } else if role == "assistant" {
+                a_text = content.to_string();
+            }
+        }
+        if q_text.is_empty() || a_text.is_empty() {
+            continue;
+        }
+        let clean_a = strip_think_blocks(&a_text);
+        if clean_a.is_empty() {
+            continue;
+        }
+        let cand_q_grams = char_bigrams(&q_text);
+        let cand_a_grams = char_bigrams(&clean_a);
+        let q_overlap = q_grams.intersection(&cand_q_grams).count();
+        let a_overlap = q_grams.intersection(&cand_a_grams).count();
+        let q_ratio = (q_overlap as f64) / (q_grams.len() as f64);
+        let a_ratio = (a_overlap as f64) / (q_grams.len() as f64);
+        let score = q_ratio * 0.75 + a_ratio * 0.25;
+        if (q_overlap >= 2 && q_ratio >= 0.34) || (a_overlap >= 3 && score >= 0.38) {
+            hits.push(DistillMemoryHit {
+                teacher,
+                question: clip_chars(&q_text, 100),
+                answer: clip_chars(&clean_a, 340),
+                score,
+            });
+        }
+    }
+
+    // Prefer highest relevance; break ties by preferring newer entries (later in file).
+    hits.reverse();
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(max_hits);
+    hits
+}
+
+/// Format recalled teacher memory hits as a compact context block for local models.
+pub fn format_memory_context(hits: &[DistillMemoryHit]) -> String {
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[Learned Memory from Specialist Agents]\n");
+    for h in hits {
+        out.push_str(&format!(
+            "- (from @{}) Q: {} | A: {}\n",
+            h.teacher, h.question, h.answer
+        ));
+    }
+    out.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::parse_json;
 
     #[test]
     fn secret_scanner_blocks_credentials_and_allows_normal_text() {
@@ -181,7 +331,7 @@ mod tests {
         let wrote = append_distill_record(
             &tmp,
             "리만 가설이란?",
-            "리만 제타 함수의 비자명한 영점의 실수부가 1/2이라는 가설입니다.",
+            "<think>내부 생각</think>\n리만 제타 함수의 비자명한 영점의 실수부가 1/2이라는 가설입니다.",
             "claude",
             "deep-reasoning",
         )
@@ -199,6 +349,21 @@ mod tests {
                 .map(|a| a.len()),
             Some(3)
         );
+
+        // Instant episodic recall on the very next turn!
+        let hits = search_distill_memory(&tmp, "리만 가설 설명해줘", 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].teacher, "claude");
+        assert!(!hits[0].answer.contains("<think>"));
+        assert!(hits[0].answer.contains("1/2"));
+
+        let ctx = format_memory_context(&hits);
+        assert!(ctx.contains("from @claude"));
+
+        // Unrelated query should not recall Riemann memory
+        let unrelated = search_distill_memory(&tmp, "오늘 점심 메뉴 추천", 2);
+        assert!(unrelated.is_empty());
+
         let _ = fs::remove_file(&tmp);
     }
 }

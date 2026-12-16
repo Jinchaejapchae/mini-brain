@@ -6,7 +6,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{
@@ -16,7 +18,9 @@ use crate::cost::{
     classify_complexity, compress_context, estimate_tokens, is_volatile_query, normalize_cache_key,
     peer_cost_tier, CachedReply, PeerCostTier, ResponseCache, SavingsLedger, TaskComplexity,
 };
-use crate::distill::{append_distill_record, count_distill_records};
+use crate::distill::{
+    append_distill_record, count_distill_records, format_memory_context, search_distill_memory,
+};
 use crate::hub::{
     format_handoff_result_json, HandoffPacket, HandoffResult, HandoffStreamEvent, PeerHub,
 };
@@ -787,6 +791,8 @@ struct ServerRuntime {
     cache: ResponseCache,
     ledger: SavingsLedger,
     distill_count: usize,
+    distill_growing: Arc<AtomicBool>,
+    distill_status: Arc<Mutex<String>>,
     shutdown_deadline: Option<Instant>,
 }
 
@@ -932,11 +938,28 @@ fn handle_handoff(
     }
 
     // Layer 2: Smart context compaction in econ mode (deduplicates repeated lines & caps budget).
-    let context_summary = if econ {
+    let mut context_summary = if econ {
         compress_context(&raw_context, 600).0
     } else {
         raw_context
     };
+
+    // Instant per-turn memory sharing: recall relevant past specialist answers (even 1 turn ago!)
+    // so local models immediately leverage everything other agents just taught.
+    let recalled_hits = rt
+        .cfg
+        .distill_path
+        .as_deref()
+        .map(|p| search_distill_memory(p, task, 2))
+        .unwrap_or_default();
+    if !recalled_hits.is_empty() {
+        let mem_block = format_memory_context(&recalled_hits);
+        if context_summary.is_empty() {
+            context_summary = mem_block;
+        } else {
+            context_summary = format!("{mem_block}\n\n{context_summary}");
+        }
+    }
     let sent_in_tok = estimate_tokens(task) + estimate_tokens(&context_summary);
 
     // Layer 3: Cost-aware cascade routing when econ=true and caller used Auto (no explicit peer).
@@ -1606,10 +1629,18 @@ fn handle_client(
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let growing = rt.distill_growing.load(Ordering::Relaxed);
+            let status = rt
+                .distill_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             let body = format!(
-                "{{\"enabled\":{},\"count\":{},\"path\":\"{}\"}}",
+                "{{\"enabled\":{},\"count\":{},\"growing\":{},\"status\":\"{}\",\"path\":\"{}\"}}",
                 enabled,
                 rt.distill_count,
+                growing,
+                json_escape(&status),
                 json_escape(&path_str),
             );
             write_response(
@@ -1619,6 +1650,121 @@ fn handle_client(
                 "application/json; charset=utf-8",
                 &cors,
                 body.as_bytes(),
+            );
+        }
+        ("POST", "/v1/distill/grow") => {
+            let Some(ref dpath) = rt.cfg.distill_path else {
+                write_json_error(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &cors,
+                    "distill is disabled (--distill not set)",
+                );
+                return;
+            };
+            if rt.distill_count == 0 {
+                write_json_error(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &cors,
+                    "아직 수집된 학습 데이터가 없습니다. 먼저 에이전트와 1회 이상 대화해 주세요.",
+                );
+                return;
+            }
+            if rt
+                .distill_growing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                let out =
+                    r#"{"started":false,"growing":true,"status":"이미 학습이 진행 중입니다."}"#;
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &cors,
+                    out.as_bytes(),
+                );
+                return;
+            }
+            let target = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| parse_json(s).ok())
+                .and_then(|v| {
+                    v.as_obj()
+                        .and_then(|o| o.get("target"))
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_string)
+                })
+                .filter(|t| matches!(t.as_str(), "mid" | "mlx" | "both"))
+                .unwrap_or_else(|| "mid".to_string());
+            let script = std::env::var_os("MINIBRAIN_REPO_DIR")
+                .map(|r| PathBuf::from(r).join("scripts").join("grow_my_models.sh"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    dpath
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                        .map(|r| r.join("scripts").join("grow_my_models.sh"))
+                        .filter(|p| p.is_file())
+                })
+                .unwrap_or_else(|| PathBuf::from("scripts/grow_my_models.sh"));
+            let dpath_clone = dpath.clone();
+            let vault_clone = rt.cfg.vault_dir.clone();
+            let flag = Arc::clone(&rt.distill_growing);
+            let st = Arc::clone(&rt.distill_status);
+            if let Ok(mut g) = st.lock() {
+                *g = format!("🌱 학습 중 ({target}, {}건)...", rt.distill_count);
+            }
+            std::thread::spawn(move || {
+                let mut cmd = Command::new("bash");
+                cmd.arg(&script)
+                    .arg("--target")
+                    .arg(&target)
+                    .arg("--distill")
+                    .arg(&dpath_clone)
+                    .arg("--mid-steps")
+                    .arg("20")
+                    .arg("--mlx-iters")
+                    .arg("60");
+                if let Some(v) = vault_clone {
+                    cmd.arg("--vault").arg(v);
+                }
+                let msg = match cmd.output() {
+                    Ok(out) if out.status.success() => {
+                        format!("✅ 성장 완료 ({target})")
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let brief: String = err
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("실패")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        format!("⚠️ 학습 실패: {brief}")
+                    }
+                    Err(e) => format!("⚠️ 실행 오류: {e}"),
+                };
+                if let Ok(mut g) = st.lock() {
+                    *g = msg;
+                }
+                flag.store(false, Ordering::SeqCst);
+            });
+            let out = r#"{"started":true,"growing":true,"status":"🌱 백그라운드 학습 시작"}"#;
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &cors,
+                out.as_bytes(),
             );
         }
         ("GET", "/.well-known/agent.json") => {
@@ -1738,6 +1884,8 @@ pub fn serve_with_listener(
         cache: ResponseCache::default(),
         ledger: SavingsLedger::default(),
         distill_count: initial_distill,
+        distill_growing: Arc::new(AtomicBool::new(false)),
+        distill_status: Arc::new(Mutex::new(String::new())),
         shutdown_deadline: None,
     };
     listener
@@ -1892,7 +2040,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
     <span id="savingsBadge" class="pill pill-ok" title="캐시·로컬 우선 캐스케이드로 절감된 누적 비용">💰 절감 대기</span>
-    <span id="distillBadge" class="pill" style="display:none" title="외부/상위 에이전트 답변이 자동 수집되는 내 모델 성장 데이터 (bash scripts/grow_my_models.sh 로 학습)">📚 학습 0건</span>
+    <button id="distillBadge" class="pill pill-btn" type="button" style="display:none" title="매 대화마다 자동 수집·실시간 기억 공유 중! 클릭하면 1건부터 즉시 내 모델 가중치 학습 실행">📚 학습 0건</button>
   </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
@@ -1928,7 +2076,7 @@ const log=document.getElementById('log'),inp=document.getElementById('inp'),send
 const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),quitBtn=document.getElementById('quitBtn');
 const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
 const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),thinkEl=document.getElementById('thinkMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
-let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false;
+let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false,distillPoll=null;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
@@ -1945,11 +2093,27 @@ function refreshSavings(){
   fetch('/v1/distill').then(r=>r.json()).then(d=>{
     if(d&&d.enabled){
       distillBadge.style.display='';
-      distillBadge.textContent=`📚 학습 ${d.count||0}건`;
-      distillBadge.title=`외부 에이전트 답변 자동 수집 중 (${d.path}) — bash scripts/grow_my_models.sh 로 내 모델 성장`;
+      if(d.growing){
+        distillBadge.textContent=d.status||'🌱 학습 중...';
+        if(!distillPoll)distillPoll=setInterval(refreshSavings,3000);
+      }else{
+        if(distillPoll){clearInterval(distillPoll);distillPoll=null;}
+        const suffix=d.status&&d.status.startsWith('✅')?' · ✅':' · 🌱 키우기';
+        distillBadge.textContent=`📚 학습 ${d.count||0}건${d.count>0?suffix:''}`;
+      }
+      distillBadge.title=`매 대화 실시간 기억 공유 + 자동 수집 (${d.path})${d.status?' · '+d.status:''} — 클릭하면 지금 바로 내 모델 학습`;
     }
   }).catch(()=>{});
 }
+distillBadge.onclick=async ()=>{
+  try{
+    distillBadge.textContent='🌱 학습 시작 중...';
+    const r=await fetch('/v1/distill/grow',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:'mid'})});
+    const j=await r.json();
+    if(j.error){distillBadge.textContent=`⚠️ ${j.error.message}`;setTimeout(refreshSavings,3000);return;}
+    refreshSavings();
+  }catch(_){refreshSavings();}
+};
 
 function loadSessions(){
   try{
