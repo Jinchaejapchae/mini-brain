@@ -217,12 +217,15 @@ minibrain-rs serve --model low-q4.gguf --peers minibrain.peers.json --board $B -
 
 `POST /v1/orchestrate`도 `plan_mode` (`"rule"` \| `"llm"` \| `"board"`), `planner`, `plan_strict`, `use_board`(`board`), `workers`, `max_attempts`, `review`, `timeout_ms`를 지원한다. 기본값(`plan_mode: "rule"`, `use_board: false`, `review: false`)은 기존 응답 JSON을 그대로 유지한다.
 
-주의: HTTP 서버(`serve_with_listener`)는 단일 스레드 동기 루프로 동작하므로, `POST /v1/orchestrate`가 처리 중인 동안 외부 피어가 **같은** 서버의 `/v1/board/*`로 역호출하면 교착된다. `plan_mode: "board"`는 `PeerHub` 직접 호출이나 공유 JSON 파일을 여는 별도 프로세스 워커로 연결한다.
+`serve_with_listener`는 `std::thread::scope`로 요청을 동시 처리한다(동시 요청 상한 32건, 초과 시 `503 Service Unavailable`). 로컬 모델 추론(`InferenceSession`)만 `Mutex`로 직렬화하고 `kv_cache_bytes`는 `AtomicUsize`로 추적하므로, `POST /v1/orchestrate`가 외부 피어를 기다리는 동안에도 `/health`와 `/v1/board/*`가 막히지 않으며 `plan_mode: "board"`나 A2A 피어가 **같은** 서버의 `/v1/board/*`로 안전하게 역호출할 수 있다.
+
+`scripts/launch_minibrain_chat.sh`는 기본적으로 `--board minibrain.board.json`을 넘긴다(`MINIBRAIN_BOARD`로 경로 변경, `MINIBRAIN_BOARD=""`로 비활성화). 웹 UI(`GET /`)는 `board_enabled: true`일 때 헤더에 작업판 배지와 팝오버(작업 목록·재시도·성적표 탭, `@team`/`/plan`용 `plan_mode` 선택 및 자동 검토 토글)를 표시한다.
 
 ### MCP
 
 `minibrain-rs mcp --model ... --board minibrain.board.json`로 띄우면 기존 6개 도구에 더해 9개 보드 도구(총 15개)가 노출된다:
 `minibrain_board_list / add / claim / heartbeat / complete / fail / requeue / review / scorecard`.
+`minibrain_orchestrate`도 `plan_mode`, `planner`, `plan_strict`, `review`, `use_board`, `workers`, `max_attempts`, `timeout_ms`를 지원하며, `minibrain-rs agent-config --model ... --board <board.json>`으로 `mcpServers.minibrain.args`와 `start_command`에 `--board`가 포함된 설정 JSON을 바로 출력할 수 있다.
 Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일감을 집고 검토·성적표 조회까지 수행할 수 있다.
 `--board`를 주지 않으면 도구 목록은 예전과 같다(6개).
 
@@ -245,6 +248,7 @@ Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일�
   v1 파일 로드 및 v2 업그레이드, 자동 검토 생성·반려 피드백·3회 상한, 성적표 기반 claim 우선순위, `parse_review_verdict`.
 - `planner.rs`: `PLAN_GBNF`, 펜스/`<think>` 파싱, `needs_review` 플래그, 보드 계획 실행 및 실패 처리.
 - `orchestrator.rs`: 선행 결과 전달, 일시 오류 재시도, 영구 실패 보고, 자동 검토 반려 → 피드백 재시도 → 승인 및 성적표 집계.
-- `mcp.rs`: 도구 목록(6/15개), claim·complete·fail·list·requeue·review·scorecard 왕복.
+- `mcp.rs`: 도구 목록(6/15개) 및 `minibrain_orchestrate` 확장 스키마, claim·complete·fail·list·requeue·review·scorecard 왕복.
 - `tests/integration.rs`: 프로세스 8개 동시 `board claim`, 남의 임대로 `complete` 거절, `work --once`, `orchestrate --board` / `--plan-mode`,
-  HTTP `/v1/board/*` CRUD·검토·성적표·비활성 `400`·`POST /v1/orchestrate` `plan_mode` 및 폴백.
+  HTTP `/v1/board/*` CRUD·검토·성적표·비활성 `400`·`POST /v1/orchestrate` `plan_mode` 및 폴백,
+  오케스트레이션 중 동시 `/health`·`/v1/board/tasks` 역호출, 웹 UI 작업판 마크업, `agent-config --board` 및 MCP `minibrain_orchestrate` `plan_mode`.

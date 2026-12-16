@@ -2698,3 +2698,276 @@ fn http_server_board_review_scorecard_and_orchestrate_plan_mode() {
     handle.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_server_concurrent_board_callback_and_ui_markup() {
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{parse_json, serve_with_listener, JsonVal, ServeConfig};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let dir = std::env::temp_dir().join(format!("minibrain_http_conc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let board_path = dir.join("board.json");
+    let started = dir.join("started");
+    let release = dir.join("release");
+    let cb_health = dir.join("cb_health.json");
+    let cb_tasks = dir.join("cb_tasks.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let stub = dir.join("cb_planner.sh");
+    let script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\ntouch \"{}\"\ncurl -fsS --max-time 5 \"http://127.0.0.1:{}/health\" > \"{}\"\ncurl -fsS --max-time 5 \"http://127.0.0.1:{}/v1/board/tasks\" > \"{}\"\nfor _ in $(seq 1 100); do\n  [ -f \"{}\" ] && break\n  sleep 0.05\ndone\nprintf '%s\\n' '[{{\"title\":\"s1\",\"prompt\":\"first\",\"capability\":\"research\",\"deps\":[]}}]'\n",
+        started.display(),
+        addr.port(),
+        cb_health.display(),
+        addr.port(),
+        cb_tasks.display(),
+        release.display(),
+    );
+    fs::write(&stub, script).unwrap();
+
+    let peers = PeerHub::from_json(&format!(
+        "{{\"peers\":[{{\"name\":\"cb-planner\",\"kind\":\"cli\",\"command\":\"bash\",\"args\":[\"{}\"],\"prompt_mode\":\"stdin\",\"capabilities\":[\"planning\"],\"priority\":90,\"enabled\":true}}]}}",
+        stub.display()
+    ))
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_bg, model_bg, tok_bg, bp_bg) = (
+        Arc::clone(&stop),
+        Arc::clone(&model),
+        Arc::clone(&tok),
+        board_path.clone(),
+    );
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers,
+            vault_dir: None,
+            distill_path: None,
+            board_path: Some(bp_bg),
+            auto_shutdown: false,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let orch_body = r#"{"task":"concurrent callback","plan_mode":"board","planner":"cb-planner","max_tokens":4,"temperature":0}"#;
+    let orch_thread = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let req = format!(
+            "POST /v1/orchestrate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{orch_body}",
+            orch_body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.is_file() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.is_file(), "stub planner did not start in time");
+
+    // While POST /v1/orchestrate is blocked in cb-planner, /health, /v1/board/tasks, and / must stay responsive.
+    let h = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(
+        h.starts_with("HTTP/1.1 200") && h.contains("\"board_enabled\":true"),
+        "{h}"
+    );
+    let bt = send_raw("GET /v1/board/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(
+        bt.starts_with("HTTP/1.1 200") && bt.contains("\"planning\""),
+        "{bt}"
+    );
+    let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(ui.starts_with("HTTP/1.1 200"), "{ui}");
+    for needle in ["boardBadge", "boardPanel", "planMode", "reviewMode"] {
+        assert!(ui.contains(needle), "Web UI missing {needle}");
+    }
+
+    fs::write(&release, "ok").unwrap();
+    let orch_resp = orch_thread.join().unwrap();
+    assert!(orch_resp.starts_with("HTTP/1.1 200"), "{orch_resp}");
+    let (_, body) = orch_resp.split_once("\r\n\r\n").unwrap();
+    let v = parse_json(body).unwrap();
+    let o = v.as_obj().unwrap();
+    assert_eq!(o.get("plan_mode").and_then(JsonVal::as_str), Some("board"));
+    assert_eq!(
+        o.get("planner").and_then(JsonVal::as_str),
+        Some("cb-planner")
+    );
+
+    let cb_h = fs::read_to_string(&cb_health).unwrap();
+    assert!(cb_h.contains("\"board_enabled\":true"), "{cb_h}");
+    let cb_t = fs::read_to_string(&cb_tasks).unwrap();
+    assert!(cb_t.contains("\"tasks\""), "{cb_t}");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_config_board_and_mcp_orchestrate_plan_mode() {
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::mcp::{run_mcp_io, McpConfig};
+    use minibrain_rs::server::{parse_json, JsonVal};
+    use std::io::Cursor;
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let dir = std::env::temp_dir().join(format!("minibrain_mcp_pm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let model_path = dir.join("tiny.gguf");
+    let board_path = dir.join("board.json");
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    fs::write(&model_path, &bytes).unwrap();
+
+    // 1. agent-config without --board omits --board; with --board includes it in both fields.
+    let plain = Command::new(bin)
+        .args(["agent-config", "--model"])
+        .arg(&model_path)
+        .args(["--port", "9001"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_str = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_str.contains("--board"), "{plain_str}");
+
+    let with_b = Command::new(bin)
+        .args(["agent-config", "--model"])
+        .arg(&model_path)
+        .args(["--port", "9001", "--board"])
+        .arg(&board_path)
+        .output()
+        .unwrap();
+    assert!(with_b.status.success());
+    let wb_str = String::from_utf8_lossy(&with_b.stdout);
+    let wb_json = parse_json(&wb_str).unwrap();
+    let args = wb_json
+        .as_obj()
+        .unwrap()
+        .get("mcpServers")
+        .and_then(JsonVal::as_obj)
+        .unwrap()
+        .get("minibrain")
+        .and_then(JsonVal::as_obj)
+        .unwrap()
+        .get("args")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    let args_s: Vec<&str> = args.iter().filter_map(JsonVal::as_str).collect();
+    assert!(args_s.contains(&"--board"), "{args_s:?}");
+    let start_cmd = wb_json
+        .as_obj()
+        .unwrap()
+        .get("openai_compatible")
+        .and_then(JsonVal::as_obj)
+        .unwrap()
+        .get("start_command")
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    assert!(start_cmd.contains("--board "), "{start_cmd}");
+
+    // 2. MCP minibrain_orchestrate: invalid plan_mode, strict error, llm fallback.
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = LlamaModel::from_gguf(gf, None).unwrap();
+    let tok = Tokenizer::from_gguf(model.gguf()).unwrap();
+    let mcfg = McpConfig {
+        threads: 1,
+        default_raw: false,
+        seed: 7,
+        peers: PeerHub::default(),
+        board: Some(board_path),
+    };
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"minibrain_orchestrate\",\"arguments\":{\"task\":\"hi\",\"plan_mode\":\"bogus\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"minibrain_orchestrate\",\"arguments\":{\"task\":\"hi\",\"plan_mode\":\"llm\",\"plan_strict\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"minibrain_orchestrate\",\"arguments\":{\"task\":\"[research] a ; [code] b\",\"plan_mode\":\"llm\"}}}\n"
+    );
+    let mut out = Vec::new();
+    run_mcp_io(Cursor::new(input.as_bytes()), &mut out, &model, &tok, &mcfg).unwrap();
+    let out_str = String::from_utf8(out).unwrap();
+    let lines: Vec<JsonVal> = out_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| parse_json(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{out_str}");
+    assert_eq!(
+        lines[0]
+            .as_obj()
+            .unwrap()
+            .get("error")
+            .and_then(JsonVal::as_obj)
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_f64),
+        Some(-32602.0)
+    );
+    assert_eq!(
+        lines[1]
+            .as_obj()
+            .unwrap()
+            .get("result")
+            .and_then(JsonVal::as_obj)
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    let r2 = lines[2]
+        .as_obj()
+        .unwrap()
+        .get("result")
+        .and_then(JsonVal::as_obj)
+        .unwrap();
+    assert_eq!(r2.get("isError").and_then(JsonVal::as_bool), Some(false));
+    let txt = r2.get("content").and_then(JsonVal::as_arr).unwrap()[0]
+        .as_obj()
+        .unwrap()
+        .get("text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    let payload = parse_json(txt).unwrap();
+    let po = payload.as_obj().unwrap();
+    assert_eq!(po.get("plan_mode").and_then(JsonVal::as_str), Some("llm"));
+    assert_eq!(
+        po.get("planner").and_then(JsonVal::as_str),
+        Some("rule-fallback")
+    );
+    assert_eq!(po.get("subtask_count").and_then(JsonVal::as_f64), Some(2.0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
