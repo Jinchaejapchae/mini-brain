@@ -133,6 +133,7 @@ def test_recipe_by_steps_validation():
 
 
 def test_cli_picks_the_recipe_from_steps_unless_flags_are_given(monkeypatch):
+    monkeypatch.setattr(tiers, "_iter_entry_points", lambda: [])
     low = tiers.CORE_PROFILES["low"]
     a = _parse(["--tier", "low", "--steps", "2400"], monkeypatch)
     assert (a.lr, a.warmup_ratio, a.min_lr_ratio) == (3e-3, 0.1, 0.1)

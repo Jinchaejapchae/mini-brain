@@ -272,6 +272,7 @@ def test_registry_cache_survives_id_reuse_of_freed_entry_points(monkeypatch):
 
 
 def test_registry_cache_notices_core_profile_patch(monkeypatch):
+    monkeypatch.setattr(tiers, "_iter_entry_points", lambda: [])
     assert tiers.get_profiles()["mid"].note == tiers.CORE_PROFILES["mid"].note
     monkeypatch.setitem(tiers.CORE_PROFILES, "mid", replace(tiers.CORE_PROFILES["mid"], note="patched"))
     assert tiers.get_profiles()["mid"].note == "patched"
