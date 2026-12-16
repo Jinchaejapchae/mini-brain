@@ -14,3 +14,7 @@ build/
 dist/
 runs/
 *.gguf
+minibrain.peers.json
+minibrain.board.json
+minibrain.board.json.lock*
+minibrain.board.json.tmp.*
