@@ -1,7 +1,7 @@
 # 공유 작업판 (Task Board) 설계
 
 여러 에이전트가 한 곳에 놓인 일감을 **집어 가고**, 결과를 **남기고**, 실패하면 **다시 올리는** 작업판이다.
-`rust/src/board.rs`에 구현되어 있고, `orchestrate --board`, `board` CLI, MCP `minibrain_board_*` 도구로 쓴다.
+`rust/src/board.rs`에 구현되어 있고, `orchestrate --board`, `board` CLI, MCP `minibrain_board_*` 도구, HTTP `/v1/board/*` 엔드포인트(`serve --board`)로 쓴다.
 
 ## 1. 왜 필요한가
 
@@ -38,8 +38,13 @@ BoardTask
   status           pending | running | done | failed
   assignee         Option   running이면 임대 보유자, done/failed면 마지막 담당자
   lease_until_ms   u64      running일 때 임대 만료 시각 (epoch ms), 아니면 0
+  started_ms       u64      running일 때 현재 시도 시작 시각 (epoch ms), 아니면 0
   attempts         u32      claim 횟수 = 시도 횟수
   max_attempts     u32      이 횟수를 다 쓰면 failed
+  needs_review     bool     true면 done 시 capability="review" 검토 작업을 자동 생성 (최대 3회)
+  review_of        Option   자동 생성된 검토 작업이 가리키는 원본 작업 id
+  feedback         Option   requeue / 검토 반려 시 전달되는 의견 (다음 실행 프롬프트에 첨부)
+  cost_usd         Option   마지막 시도의 추정/실제 비용 (USD)
   result / error   Option
   created_ms / updated_ms
 ```
@@ -62,7 +67,7 @@ BoardTask
 ```
 
 - `release`: 임대를 반납하고 `pending`으로 되돌린다. 이번 claim으로 늘어난 시도 횟수도 되돌린다.
-- `requeue`: `failed` 작업을 시도 횟수 0으로 되살린다. 의존 실패로 같이 떨어진 후속 작업도 함께 되살린다.
+- `requeue`: `failed` 또는 `done` 작업을 시도 횟수 0으로 `pending`에 되돌린다. 선택적 `feedback`을 붙이면 다음 실행 프롬프트에 `Previous attempt feedback (address these issues):`로 포함된다. `failed`였던 경우에만 의존 실패로 같이 떨어진 후속 작업도 함께 되살린다.
 
 ## 3. 핵심 동작
 
@@ -73,8 +78,8 @@ BoardTask
 1. **임대 만료 회수**: `running`인데 `lease_until_ms <= now`인 작업을 `pending`으로 돌린다
    (시도 횟수를 이미 다 썼으면 `failed` + 의존 작업 연쇄 실패).
 2. **후보 고르기**: `pending` + 의존 모두 `done` + 에이전트 능력이 작업 능력을 포함 (+ `group` 필터).
-3. **우선순위**: `preferred_agent`가 나인 작업 먼저, 그다음 id가 작은(오래된) 작업.
-4. 고른 작업을 `running`으로 바꾸고 `assignee`, `lease_until_ms = now + lease`, `attempts += 1`.
+3. **우선순위**: `preferred_agent`가 나인 작업 먼저 → 성적표(`scorecard`)의 `(agent, capability)` 점수 내림차순(미기록은 기본 0.5) → id가 작은(오래된) 작업.
+4. 고른 작업을 `running`으로 바꾸고 `assignee`, `lease_until_ms = now + lease`, `started_ms = now`, `attempts += 1`.
 
 에이전트 능력이 비어 있거나 `all`이면 모든 능력을 받는다 (`PeerConfig.capabilities`와 같은 규칙).
 
@@ -84,10 +89,13 @@ BoardTask
   원래 에이전트의 보고는 `lease lost` 오류로 거절된다. 결과가 두 번 기록되는 일이 없다.
 - `heartbeat`는 오래 걸리는 작업의 임대를 연장한다.
 - `fail`은 시도가 남았으면 `pending`으로(재시도), 다 썼으면 `failed` + 연쇄 실패.
+- `complete_with` / `fail_with` / 임대 만료 회수는 모두 `scorecard`에 `(executed_by 또는 assignee, capability)` 실적을 누적한다.
+- `needs_review: true`인 비검토 작업이 완료되면 같은 그룹에 `capability="review"`, `deps=[원본 id]`, `review_of=Some(원본 id)` 작업이 원자적으로 추가된다 (`MAX_AUTO_REVIEW_ROUNDS = 3`).
+- `submit_review`는 검토 작업을 `done`으로 마치고, 반려(`approved=false`) 시 원본 작업을 `feedback`과 함께 원자적으로 `requeue`한다. `orchestrator`와 `board work`는 검토 응답 첫 줄의 `REJECT` 여부를 `parse_review_verdict`로 판별한다(`<think>` 제거).
 
-### 의존 결과 전달
+### 의존 결과 · 피드백 전달
 
-`prompt_with_dependency_results`는 작업 프롬프트 앞에 선행 작업들의 결과를 붙인다
+`prompt_with_dependency_results`는 작업 프롬프트 앞에 선행 작업들의 결과와 `feedback`(`deps`가 비어 있어도 포함)을 붙인다
 (작업당 최대 4,000자). 그래서 "코드 짜기"는 "조사" 결과를 보고 일한다.
 
 ```text
@@ -120,14 +128,15 @@ SQLite를 쓰면 `rusqlite` + 번들 C 라이브러리가 들어와 "Zero-depend
 3. **죽은 잠금 정리**: 잠금 파일이 30초보다 오래되면(정상 임계 구역은 몇 ms) 잠금을 가진 프로세스가 죽은 것으로 본다.
    고유 이름으로 `rename`해서 한 명만 치우게 하고, 치운 게 사실 새 잠금이었으면 `hard_link`로 되돌린다.
 
-파일 형식 (`version`이 지원 버전보다 크면 열지 않는다):
+파일 형식은 v2다 (`version`이 지원 버전보다 크면 열지 않으며, 기존 v1 파일은 누락 필드를 기본값으로 읽어 정상 호환되고 저장 시 v2로 갱신된다):
 
 ```json
-{"version":1,"next_id":4,"tasks":[
+{"version":2,"next_id":4,"tasks":[
 {"id":1,"group":"","title":"research it","prompt":"...","capability":"research","preferred_agent":null,
- "deps":[],"status":"done","assignee":"proc3","lease_until_ms":0,"attempts":1,"max_attempts":3,
+ "deps":[],"status":"done","assignee":"proc3","lease_until_ms":0,"started_ms":0,"attempts":1,"max_attempts":3,
+ "needs_review":false,"review_of":null,"feedback":null,"cost_usd":null,
  "result":"...","error":null,"created_ms":1765700000000,"updated_ms":1765700001234}
-]}
+],"scorecard":{"entries":[]}}
 ```
 
 한계: 모든 변경이 파일 전체를 다시 쓰므로 수만 건 이상이나 초당 수백 건 이상의 claim에는 맞지 않는다.
@@ -163,47 +172,79 @@ SQLite를 쓰면 `rusqlite` + 번들 C 라이브러리가 들어와 "Zero-depend
 B=minibrain.board.json   # --board 생략 시 기본값
 
 minibrain-rs board add --board $B --prompt "SIMD 벤치마크 조사" --capability research        # → 1
-minibrain-rs board add --board $B --prompt "AVX2 커널 구현" --capability code --deps 1       # → 2
+minibrain-rs board add --board $B --prompt "AVX2 커널 구현" --capability code --deps 1 --review  # → 2 (완료 시 자동 검토 생성)
 minibrain-rs board list --board $B
 
-# 에이전트 쪽: 집기 → 결과 보고
+# 에이전트 쪽: 집기 → 결과 보고 / 검토
 minibrain-rs board claim --board $B --agent claude --caps code,research   # {"task":{...},"run_prompt":"..."} 또는 {"task":null}
-minibrain-rs board complete --board $B --id 1 --agent claude --result-file out.md
-minibrain-rs board fail --board $B --id 2 --agent claude --error "컴파일 실패"
+minibrain-rs board complete --board $B --id 1 --agent claude --result-file out.md [--cost-usd 0.002]
+minibrain-rs board fail --board $B --id 2 --agent claude --error "컴파일 실패" [--cost-usd 0.001]
 minibrain-rs board heartbeat --board $B --id 2 --agent claude --lease-sec 600
-minibrain-rs board requeue --board $B --id 2
+minibrain-rs board requeue --board $B --id 2 --feedback "빈 입력 예외 처리 추가"
+minibrain-rs board review --board $B --id 3 --agent reviewer --reject --feedback "테스트 누락"
+minibrain-rs board scorecard --board $B [--json]
 
-# 상주 워커: 피어 허브 + 로컬 모델로 작업판을 계속 비운다
+# 상주 워커: 피어 허브 + 로컬 모델로 작업판을 계속 비운다 (검토 판별·성적표 라우팅 포함)
 minibrain-rs board work --board $B --agent mb-1 --model low-q4.gguf --peers minibrain.peers.json --idle-exit-sec 60
 
-# 기존 orchestrate를 작업판 위에서
+# 기존 orchestrate를 작업판 위에서 (자동 검토·LLM/보드 계획 포함)
 minibrain-rs orchestrate --model low-q4.gguf --peers minibrain.peers.json \
-  --task "[research] SIMD 비교 ; [code] 커널 작성" --board $B --workers 2 --json
+  --task "[research] SIMD 비교 ; [code] 커널 작성" --board $B --workers 2 --review --json
+
+# HTTP 서버에 작업판 연결
+minibrain-rs serve --model low-q4.gguf --peers minibrain.peers.json --board $B --port 8787
 ```
+
+### HTTP (`/v1/board/*` & `POST /v1/orchestrate`)
+
+`serve --board <board.json>`으로 실행하면 아래 엔드포인트가 활성화되며(`--board` 미지정 시 `400 Bad Request`), `GET /health`에 `board_enabled: true`, `GET /.well-known/agent.json`에 `capabilities.task_board: true` 및 `endpoints.board` / `endpoints.board_scorecard`가 노출된다.
+
+| 메서드 / 경로 | 설명 |
+| --- | --- |
+| `GET /v1/board` | 작업판 전체 v2 JSON (작업 목록 + `scorecard`) |
+| `GET /v1/board/tasks?status=&group=` | 상태·그룹 필터링된 작업 목록과 `counts` |
+| `GET /v1/board/tasks/<id>` | 단일 작업 조회 (`404` 미존재) |
+| `POST /v1/board/tasks` | 단일 작업 추가 (`needs_review`, `deps`, `max_attempts` 등) |
+| `POST /v1/board/plan` | DAG 계획 일괄 추가 (`nodes` 또는 `tasks`, `group`, `max_attempts`, `needs_review`) |
+| `POST /v1/board/claim` | 다음 준비 작업 원자적 임대 (`run_prompt` 포함) |
+| `POST /v1/board/tasks/<id>/heartbeat` | 임대 연장 |
+| `POST /v1/board/tasks/<id>/release` | 임대 반납 |
+| `POST /v1/board/tasks/<id>/complete` | 완료 보고 (`executed_by`, `cost_usd`, 반환에 `review_task_id`) |
+| `POST /v1/board/tasks/<id>/fail` | 실패 보고 (`executed_by`, `cost_usd`) |
+| `POST /v1/board/tasks/<id>/requeue` | `failed`/`done` 재대기 (`feedback` 선택) |
+| `POST /v1/board/tasks/<id>/review` | 검토 판정 제출 (`approved`, `feedback`, `cost_usd`) |
+| `GET /v1/board/scorecard` | `(agent, capability)` 성적표 조회 |
+
+`POST /v1/orchestrate`도 `plan_mode` (`"rule"` \| `"llm"` \| `"board"`), `planner`, `plan_strict`, `use_board`(`board`), `workers`, `max_attempts`, `review`, `timeout_ms`를 지원한다. 기본값(`plan_mode: "rule"`, `use_board: false`, `review: false`)은 기존 응답 JSON을 그대로 유지한다.
+
+주의: HTTP 서버(`serve_with_listener`)는 단일 스레드 동기 루프로 동작하므로, `POST /v1/orchestrate`가 처리 중인 동안 외부 피어가 **같은** 서버의 `/v1/board/*`로 역호출하면 교착된다. `plan_mode: "board"`는 `PeerHub` 직접 호출이나 공유 JSON 파일을 여는 별도 프로세스 워커로 연결한다.
 
 ### MCP
 
-`minibrain-rs mcp --model ... --board minibrain.board.json`로 띄우면 기존 6개 도구에 더해
-`minibrain_board_list / add / claim / heartbeat / complete / fail`이 나온다.
-Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일감을 집고 결과를 남길 수 있다.
-`--board`를 주지 않으면 도구 목록은 예전과 같다.
+`minibrain-rs mcp --model ... --board minibrain.board.json`로 띄우면 기존 6개 도구에 더해 9개 보드 도구(총 15개)가 노출된다:
+`minibrain_board_list / add / claim / heartbeat / complete / fail / requeue / review / scorecard`.
+Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일감을 집고 검토·성적표 조회까지 수행할 수 있다.
+`--board`를 주지 않으면 도구 목록은 예전과 같다(6개).
 
 ## 7. 다음 단계가 올라갈 자리
 
-| 개선 | 작업판에서 붙는 곳 |
+| 개선 | 상태 및 구현 위치 |
 | --- | --- |
 | **1. LLM 계획** | **구현 완료** (`rust/src/grammar.rs`, `rust/src/planner.rs`). `orchestrate --plan-mode llm`은 로컬 모델을 `PLAN_GBNF` 문법으로 제한해 `[{title,prompt,capability,deps:[인덱스]}]` JSON을 생성하고 `validate_plan` → `run_plan_on_board`로 실행한다. `--plan-mode board [--planner <peer>]`는 `capability="planning"` 작업을 작업판에 올려 피어나 외부 워커가 계획을 짜게 하며, 파싱·검증 실패 시 `--plan-strict`가 없으면 규칙 기반 분해로 폴백한다. |
-| **4. 검토 에이전트** | 작업이 `done`이 되면 `capability="review"`, `deps=[원 작업]`인 검토 작업을 자동으로 추가한다. 검토가 "틀림"이면 원 작업을 다시 올린다. 지금 `requeue`는 `failed`만 받으므로, 이때 `done → pending` 전이와 검토 의견을 프롬프트에 붙이는 필드(`feedback`)를 더한다. 형식 버전을 2로 올리고 v1 파일은 그대로 읽는다. |
-| **5. 성적표 분배** | 각 `complete`/`fail`에 `assignee`·`attempts`·소요 시간이 남는다. 이를 `cost.rs`의 `SavingsLedger` 옆에 에이전트×능력별 성공률·평균 시간·비용으로 쌓고, `claim`의 우선순위(지금은 `preferred_agent` → id)에 "이 능력에서 실적이 좋은 에이전트에게 먼저" 규칙을 더한다. 그전까지는 `preferred_agent`로 수동 지정. |
-| **3. git worktree** | 코드 작업의 `result`에 브랜치 이름을 남기고, 합치기는 "테스트 통과" 검토 작업을 `deps`로 둔다. 작업판 쪽 변경은 필요 없다. |
-| HTTP | `serve`에 `GET/POST /v1/board/*`를 더하면 A2A 피어가 같은 작업판을 쓴다. 이번 범위에는 넣지 않았다. |
+| **4. 검토 에이전트** | **구현 완료** (`rust/src/board.rs`, `orchestrator.rs`, `planner.rs`, `main.rs`, `mcp.rs`, `server.rs`). 파일 형식을 v2로 올렸고(v1 호환), `needs_review: true`인 작업이 `done`이 되면 `capability="review"`, `deps=[원본]` 검토 작업을 최대 3회 자동 생성한다. `requeue`는 `done`/`failed` 모두 허용하며 `feedback`을 다음 실행 프롬프트에 첨부한다. `submit_review`와 `parse_review_verdict`로 승인·반려를 처리한다. |
+| **5. 성적표 분배** | **구현 완료** (`rust/src/cost.rs`, `board.rs`, `orchestrator.rs`, `main.rs`, `mcp.rs`, `server.rs`). `AgentScorecard`가 `(agent, capability)`별 성공/실패·총 소요 시간·총 비용을 v2 작업판 안에 영속화하고, 라플라스 스무딩과 지연/비용 패널티(각 최대 0.10)를 적용한 `[0, 1]` 점수로 `claim` 우선순위와 `run_plan_on_board` 피어 선택을 결정한다. |
+| **3. git worktree** | 규약 사항: 코드 작업의 `result`에 브랜치 이름을 남기고, 합치기는 "테스트 통과" 검토 작업을 `deps`로 둔다. 작업판 쪽 변경은 필요 없다. |
+| **HTTP & `/v1/orchestrate`** | **구현 완료** (`rust/src/server.rs`, `main.rs`). `serve --board`로 `/v1/board/*` REST API와 `/health`·`agent.json` 메타데이터를 노출하고, `POST /v1/orchestrate`에 `plan_mode`·`review`·`use_board` 등을 공용 `planner::resolve_plan`으로 연결했다. |
 
 ## 8. 테스트
 
-- `board.rs` 단위 테스트: 의존 순서, 능력 매칭과 선호 에이전트, 임대 만료 후 이어받기와 늦은 보고 거절,
+- `cost.rs`: `AgentScorecard` 지표 누적·순위·JSON 왕복.
+- `board.rs`: 의존 순서, 능력 매칭과 선호 에이전트, 임대 만료 후 이어받기와 늦은 보고 거절,
   재시도 → 영구 실패 → 연쇄 실패 → `requeue` 복구, 마지막 시도에서 임대 만료, 스레드 8개 동시 claim(중복 0),
-  파일 핸들 6개 동시 claim과 재시작 후 유지, 죽은 잠금 정리와 살아 있는 잠금 대기, 깨진 파일 거절.
-- `orchestrator.rs`: 작업판 위 실행에서 선행 결과 전달, 일시 오류 재시도, 영구 실패 보고.
-- `mcp.rs`: 도구 목록(6/12개), claim·complete·fail·list 왕복.
-- `tests/integration.rs`: **프로세스 8개가 동시에 `board claim`** → 준비된 6건이 정확히 한 번씩, 의존 작업은 대기.
-  남의 임대로 `complete` 거절, `work --once`, `orchestrate --board` 종단 실행.
+  파일 핸들 6개 동시 claim과 재시작 후 유지, 죽은 잠금 정리와 살아 있는 잠금 대기, 깨진 파일 거절,
+  v1 파일 로드 및 v2 업그레이드, 자동 검토 생성·반려 피드백·3회 상한, 성적표 기반 claim 우선순위, `parse_review_verdict`.
+- `planner.rs`: `PLAN_GBNF`, 펜스/`<think>` 파싱, `needs_review` 플래그, 보드 계획 실행 및 실패 처리.
+- `orchestrator.rs`: 선행 결과 전달, 일시 오류 재시도, 영구 실패 보고, 자동 검토 반려 → 피드백 재시도 → 승인 및 성적표 집계.
+- `mcp.rs`: 도구 목록(6/15개), claim·complete·fail·list·requeue·review·scorecard 왕복.
+- `tests/integration.rs`: 프로세스 8개 동시 `board claim`, 남의 임대로 `complete` 거절, `work --once`, `orchestrate --board` / `--plan-mode`,
+  HTTP `/v1/board/*` CRUD·검토·성적표·비활성 `400`·`POST /v1/orchestrate` `plan_mode` 및 폴백.
