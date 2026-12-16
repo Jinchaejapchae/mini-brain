@@ -17,6 +17,7 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+export MINIBRAIN_REPO_DIR="${REPO_DIR}"
 RUST_BIN="${REPO_DIR}/rust/target/release/minibrain-rs"
 PORT="${MINIBRAIN_PORT:-8787}"
 PEERS_JSON="${MINIBRAIN_PEERS:-${REPO_DIR}/minibrain.peers.json}"
