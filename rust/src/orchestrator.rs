@@ -12,8 +12,13 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::board::{now_ms, AgentSpec, PlanNode, TaskBoard, TaskStatus, DEFAULT_LEASE_MS};
+use crate::board::{
+    now_ms, parse_review_verdict, AgentSpec, CompleteOptions, PlanNode, TaskBoard, TaskStatus,
+    DEFAULT_LEASE_MS,
+};
+use crate::cost::estimate_agent_cost_usd;
 use crate::hub::{infer_capability, HandoffAttempt, HandoffPacket, PeerHub};
+use crate::planner::PlanMode;
 use crate::server::json_escape;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +403,8 @@ pub struct BoardOrchestrateConfig {
     pub timeout_ms: u64,
     /// Board group for this run; `None` generates a unique one.
     pub group: Option<String>,
+    /// Automatically request a `capability="review"` task when each non-review subtask completes.
+    pub auto_review: bool,
 }
 
 impl Default for BoardOrchestrateConfig {
@@ -410,6 +417,7 @@ impl Default for BoardOrchestrateConfig {
             poll_ms: 10,
             timeout_ms: 0,
             group: None,
+            auto_review: false,
         }
     }
 }
@@ -436,6 +444,7 @@ pub fn subtasks_to_plan(plan: &[SubTask]) -> Vec<PlanNode> {
             capability: st.capability.clone(),
             preferred_agent: st.preferred_peer.clone(),
             deps: Vec::new(),
+            needs_review: false,
         })
         .collect()
 }
@@ -487,6 +496,35 @@ struct RunMeta {
     attempts: Vec<HandoffAttempt>,
 }
 
+/// Pick the highest-scoring enabled peer in `hub` that handles `capability` using the board's
+/// persisted scorecard, returning `None` when no peer strictly beats the neutral prior.
+pub fn select_scorecard_peer(
+    hub: &PeerHub,
+    board: &TaskBoard,
+    capability: &str,
+) -> Result<Option<String>, String> {
+    if hub.peers.is_empty() {
+        return Ok(None);
+    }
+    let cap = capability.trim().to_ascii_lowercase();
+    let candidates: Vec<&str> = hub
+        .peers
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && (p.capabilities.is_empty()
+                    || p.capabilities
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&cap) || c.eq_ignore_ascii_case("all")))
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    Ok(board.scorecard()?.best_agent_for(&cap, &candidates))
+}
+
 /// Put an arbitrary task graph (`deps` are plan indices) on `board` and run it to completion.
 ///
 /// Each worker claims a ready task in this run's group, runs it through
@@ -507,7 +545,17 @@ where
 {
     let t0 = Instant::now();
     let group = cfg.group.clone().unwrap_or_else(new_group_id);
-    let task_ids = board.add_plan(&group, nodes, cfg.max_attempts)?;
+    let effective_nodes: Vec<PlanNode> = nodes
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            if cfg.auto_review && !n.capability.eq_ignore_ascii_case("review") {
+                n.needs_review = true;
+            }
+            n
+        })
+        .collect();
+    let task_ids = board.add_plan(&group, &effective_nodes, cfg.max_attempts)?;
 
     let workers = if !cfg.base.parallel {
         1
@@ -544,10 +592,15 @@ where
             };
             let st_t0 = Instant::now();
             let prompt = board.prompt_with_dependency_results(&bt)?;
+            let requested_peer = if bt.preferred_agent.is_some() {
+                bt.preferred_agent.clone()
+            } else {
+                select_scorecard_peer(hub, board, &bt.capability)?
+            };
             let packet = HandoffPacket {
                 task: prompt,
                 context_summary: context_summary.to_string(),
-                requested_peer: bt.preferred_agent.clone(),
+                requested_peer,
                 target_capability: Some(bt.capability.clone()),
                 source_agent: cfg.base.source_agent.clone(),
             };
@@ -559,7 +612,18 @@ where
             });
             match res {
                 Ok(r) => {
-                    board.complete(bt.id, &name, &r.reply)?;
+                    let peer_cfg = hub.peers.iter().find(|p| p.name == r.handled_by);
+                    let cost = estimate_agent_cost_usd(peer_cfg, &packet.task, &r.reply);
+                    let opts = CompleteOptions {
+                        executed_by: Some(&r.handled_by),
+                        cost_usd: Some(cost),
+                    };
+                    if bt.review_of.is_some() {
+                        let (approved, feedback) = parse_review_verdict(&r.reply);
+                        board.submit_review(bt.id, &name, approved, feedback.as_deref(), opts)?;
+                    } else {
+                        board.complete_with(bt.id, &name, &r.reply, opts)?;
+                    }
                     meta.lock()
                         .map_err(|_| "orchestrator meta mutex poisoned".to_string())?
                         .insert(
@@ -574,7 +638,7 @@ where
                         );
                 }
                 Err(e) => {
-                    board.fail(bt.id, &name, &e)?;
+                    board.fail_with(bt.id, &name, &e, CompleteOptions::default())?;
                 }
             }
         }
@@ -701,6 +765,32 @@ pub fn format_board_orchestration_json(run: &BoardOrchestration) -> String {
         json_escape(&run.group),
         ids.join(","),
         failed.join(","),
+        &base[1..]
+    )
+}
+
+/// JSON for a planned board run: adds `plan_mode`, `planner`, `planning_task_id`, and
+/// optional `plan_fallback` to [`format_board_orchestration_json`].
+pub fn format_planned_board_orchestration_json(
+    run: &BoardOrchestration,
+    mode: PlanMode,
+    planner: &str,
+    planning_task_id: Option<u64>,
+    fallback_reason: Option<&str>,
+) -> String {
+    let base = format_board_orchestration_json(run);
+    let tid = planning_task_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let fb = match fallback_reason {
+        Some(reason) => format!(",\"plan_fallback\":\"{}\"", json_escape(reason)),
+        None => String::new(),
+    };
+    format!(
+        "{{\"plan_mode\":\"{}\",\"planner\":\"{}\",\"planning_task_id\":{}{fb},{}",
+        mode.as_str(),
+        json_escape(planner),
+        tid,
         &base[1..]
     )
 }
@@ -832,6 +922,7 @@ mod tests {
                 capability: "research".into(),
                 preferred_agent: None,
                 deps: vec![],
+                needs_review: false,
             },
             PlanNode {
                 title: "code".into(),
@@ -839,6 +930,7 @@ mod tests {
                 capability: "code".into(),
                 preferred_agent: None,
                 deps: vec![0],
+                needs_review: false,
             },
             PlanNode {
                 title: "flaky".into(),
@@ -846,6 +938,7 @@ mod tests {
                 capability: "general".into(),
                 preferred_agent: None,
                 deps: vec![],
+                needs_review: false,
             },
         ];
         let flaky_calls = std::sync::atomic::AtomicUsize::new(0);
@@ -906,5 +999,75 @@ mod tests {
         assert_eq!(res.failed.len(), 1);
         assert!(res.result.final_reply.contains("Failed subtasks"));
         assert_eq!(board.get(res.task_ids[0]).unwrap().unwrap().attempts, 2);
+    }
+
+    #[test]
+    fn board_run_auto_review_rejects_retries_with_feedback_and_approves() {
+        let hub = PeerHub::empty();
+        let board = TaskBoard::in_memory();
+        let cfg = BoardOrchestrateConfig {
+            auto_review: true,
+            base: OrchestrateConfig {
+                parallel: false,
+                ..OrchestrateConfig::default()
+            },
+            ..BoardOrchestrateConfig::default()
+        };
+        let nodes = vec![PlanNode {
+            title: "impl".into(),
+            prompt: "build parser".into(),
+            capability: "code".into(),
+            preferred_agent: None,
+            deps: vec![],
+            needs_review: false,
+        }];
+        let drafts = std::sync::atomic::AtomicUsize::new(0);
+        let run = run_plan_on_board(&hub, &board, "review demo", &nodes, "", &cfg, |prompt| {
+            if prompt.contains("Review the result of task") {
+                if prompt.contains("draft-1") {
+                    Ok("REJECT: handle empty input".to_string())
+                } else {
+                    assert!(prompt.contains("draft-2"), "{prompt}");
+                    Ok("APPROVE: looks good".to_string())
+                }
+            } else {
+                let n = drafts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert!(!prompt.contains("handle empty input"), "{prompt}");
+                    Ok("draft-1".to_string())
+                } else {
+                    assert!(prompt.contains("handle empty input"), "{prompt}");
+                    Ok("draft-2".to_string())
+                }
+            }
+        })
+        .unwrap();
+
+        assert!(run.failed.is_empty(), "{:?}", run.failed);
+        assert_eq!(drafts.load(Ordering::SeqCst), 2);
+        assert_eq!(run.result.outcomes.len(), 1);
+        assert_eq!(run.result.outcomes[0].reply, "draft-2");
+        let tasks = board.group_tasks(&run.group).unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|t| t.status == TaskStatus::Done));
+
+        let sc = board.scorecard().unwrap();
+        assert_eq!(sc.get("local-minibrain", "code").unwrap().successes, 2);
+        assert_eq!(sc.get("local-minibrain", "review").unwrap().successes, 2);
+
+        let planned_json = format_planned_board_orchestration_json(
+            &run,
+            PlanMode::Llm,
+            "rule-fallback",
+            None,
+            Some("truncated"),
+        );
+        let parsed = parse_json(&planned_json).unwrap();
+        let obj = parsed.as_obj().unwrap();
+        assert_eq!(obj.get("plan_mode").and_then(|v| v.as_str()), Some("llm"));
+        assert_eq!(
+            obj.get("plan_fallback").and_then(|v| v.as_str()),
+            Some("truncated")
+        );
     }
 }

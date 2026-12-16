@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use minibrain_rs::board::{
-    counts_to_json, task_to_json, AgentSpec, FailOutcome, NewTask, TaskBoard, TaskStatus,
-    DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
+    counts_to_json, parse_review_verdict, task_to_json, AgentSpec, CompleteOptions, FailOutcome,
+    NewTask, TaskBoard, TaskStatus, DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
 };
 use minibrain_rs::bpe_train::{
     format_bpe_json, parse_bpe_json, train_bpe, BpeEncoder, FIRST_MERGE_ID,
@@ -17,6 +17,7 @@ use minibrain_rs::chat::{
     encode_messages_fit, generate_reply, resolve_system_prompt, ChatMessage, GenerateConfig,
     InferenceSession,
 };
+use minibrain_rs::cost::estimate_agent_cost_usd;
 use minibrain_rs::gguf::GgufFile;
 use minibrain_rs::hub::{
     format_handoff_result_json, parse_at_mention, summarize_history, HandoffPacket, PeerHub,
@@ -24,11 +25,11 @@ use minibrain_rs::hub::{
 use minibrain_rs::mcp::{run_mcp_io, McpConfig};
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::orchestrator::{
-    decompose_task, format_board_orchestration_json, format_orchestration_json, new_group_id,
-    orchestrate, orchestrate_on_board, run_plan_on_board, subtasks_to_plan, BoardOrchestrateConfig,
-    OrchestrateConfig,
+    format_board_orchestration_json, format_orchestration_json,
+    format_planned_board_orchestration_json, new_group_id, orchestrate, run_plan_on_board,
+    select_scorecard_peer, BoardOrchestrateConfig, OrchestrateConfig,
 };
-use minibrain_rs::planner::{plan_on_board, plan_with_local_llm, PlanMode};
+use minibrain_rs::planner::{plan_with_local_llm, resolve_plan, PlanMode};
 use minibrain_rs::quant::simd_backend_name;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
 use minibrain_rs::server::{json_escape, serve, ServeConfig};
@@ -41,20 +42,22 @@ fn print_usage() {
   minibrain-rs tokenize --model <path> --text <str> [--no-bos] [--add-eos] [--json]
   minibrain-rs run --model <path> [options]
   minibrain-rs chat --model <path> [--peers <peers.json>] [--system default|compact|TEXT] [--raw] [sampling options]
-  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--distill <jsonl>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
-  minibrain-rs mcp --model <path> [--peers <peers.json>] [--threads T] [--ctx C] [--seed S] [--raw]
+  minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--distill <jsonl>] [--board <board.json>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
+  minibrain-rs mcp --model <path> [--peers <peers.json>] [--board <board.json>] [--threads T] [--ctx C] [--seed S] [--raw]
   minibrain-rs peers init [--out minibrain.peers.json]
   minibrain-rs peers list --peers <peers.json>
   minibrain-rs handoff --model <path> [--peers <peers.json>] --task <str> [--peer <name>] [--capability <cap>] [--context <str>] [--json]
-  minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--plan-mode rule|llm|board] [--planner <peer>] [--plan-strict] [--board <board.json> [--workers N] [--max-attempts N]] [--json]
-  minibrain-rs board add [--board <board.json>] --prompt <str> [--title <str>] [--capability C] [--deps 1,2] [--agent <preferred>] [--group G] [--max-attempts N]
+  minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--plan-mode rule|llm|board] [--planner <peer>] [--plan-strict] [--review] [--board <board.json> [--workers N] [--max-attempts N]] [--json]
+  minibrain-rs board add [--board <board.json>] --prompt <str> [--title <str>] [--capability C] [--deps 1,2] [--agent <preferred>] [--group G] [--max-attempts N] [--review]
   minibrain-rs board list [--board <board.json>] [--status pending|running|done|failed] [--group G] [--json]
   minibrain-rs board show [--board <board.json>] --id N
   minibrain-rs board claim [--board <board.json>] --agent <name> [--caps code,research] [--group G] [--lease-sec S]
   minibrain-rs board heartbeat|release [--board <board.json>] --id N --agent <name> [--lease-sec S]
-  minibrain-rs board complete [--board <board.json>] --id N --agent <name> (--result <str> | --result-file <path>)
-  minibrain-rs board fail [--board <board.json>] --id N --agent <name> --error <str>
-  minibrain-rs board requeue [--board <board.json>] --id N
+  minibrain-rs board complete [--board <board.json>] --id N --agent <name> (--result <str> | --result-file <path>) [--cost-usd F]
+  minibrain-rs board fail [--board <board.json>] --id N --agent <name> --error <str> [--cost-usd F]
+  minibrain-rs board requeue [--board <board.json>] --id N [--feedback <str>]
+  minibrain-rs board review [--board <board.json>] --id N --agent <name> (--approve | --reject) [--feedback <str>] [--cost-usd F]
+  minibrain-rs board scorecard [--board <board.json>] [--json]
   minibrain-rs board work [--board <board.json>] --agent <name> [--caps ..] [--group G] [--model <path>] [--peers <peers.json>] [--once] [--idle-exit-sec S]
   minibrain-rs agent-config --model <path> [--port 8787]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
@@ -94,6 +97,11 @@ fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
 
 fn parse_f32(val: &str, flag: &str) -> Result<f32, String> {
     val.parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: {val:?}"))
+}
+
+fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
+    val.parse::<f64>()
         .map_err(|_| format!("invalid float for {flag}: {val:?}"))
 }
 
@@ -852,6 +860,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut peers_path: Option<PathBuf> = None;
     let mut vault_dir: Option<PathBuf> = None;
     let mut distill_path: Option<PathBuf> = None;
+    let mut board_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut threads = std::thread::available_parallelism()
@@ -872,6 +881,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--peers" => peers_path = Some(PathBuf::from(next_arg(args, &mut i, "--peers")?)),
             "--vault" => vault_dir = Some(PathBuf::from(next_arg(args, &mut i, "--vault")?)),
             "--distill" => distill_path = Some(PathBuf::from(next_arg(args, &mut i, "--distill")?)),
+            "--board" => board_path = Some(PathBuf::from(next_arg(args, &mut i, "--board")?)),
             "--host" => host = next_arg(args, &mut i, "--host")?,
             "--port" => {
                 let v = next_arg(args, &mut i, "--port")?;
@@ -921,6 +931,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         peers,
         vault_dir,
         distill_path,
+        board_path,
         auto_shutdown,
     };
     serve(&model, &tok, &cfg)
@@ -1180,6 +1191,7 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
     let mut plan_mode = PlanMode::Rule;
     let mut planner_peer: Option<String> = None;
     let mut plan_strict = false;
+    let mut auto_review = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1210,6 +1222,7 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
             }
             "--planner" => planner_peer = Some(next_arg(args, &mut i, "--planner")?),
             "--plan-strict" => plan_strict = true,
+            "--review" => auto_review = true,
             "--max-tokens" | "-n" => {
                 let v = next_arg(args, &mut i, "--max-tokens")?;
                 max_tokens = parse_usize(&v, "--max-tokens")?;
@@ -1263,10 +1276,7 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
         ignore_eos: false,
     };
 
-    if plan_mode != PlanMode::Rule {
-        if task_str.trim().is_empty() {
-            return Err("task must not be empty".to_string());
-        }
+    if plan_mode != PlanMode::Rule || board_path.is_some() || auto_review {
         let board = match &board_path {
             Some(bp) => TaskBoard::open(bp)?,
             None => TaskBoard::in_memory(),
@@ -1277,53 +1287,34 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
             workers,
             max_attempts,
             group: Some(group.clone()),
+            auto_review,
             ..BoardOrchestrateConfig::default()
         };
-        let plan_res = match plan_mode {
-            PlanMode::Llm => plan_with_local_llm(
-                &model,
-                &tok,
-                &mut session,
-                &task_str,
-                &context,
-                &gcfg,
-                max_subtasks,
-            ),
-            PlanMode::Board => plan_on_board(
-                &peers,
-                &board,
-                &group,
-                &task_str,
-                &context,
-                planner_peer.as_deref(),
-                &bcfg,
-                || {
-                    plan_with_local_llm(
-                        &model,
-                        &tok,
-                        &mut session,
-                        &task_str,
-                        &context,
-                        &gcfg,
-                        max_subtasks,
-                    )
-                    .map(|r| r.raw_json)
-                },
-            ),
-            PlanMode::Rule => unreachable!(),
-        };
-        let (nodes, planner_name, plan_tid) = match plan_res {
-            Ok(pr) => (pr.nodes, pr.planner, pr.planning_task_id),
-            Err(e) if plan_strict => return Err(format!("planning failed: {e}")),
-            Err(e) => {
-                eprintln!("[plan] {e}; falling back to rule-based decomposition");
-                let fallback = subtasks_to_plan(&decompose_task(&task_str, max_subtasks));
-                if fallback.is_empty() {
-                    return Err("task must not be empty".to_string());
-                }
-                (fallback, "rule-fallback".to_string(), None)
-            }
-        };
+        let resolved = resolve_plan(
+            plan_mode,
+            &peers,
+            &board,
+            &group,
+            &task_str,
+            &context,
+            planner_peer.as_deref(),
+            plan_strict,
+            &bcfg,
+            || {
+                plan_with_local_llm(
+                    &model,
+                    &tok,
+                    &mut session,
+                    &task_str,
+                    &context,
+                    &gcfg,
+                    max_subtasks,
+                )
+            },
+        )?;
+        if let Some(ref reason) = resolved.fallback_reason {
+            eprintln!("[plan] {reason}; falling back to rule-based decomposition");
+        }
         let local = |prompt: &str| -> Result<String, String> {
             let msgs = vec![ChatMessage {
                 role: "user".to_string(),
@@ -1333,17 +1324,46 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
             let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
             Ok(r.text)
         };
-        let run = run_plan_on_board(&peers, &board, &task_str, &nodes, &context, &bcfg, local)?;
+        let run = run_plan_on_board(
+            &peers,
+            &board,
+            &task_str,
+            &resolved.nodes,
+            &context,
+            &bcfg,
+            local,
+        )?;
         if json_out {
-            println!("{}", format_board_orchestration_json(&run));
+            if plan_mode != PlanMode::Rule {
+                println!(
+                    "{}",
+                    format_planned_board_orchestration_json(
+                        &run,
+                        plan_mode,
+                        &resolved.planner,
+                        resolved.planning_task_id,
+                        resolved.fallback_reason.as_deref(),
+                    )
+                );
+            } else {
+                println!("{}", format_board_orchestration_json(&run));
+            }
         } else {
             let board_label = board_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<memory>".to_string());
-            let tid_suffix = plan_tid.map(|id| format!("#{id}")).unwrap_or_default();
+            let planner_part = if plan_mode != PlanMode::Rule {
+                let tid_suffix = resolved
+                    .planning_task_id
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_default();
+                format!(" PLANNER={}{tid_suffix}", resolved.planner)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "BOARD={board_label} GROUP={} PLANNER={planner_name}{tid_suffix} SUBTASKS={} FAILED={} TOTAL_MS={:.1}",
+                "BOARD={board_label} GROUP={}{planner_part} SUBTASKS={} FAILED={} TOTAL_MS={:.1}",
                 run.group,
                 run.task_ids.len(),
                 run.failed.len(),
@@ -1363,31 +1383,6 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
         let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
         Ok(r.text)
     };
-
-    if let Some(bp) = board_path {
-        let board = TaskBoard::open(&bp)?;
-        let bcfg = BoardOrchestrateConfig {
-            base: ocfg,
-            workers,
-            max_attempts,
-            ..BoardOrchestrateConfig::default()
-        };
-        let run = orchestrate_on_board(&peers, &board, &task_str, &context, &bcfg, local)?;
-        if json_out {
-            println!("{}", format_board_orchestration_json(&run));
-        } else {
-            eprintln!(
-                "BOARD={} GROUP={} SUBTASKS={} FAILED={} TOTAL_MS={:.1}",
-                bp.display(),
-                run.group,
-                run.task_ids.len(),
-                run.failed.len(),
-                run.result.total_ms
-            );
-            println!("{}", run.result.final_reply);
-        }
-        return Ok(());
-    }
 
     let ores = orchestrate(&peers, &task_str, &context, &ocfg, local)?;
 
@@ -1457,7 +1452,7 @@ fn format_task_line(t: &minibrain_rs::board::BoardTask) -> String {
 fn cmd_board(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first() else {
         return Err(
-            "board requires a subcommand: add, list, show, claim, heartbeat, release, complete, fail, requeue, work"
+            "board requires a subcommand: add, list, show, claim, heartbeat, release, complete, fail, requeue, review, scorecard, work"
                 .to_string(),
         );
     };
@@ -1473,9 +1468,13 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
     let mut capability = "general".to_string();
     let mut deps: Vec<u64> = Vec::new();
     let mut max_attempts = DEFAULT_MAX_ATTEMPTS;
+    let mut needs_review = false;
     let mut status: Option<TaskStatus> = None;
     let mut result: Option<String> = None;
     let mut error: Option<String> = None;
+    let mut feedback: Option<String> = None;
+    let mut approved: Option<bool> = None;
+    let mut cost_usd: Option<f64> = None;
     let mut json_out = false;
     let mut model_path: Option<PathBuf> = None;
     let mut peers_path: Option<PathBuf> = None;
@@ -1517,6 +1516,30 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
                 result = Some(fs::read_to_string(&p).map_err(|e| format!("cannot read {p}: {e}"))?);
             }
             "--error" => error = Some(next_arg(args, &mut i, "--error")?),
+            "--review" => needs_review = true,
+            "--feedback" => feedback = Some(next_arg(args, &mut i, "--feedback")?),
+            "--approve" => {
+                if approved == Some(false) {
+                    return Err("cannot pass both --approve and --reject".to_string());
+                }
+                approved = Some(true);
+            }
+            "--reject" => {
+                if approved == Some(true) {
+                    return Err("cannot pass both --approve and --reject".to_string());
+                }
+                approved = Some(false);
+            }
+            "--cost-usd" => {
+                let v = next_arg(args, &mut i, "--cost-usd")?;
+                let c = parse_f64(&v, "--cost-usd")?;
+                if !c.is_finite() || c < 0.0 {
+                    return Err(format!(
+                        "--cost-usd must be a non-negative finite number: {v:?}"
+                    ));
+                }
+                cost_usd = Some(c);
+            }
             "--json" => json_out = true,
             "--model" | "-m" => {
                 model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
@@ -1560,6 +1583,7 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
                 preferred_agent: agent,
                 deps,
                 max_attempts,
+                needs_review,
             })?;
             if json_out {
                 println!("{{\"id\":{new_id}}}");
@@ -1636,12 +1660,32 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
         "complete" => {
             let result = result
                 .ok_or_else(|| "board complete requires --result or --result-file".to_string())?;
-            board.complete(need_id()?, &need_agent()?, &result)?;
-            println!("{{\"status\":\"done\"}}");
+            let out = board.complete_with(
+                need_id()?,
+                &need_agent()?,
+                &result,
+                CompleteOptions {
+                    executed_by: None,
+                    cost_usd,
+                },
+            )?;
+            let rid = out
+                .review_task_id
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            println!("{{\"status\":\"done\",\"review_task_id\":{rid}}}");
         }
         "fail" => {
             let error = error.unwrap_or_else(|| "failed without details".to_string());
-            match board.fail(need_id()?, &need_agent()?, &error)? {
+            match board.fail_with(
+                need_id()?,
+                &need_agent()?,
+                &error,
+                CompleteOptions {
+                    executed_by: None,
+                    cost_usd,
+                },
+            )? {
                 FailOutcome::Retrying {
                     attempts,
                     max_attempts,
@@ -1656,11 +1700,59 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
         }
         "requeue" => {
             let ids: Vec<String> = board
-                .requeue(need_id()?)?
+                .requeue_with_feedback(need_id()?, feedback.as_deref())?
                 .iter()
                 .map(u64::to_string)
                 .collect();
             println!("{{\"requeued\":[{}]}}", ids.join(","));
+        }
+        "review" => {
+            let verdict = approved
+                .ok_or_else(|| "board review requires --approve or --reject".to_string())?;
+            let out = board.submit_review(
+                need_id()?,
+                &need_agent()?,
+                verdict,
+                feedback.as_deref(),
+                CompleteOptions {
+                    executed_by: None,
+                    cost_usd,
+                },
+            )?;
+            let req: Vec<String> = out.requeued.iter().map(u64::to_string).collect();
+            println!(
+                "{{\"review_task_id\":{},\"target_task_id\":{},\"approved\":{},\"requeued\":[{}]}}",
+                out.review_task_id,
+                out.target_task_id,
+                out.approved,
+                req.join(",")
+            );
+        }
+        "scorecard" => {
+            let sc = board.scorecard()?;
+            if json_out {
+                println!("{}", sc.to_json());
+            } else if sc.is_empty() {
+                println!("SCORECARD empty (0 entries)");
+            } else {
+                println!(
+                    "{:<20} {:<16} {:>4} {:>4} {:>7} {:>8} {:>9} {:>7}",
+                    "AGENT", "CAPABILITY", "OK", "FAIL", "RATE", "AVG_MS", "AVG_USD", "SCORE"
+                );
+                for (a, c, s) in sc.iter() {
+                    println!(
+                        "{:<20} {:<16} {:>4} {:>4} {:>6.1}% {:>8.1} {:>9.5} {:>7.4}",
+                        a,
+                        c,
+                        s.successes,
+                        s.failures,
+                        s.success_rate() * 100.0,
+                        s.avg_ms(),
+                        s.avg_cost_usd(),
+                        s.score()
+                    );
+                }
+            }
         }
         "work" => {
             let me = AgentSpec {
@@ -1709,10 +1801,15 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     continue;
                 };
+                let requested_peer = if t.preferred_agent.is_some() {
+                    t.preferred_agent.clone()
+                } else {
+                    select_scorecard_peer(&peers, &board, &t.capability)?
+                };
                 let packet = HandoffPacket {
                     task: board.prompt_with_dependency_results(&t)?,
                     context_summary: String::new(),
-                    requested_peer: t.preferred_agent.clone(),
+                    requested_peer,
                     target_capability: Some(t.capability.clone()),
                     source_agent: me.name.clone(),
                 };
@@ -1731,11 +1828,38 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
                 });
                 match res {
                     Ok(r) => {
-                        board.complete(t.id, &me.name, &r.reply)?;
-                        eprintln!("DONE #{} by {} ({})", t.id, r.handled_by, t.title);
+                        let peer_cfg = peers.peers.iter().find(|p| p.name == r.handled_by);
+                        let cost = estimate_agent_cost_usd(peer_cfg, &packet.task, &r.reply);
+                        let opts = CompleteOptions {
+                            executed_by: Some(&r.handled_by),
+                            cost_usd: Some(cost),
+                        };
+                        if t.review_of.is_some() {
+                            let (ok, fb) = parse_review_verdict(&r.reply);
+                            let out =
+                                board.submit_review(t.id, &me.name, ok, fb.as_deref(), opts)?;
+                            eprintln!(
+                                "REVIEW #{} -> #{} {} by {}",
+                                out.review_task_id,
+                                out.target_task_id,
+                                if out.approved { "APPROVE" } else { "REJECT" },
+                                r.handled_by
+                            );
+                        } else {
+                            let out = board.complete_with(t.id, &me.name, &r.reply, opts)?;
+                            if let Some(rid) = out.review_task_id {
+                                eprintln!(
+                                    "DONE #{} by {} ({}, review #{rid})",
+                                    t.id, r.handled_by, t.title
+                                );
+                            } else {
+                                eprintln!("DONE #{} by {} ({})", t.id, r.handled_by, t.title);
+                            }
+                        }
                     }
                     Err(e) => {
-                        let out = board.fail(t.id, &me.name, &e)?;
+                        let out =
+                            board.fail_with(t.id, &me.name, &e, CompleteOptions::default())?;
                         eprintln!("FAIL #{} {:?}: {e}", t.id, out);
                     }
                 }
@@ -1749,7 +1873,7 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
         }
         other => {
             return Err(format!(
-                "unknown board subcommand {other:?} (expected add, list, show, claim, heartbeat, release, complete, fail, requeue, work)"
+                "unknown board subcommand {other:?} (expected add, list, show, claim, heartbeat, release, complete, fail, requeue, review, scorecard, work)"
             ))
         }
     }

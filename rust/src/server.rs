@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::board::{
+    counts_to_json, task_to_json, validate_plan, AgentSpec, CompleteOptions, FailOutcome, NewTask,
+    PlanNode, TaskBoard, TaskStatus, DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
+};
 use crate::chat::{
     encode_messages_fit, generate_reply, ChatMessage, GenerateConfig, InferenceSession,
 };
@@ -22,10 +26,15 @@ use crate::distill::{
     append_distill_record, count_distill_records, format_memory_context, search_distill_memory,
 };
 use crate::hub::{
-    format_handoff_result_json, HandoffPacket, HandoffResult, HandoffStreamEvent, PeerHub,
+    format_handoff_result_json, infer_capability, HandoffPacket, HandoffResult, HandoffStreamEvent,
+    PeerHub,
 };
 use crate::model::LlamaModel;
-use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
+use crate::orchestrator::{
+    format_orchestration_json, format_planned_board_orchestration_json, new_group_id, orchestrate,
+    run_plan_on_board, BoardOrchestrateConfig, OrchestrateConfig,
+};
+use crate::planner::{plan_with_local_llm, resolve_plan, PlanMode};
 use crate::quant::simd_backend_name;
 use crate::sampler::SampleConfig;
 use crate::tokenizer::Tokenizer;
@@ -44,6 +53,7 @@ pub struct ServeConfig {
     pub peers: PeerHub,
     pub vault_dir: Option<PathBuf>,
     pub distill_path: Option<PathBuf>,
+    pub board_path: Option<PathBuf>,
     pub auto_shutdown: bool,
 }
 
@@ -1235,7 +1245,11 @@ fn handle_orchestrate(
         );
         return;
     };
-    let Some(task) = obj.get("task").and_then(JsonVal::as_str) else {
+    let Some(task) = obj
+        .get("task")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
         write_json_error(
             stream,
             400,
@@ -1245,6 +1259,56 @@ fn handle_orchestrate(
         );
         return;
     };
+    let plan_mode = match obj.get("plan_mode") {
+        None | Some(JsonVal::Null) => PlanMode::Rule,
+        Some(JsonVal::Str(s)) => match PlanMode::parse(s) {
+            Ok(m) => m,
+            Err(e) => {
+                write_json_error(stream, 400, "Bad Request", cors, &e);
+                return;
+            }
+        },
+        Some(_) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                cors,
+                "'plan_mode' must be a string ('rule', 'llm', or 'board')",
+            );
+            return;
+        }
+    };
+    let planner = obj_str(obj, "planner").map(str::to_string);
+    let plan_strict = obj
+        .get("plan_strict")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let use_board = obj
+        .get("use_board")
+        .or_else(|| obj.get("board"))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let review = obj
+        .get("review")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let workers = obj
+        .get("workers")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as usize).min(16))
+        .unwrap_or(0);
+    let max_attempts = obj
+        .get("max_attempts")
+        .and_then(JsonVal::as_f64)
+        .map(|v| (v.max(1.0) as u32).min(100))
+        .unwrap_or(BoardOrchestrateConfig::default().max_attempts);
+    let timeout_ms = obj
+        .get("timeout_ms")
+        .and_then(JsonVal::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+        .unwrap_or(0);
     let context_summary = obj
         .get("context")
         .and_then(JsonVal::as_str)
@@ -1275,39 +1339,616 @@ fn handle_orchestrate(
         parallel,
         source_agent: model.cfg.name.clone(),
     };
-    let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
-        let msgs = vec![ChatMessage {
-            role: "user".to_string(),
-            content: rendered.to_string(),
-        }];
-        let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
-        let gcfg = GenerateConfig {
-            max_tokens,
-            sample: SampleConfig {
-                temperature,
-                top_k: 40,
-                top_p: 0.95,
-            },
-            threads: cfg.threads,
-            raw_mode: cfg.default_raw,
-            ignore_eos: false,
-        };
-        generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
-    });
+    let gcfg = GenerateConfig {
+        max_tokens,
+        sample: SampleConfig {
+            temperature,
+            top_k: 40,
+            top_p: 0.95,
+        },
+        threads: cfg.threads,
+        raw_mode: cfg.default_raw,
+        ignore_eos: false,
+    };
 
-    match res {
-        Ok(or) => {
-            let out = format_orchestration_json(&or);
-            write_response(
-                stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                cors,
-                out.as_bytes(),
+    if plan_mode == PlanMode::Rule && !use_board && !review {
+        let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
+            let msgs = vec![ChatMessage {
+                role: "user".to_string(),
+                content: rendered.to_string(),
+            }];
+            let prompt_ids =
+                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+        });
+        match res {
+            Ok(or) => write_json_ok(stream, cors, &format_orchestration_json(&or)),
+            Err(e) => write_json_error(stream, 500, "Internal Server Error", cors, &e),
+        }
+        return;
+    }
+
+    let board = match cfg.board_path.as_deref() {
+        Some(bp) => match TaskBoard::open(bp) {
+            Ok(b) => b,
+            Err(e) => {
+                write_json_error(stream, 500, "Internal Server Error", cors, &e);
+                return;
+            }
+        },
+        None => TaskBoard::in_memory(),
+    };
+    let group = new_group_id();
+    let bcfg = BoardOrchestrateConfig {
+        base: ocfg,
+        workers,
+        max_attempts,
+        timeout_ms,
+        group: Some(group.clone()),
+        auto_review: review,
+        ..BoardOrchestrateConfig::default()
+    };
+    let resolved = match resolve_plan(
+        plan_mode,
+        &cfg.peers,
+        &board,
+        &group,
+        task,
+        &context_summary,
+        planner.as_deref(),
+        plan_strict,
+        &bcfg,
+        || {
+            plan_with_local_llm(
+                model,
+                tok,
+                session,
+                task,
+                &context_summary,
+                &gcfg,
+                max_subtasks,
+            )
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            write_json_error(stream, 500, "Internal Server Error", cors, &e);
+            return;
+        }
+    };
+    let run = run_plan_on_board(
+        &cfg.peers,
+        &board,
+        task,
+        &resolved.nodes,
+        &context_summary,
+        &bcfg,
+        |rendered| {
+            let msgs = vec![ChatMessage {
+                role: "user".to_string(),
+                content: rendered.to_string(),
+            }];
+            let prompt_ids =
+                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+        },
+    );
+    match run {
+        Ok(r) => {
+            let out = format_planned_board_orchestration_json(
+                &r,
+                plan_mode,
+                &resolved.planner,
+                resolved.planning_task_id,
+                resolved.fallback_reason.as_deref(),
             );
+            write_json_ok(stream, cors, &out);
         }
         Err(e) => write_json_error(stream, 500, "Internal Server Error", cors, &e),
+    }
+}
+
+fn write_json_ok(stream: &mut TcpStream, cors: &str, body: &str) {
+    write_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        cors,
+        body.as_bytes(),
+    );
+}
+
+fn write_board_error(stream: &mut TcpStream, cors: &str, err: &str) {
+    let (status, reason) = if err.contains("no task #") {
+        (404, "Not Found")
+    } else if err.contains("lease lost") {
+        (409, "Conflict")
+    } else if err.contains("cannot ")
+        || err.contains("failed to ")
+        || err.contains("lock")
+        || err.contains("timed out")
+    {
+        (500, "Internal Server Error")
+    } else {
+        (400, "Bad Request")
+    };
+    write_json_error(stream, status, reason, cors, err);
+}
+
+fn parse_json_obj_body(body: &[u8], allow_empty: bool) -> Result<HashMap<String, JsonVal>, String> {
+    let s = std::str::from_utf8(body).map_err(|_| "body must be valid UTF-8".to_string())?;
+    if allow_empty && s.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    let root = parse_json(s).map_err(|e| format!("invalid JSON: {e}"))?;
+    match root {
+        JsonVal::Obj(m) => Ok(m),
+        _ => Err("JSON root must be an object".to_string()),
+    }
+}
+
+fn obj_str<'a>(obj: &'a HashMap<String, JsonVal>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn obj_u64(obj: &HashMap<String, JsonVal>, key: &str) -> Option<u64> {
+    obj.get(key)
+        .and_then(JsonVal::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+        .map(|v| v as u64)
+}
+
+fn obj_cost_usd(obj: &HashMap<String, JsonVal>) -> Option<f64> {
+    obj.get("cost_usd")
+        .and_then(JsonVal::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn obj_str_list(obj: &HashMap<String, JsonVal>, key: &str) -> Vec<String> {
+    match obj.get(key) {
+        Some(JsonVal::Arr(items)) => items
+            .iter()
+            .filter_map(JsonVal::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(JsonVal::Str(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == key {
+            let decoded = percent_decode(v);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_plan_nodes_array(
+    items: &[JsonVal],
+    default_review: bool,
+) -> Result<Vec<PlanNode>, String> {
+    if items.is_empty() {
+        return Err("plan must contain at least one task".to_string());
+    }
+    if items.len() > 64 {
+        return Err(format!("plan contains {} tasks (max 64)", items.len()));
+    }
+    let mut nodes = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_obj() else {
+            return Err(format!("plan task {idx} must be a JSON object"));
+        };
+        let prompt = obj_str(obj, "prompt")
+            .ok_or_else(|| format!("plan task {idx} requires non-empty string 'prompt'"))?
+            .to_string();
+        let title = obj_str(obj, "title")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let capability = obj_str(obj, "capability")
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| infer_capability(&prompt).to_string());
+        let preferred_agent = match obj.get("preferred_agent") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(JsonVal::Str(_)) => None,
+            Some(_) => {
+                return Err(format!(
+                    "plan task {idx} 'preferred_agent' must be a string or null"
+                ));
+            }
+        };
+        let mut deps = Vec::new();
+        if let Some(dv) = obj.get("deps") {
+            let Some(arr) = dv.as_arr() else {
+                return Err(format!("plan task {idx} 'deps' must be an array"));
+            };
+            for elem in arr {
+                let Some(num) = elem.as_f64() else {
+                    return Err(format!("plan task {idx} dependency must be an integer"));
+                };
+                if !num.is_finite() || num < 0.0 || num.fract() != 0.0 {
+                    return Err(format!(
+                        "plan task {idx} dependency must be a non-negative integer"
+                    ));
+                }
+                let dep_idx = num as usize;
+                if !deps.contains(&dep_idx) {
+                    deps.push(dep_idx);
+                }
+            }
+        }
+        let needs_review = match obj.get("needs_review") {
+            None | Some(JsonVal::Null) => {
+                default_review && !capability.eq_ignore_ascii_case("review")
+            }
+            Some(JsonVal::Bool(b)) => *b,
+            Some(_) => {
+                return Err(format!("plan task {idx} 'needs_review' must be a boolean"));
+            }
+        };
+        nodes.push(PlanNode {
+            title,
+            prompt,
+            capability,
+            preferred_agent,
+            deps,
+            needs_review,
+        });
+    }
+    validate_plan(&nodes)?;
+    Ok(nodes)
+}
+
+fn handle_board_request(
+    stream: &mut TcpStream,
+    cors: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    cfg: &ServeConfig,
+) {
+    let Some(board_path) = cfg.board_path.as_deref() else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            cors,
+            "task board is disabled (--board not set)",
+        );
+        return;
+    };
+    let board = match TaskBoard::open(board_path) {
+        Ok(b) => b,
+        Err(e) => {
+            write_board_error(stream, cors, &e);
+            return;
+        }
+    };
+
+    match (method, path) {
+        ("GET", "/v1/board") => match board.to_json() {
+            Ok(json) => write_json_ok(stream, cors, &json),
+            Err(e) => write_board_error(stream, cors, &e),
+        },
+        ("GET", "/v1/board/scorecard") => match board.scorecard() {
+            Ok(sc) => write_json_ok(stream, cors, &sc.to_json()),
+            Err(e) => write_board_error(stream, cors, &e),
+        },
+        ("GET", "/v1/board/tasks") => {
+            let status = match query_param(query, "status") {
+                Some(s) => match TaskStatus::parse(&s) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        write_json_error(stream, 400, "Bad Request", cors, &e);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let group = query_param(query, "group");
+            let res = (|| -> Result<String, String> {
+                let items: Vec<String> = board
+                    .list()?
+                    .iter()
+                    .filter(|t| status.is_none_or(|s| t.status == s))
+                    .filter(|t| group.as_deref().is_none_or(|g| t.group == g))
+                    .map(task_to_json)
+                    .collect();
+                Ok(format!(
+                    "{{\"counts\":{},\"tasks\":[{}]}}",
+                    counts_to_json(&board.counts()?),
+                    items.join(",")
+                ))
+            })();
+            match res {
+                Ok(json) => write_json_ok(stream, cors, &json),
+                Err(e) => write_board_error(stream, cors, &e),
+            }
+        }
+        ("POST", "/v1/board/tasks") => {
+            let res = (|| -> Result<String, String> {
+                let obj = parse_json_obj_body(body, false)?;
+                let prompt = obj_str(&obj, "prompt")
+                    .ok_or_else(|| "'prompt' must be a non-empty string".to_string())?;
+                let deps = match obj.get("deps") {
+                    None | Some(JsonVal::Null) => Vec::new(),
+                    Some(JsonVal::Arr(items)) => items
+                        .iter()
+                        .map(|d| match d {
+                            JsonVal::Num(n) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => {
+                                Ok(*n as u64)
+                            }
+                            _ => Err("'deps' must be an array of positive integers".to_string()),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err("'deps' must be an array".to_string()),
+                };
+                let id = board.add_task(NewTask {
+                    group: obj_str(&obj, "group").unwrap_or("").to_string(),
+                    title: obj_str(&obj, "title").unwrap_or("").to_string(),
+                    prompt: prompt.to_string(),
+                    capability: obj_str(&obj, "capability").unwrap_or("general").to_string(),
+                    preferred_agent: obj_str(&obj, "preferred_agent").map(str::to_string),
+                    deps,
+                    max_attempts: obj_u64(&obj, "max_attempts")
+                        .map(|v| v.clamp(1, 100) as u32)
+                        .unwrap_or(DEFAULT_MAX_ATTEMPTS),
+                    needs_review: obj
+                        .get("needs_review")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false),
+                })?;
+                Ok(format!("{{\"id\":{id}}}"))
+            })();
+            match res {
+                Ok(json) => write_json_ok(stream, cors, &json),
+                Err(e) => write_board_error(stream, cors, &e),
+            }
+        }
+        ("POST", "/v1/board/plan") => {
+            let res = (|| -> Result<String, String> {
+                let obj = parse_json_obj_body(body, false)?;
+                let items = obj
+                    .get("nodes")
+                    .or_else(|| obj.get("tasks"))
+                    .and_then(JsonVal::as_arr)
+                    .ok_or_else(|| "'nodes' (or 'tasks') must be a JSON array".to_string())?;
+                let default_review = obj
+                    .get("needs_review")
+                    .or_else(|| obj.get("review"))
+                    .and_then(JsonVal::as_bool)
+                    .unwrap_or(false);
+                let nodes = parse_plan_nodes_array(items, default_review)?;
+                let group = obj_str(&obj, "group")
+                    .map(str::to_string)
+                    .unwrap_or_else(new_group_id);
+                let max_attempts = obj_u64(&obj, "max_attempts")
+                    .map(|v| v.clamp(1, 100) as u32)
+                    .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+                let ids = board.add_plan(&group, &nodes, max_attempts)?;
+                let id_s: Vec<String> = ids.iter().map(u64::to_string).collect();
+                Ok(format!(
+                    "{{\"group\":\"{}\",\"task_ids\":[{}]}}",
+                    json_escape(&group),
+                    id_s.join(",")
+                ))
+            })();
+            match res {
+                Ok(json) => write_json_ok(stream, cors, &json),
+                Err(e) => write_board_error(stream, cors, &e),
+            }
+        }
+        ("POST", "/v1/board/claim") => {
+            let res = (|| -> Result<String, String> {
+                let obj = parse_json_obj_body(body, false)?;
+                let agent = obj_str(&obj, "agent")
+                    .ok_or_else(|| "'agent' must be a non-empty string".to_string())?;
+                let lease_ms = obj_u64(&obj, "lease_sec")
+                    .map(|s| s.max(1).saturating_mul(1000))
+                    .unwrap_or(DEFAULT_LEASE_MS);
+                let me = AgentSpec {
+                    name: agent.to_string(),
+                    capabilities: obj_str_list(&obj, "capabilities"),
+                };
+                let claimed = match obj_str(&obj, "group") {
+                    Some(g) => board.claim_in_group(&me, g, lease_ms)?,
+                    None => board.claim(&me, lease_ms)?,
+                };
+                match claimed {
+                    Some(t) => {
+                        let run_prompt = board.prompt_with_dependency_results(&t)?;
+                        Ok(format!(
+                            "{{\"task\":{},\"run_prompt\":\"{}\"}}",
+                            task_to_json(&t),
+                            json_escape(&run_prompt)
+                        ))
+                    }
+                    None => Ok("{\"task\":null}".to_string()),
+                }
+            })();
+            match res {
+                Ok(json) => write_json_ok(stream, cors, &json),
+                Err(e) => write_board_error(stream, cors, &e),
+            }
+        }
+        _ => {
+            let Some(rest) = path.strip_prefix("/v1/board/tasks/") else {
+                write_json_error(stream, 404, "Not Found", cors, "endpoint not found");
+                return;
+            };
+            if !rest.contains('/') {
+                let Ok(id) = rest.parse::<u64>() else {
+                    write_json_error(stream, 400, "Bad Request", cors, "invalid task id");
+                    return;
+                };
+                if method != "GET" {
+                    write_json_error(stream, 405, "Method Not Allowed", cors, "expected GET");
+                    return;
+                }
+                match board.get(id) {
+                    Ok(Some(t)) => write_json_ok(stream, cors, &task_to_json(&t)),
+                    Ok(None) => write_json_error(
+                        stream,
+                        404,
+                        "Not Found",
+                        cors,
+                        &format!("no task #{id} on the board"),
+                    ),
+                    Err(e) => write_board_error(stream, cors, &e),
+                }
+                return;
+            }
+            let Some((id_str, action)) = rest.split_once('/') else {
+                write_json_error(stream, 404, "Not Found", cors, "endpoint not found");
+                return;
+            };
+            if action.contains('/') {
+                write_json_error(stream, 404, "Not Found", cors, "endpoint not found");
+                return;
+            }
+            let Ok(id) = id_str.parse::<u64>() else {
+                write_json_error(stream, 400, "Bad Request", cors, "invalid task id");
+                return;
+            };
+            if method != "POST" {
+                write_json_error(stream, 405, "Method Not Allowed", cors, "expected POST");
+                return;
+            }
+            let res = (|| -> Result<String, String> {
+                let obj = parse_json_obj_body(body, action == "requeue")?;
+                let need_agent = || {
+                    obj_str(&obj, "agent")
+                        .ok_or_else(|| "'agent' must be a non-empty string".to_string())
+                };
+                let opts = CompleteOptions {
+                    executed_by: obj_str(&obj, "executed_by"),
+                    cost_usd: obj_cost_usd(&obj),
+                };
+                match action {
+                    "heartbeat" => {
+                        let lease_ms = obj_u64(&obj, "lease_sec")
+                            .map(|s| s.max(1).saturating_mul(1000))
+                            .unwrap_or(DEFAULT_LEASE_MS);
+                        let until = board.heartbeat(id, need_agent()?, lease_ms)?;
+                        Ok(format!("{{\"lease_until_ms\":{until}}}"))
+                    }
+                    "release" => {
+                        board.release(id, need_agent()?)?;
+                        Ok("{\"status\":\"pending\"}".to_string())
+                    }
+                    "complete" => {
+                        let result = obj
+                            .get("result")
+                            .and_then(JsonVal::as_str)
+                            .ok_or_else(|| "'result' must be a string".to_string())?;
+                        let out = board.complete_with(id, need_agent()?, result, opts)?;
+                        let rid = out
+                            .review_task_id
+                            .map(|r| r.to_string())
+                            .unwrap_or_else(|| "null".to_string());
+                        Ok(format!("{{\"status\":\"done\",\"review_task_id\":{rid}}}"))
+                    }
+                    "fail" => {
+                        let error = obj_str(&obj, "error").unwrap_or("failed without details");
+                        Ok(match board.fail_with(id, need_agent()?, error, opts)? {
+                            FailOutcome::Retrying {
+                                attempts,
+                                max_attempts,
+                            } => format!(
+                                "{{\"status\":\"pending\",\"attempts\":{attempts},\"max_attempts\":{max_attempts}}}"
+                            ),
+                            FailOutcome::Failed { cascaded } => {
+                                let ids: Vec<String> = cascaded.iter().map(u64::to_string).collect();
+                                format!(
+                                    "{{\"status\":\"failed\",\"cascaded\":[{}]}}",
+                                    ids.join(",")
+                                )
+                            }
+                        })
+                    }
+                    "requeue" => {
+                        let ids: Vec<String> = board
+                            .requeue_with_feedback(id, obj_str(&obj, "feedback"))?
+                            .iter()
+                            .map(u64::to_string)
+                            .collect();
+                        Ok(format!("{{\"requeued\":[{}]}}", ids.join(",")))
+                    }
+                    "review" => {
+                        let approved = obj
+                            .get("approved")
+                            .and_then(JsonVal::as_bool)
+                            .ok_or_else(|| "'approved' must be a boolean".to_string())?;
+                        let out = board.submit_review(
+                            id,
+                            need_agent()?,
+                            approved,
+                            obj_str(&obj, "feedback"),
+                            opts,
+                        )?;
+                        let req: Vec<String> = out.requeued.iter().map(u64::to_string).collect();
+                        Ok(format!(
+                            "{{\"review_task_id\":{},\"target_task_id\":{},\"approved\":{},\"requeued\":[{}]}}",
+                            out.review_task_id,
+                            out.target_task_id,
+                            out.approved,
+                            req.join(",")
+                        ))
+                    }
+                    _ => Err("__NOT_FOUND__".to_string()),
+                }
+            })();
+            match res {
+                Ok(json) => write_json_ok(stream, cors, &json),
+                Err(e) if e == "__NOT_FOUND__" => {
+                    write_json_error(stream, 404, "Not Found", cors, "endpoint not found");
+                }
+                Err(e) => write_board_error(stream, cors, &e),
+            }
+        }
     }
 }
 
@@ -1639,7 +2280,7 @@ fn handle_client(
             let distill_count = rt.refresh_distill_count();
             let cfg = &rt.cfg;
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"distill_enabled\":{},\"distill_count\":{},\"auto_shutdown\":{}}}",
+                "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"distill_enabled\":{},\"distill_count\":{},\"board_enabled\":{},\"auto_shutdown\":{}}}",
                 json_escape(&model.cfg.name),
                 simd_backend_name(),
                 model.cfg.context_length,
@@ -1650,6 +2291,7 @@ fn handle_client(
                 cfg.vault_dir.is_some(),
                 cfg.distill_path.is_some(),
                 distill_count,
+                cfg.board_path.is_some(),
                 cfg.auto_shutdown,
             );
             write_response(
@@ -1840,23 +2482,12 @@ fn handle_client(
         ("GET", "/.well-known/agent.json") => {
             let cfg = &rt.cfg;
             let base = format!("http://{}:{}", cfg.host, cfg.port);
+            let base_esc = json_escape(&base);
+            let model_esc = json_escape(&model.cfg.name);
+            let vault_on = cfg.vault_dir.is_some();
+            let board_on = cfg.board_path.is_some();
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"distill\":\"{}/v1/distill\",\"distill_grow\":\"{}/v1/distill/grow\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
-                json_escape(&model.cfg.name),
-                json_escape(&base),
-                cfg.vault_dir.is_some(),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
-                json_escape(&base),
+                "{{\"name\":\"MiniBrain ({model_esc})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{base_esc}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"task_board\":{board_on},\"vault_search\":{vault_on},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{base_esc}/v1/chat/completions\",\"completions\":\"{base_esc}/v1/completions\",\"models\":\"{base_esc}/v1/models\",\"peers\":\"{base_esc}/v1/peers\",\"peers_toggle\":\"{base_esc}/v1/peers/toggle\",\"handoff\":\"{base_esc}/v1/handoff\",\"orchestrate\":\"{base_esc}/v1/orchestrate\",\"board\":\"{base_esc}/v1/board\",\"board_scorecard\":\"{base_esc}/v1/board/scorecard\",\"vault_search\":\"{base_esc}/v1/vault/search\",\"savings\":\"{base_esc}/v1/savings\",\"distill\":\"{base_esc}/v1/distill\",\"distill_grow\":\"{base_esc}/v1/distill/grow\",\"health\":\"{base_esc}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}"
             );
             write_response(
                 &mut stream,
@@ -1930,6 +2561,17 @@ fn handle_client(
         }
         ("POST", "/v1/orchestrate") => {
             handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
+        }
+        (method, path) if path == "/v1/board" || path.starts_with("/v1/board/") => {
+            handle_board_request(
+                &mut stream,
+                &cors,
+                method,
+                path,
+                &req.query,
+                &req.body,
+                &rt.cfg,
+            );
         }
         _ => {
             write_json_error(&mut stream, 404, "Not Found", &cors, "endpoint not found");

@@ -25,10 +25,14 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cost::AgentScorecard;
+use crate::distill::strip_think_blocks;
 use crate::server::{json_escape, parse_json, JsonVal};
 
-/// On-disk format version written to the board file.
-pub const BOARD_FORMAT_VERSION: u32 = 1;
+/// On-disk format version written to the board file (v1 files remain readable).
+pub const BOARD_FORMAT_VERSION: u32 = 2;
+/// Maximum number of auto-spawned review tasks for a single task before stopping.
+pub const MAX_AUTO_REVIEW_ROUNDS: usize = 3;
 /// Default claim lease (10 minutes): long enough for a slow peer reply.
 pub const DEFAULT_LEASE_MS: u64 = 10 * 60 * 1000;
 /// Default number of attempts before a task is marked `failed`.
@@ -82,14 +86,14 @@ impl TaskStatus {
 }
 
 /// One unit of work on the board.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoardTask {
     pub id: u64,
     /// Free-form grouping key (e.g. one orchestration run). Empty when unused.
     pub group: String,
     pub title: String,
     pub prompt: String,
-    /// Capability tag (`code`, `research`, `deep-reasoning`, `general`, ...).
+    /// Capability tag (`code`, `research`, `deep-reasoning`, `general`, `review`, ...).
     pub capability: String,
     /// Soft preference: this agent is served the task first, others may still take it.
     pub preferred_agent: Option<String>,
@@ -100,9 +104,19 @@ pub struct BoardTask {
     pub assignee: Option<String>,
     /// Lease expiry in epoch ms while `running`, 0 otherwise.
     pub lease_until_ms: u64,
+    /// Epoch ms when the current attempt was claimed, 0 when not running / unknown (v1).
+    pub started_ms: u64,
     /// Number of claims so far (each claim is one attempt).
     pub attempts: u32,
     pub max_attempts: u32,
+    /// When true, completing this task auto-creates a `capability="review"` follow-up task.
+    pub needs_review: bool,
+    /// For a review task, the id of the original task it reviews.
+    pub review_of: Option<u64>,
+    /// Feedback attached when requeuing (prepended to the next attempt's prompt).
+    pub feedback: Option<String>,
+    /// Optional estimated or actual USD cost recorded for the last completed/failed attempt.
+    pub cost_usd: Option<f64>,
     pub result: Option<String>,
     pub error: Option<String>,
     pub created_ms: u64,
@@ -119,6 +133,7 @@ pub struct NewTask {
     pub preferred_agent: Option<String>,
     pub deps: Vec<u64>,
     pub max_attempts: u32,
+    pub needs_review: bool,
 }
 
 impl NewTask {
@@ -131,6 +146,7 @@ impl NewTask {
             preferred_agent: None,
             deps: Vec::new(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
+            needs_review: false,
         }
     }
 }
@@ -145,6 +161,33 @@ pub struct PlanNode {
     pub capability: String,
     pub preferred_agent: Option<String>,
     pub deps: Vec<usize>,
+    pub needs_review: bool,
+}
+
+/// Optional scorecard metadata supplied when finishing or failing a task.
+#[derive(Debug, Clone, Default)]
+pub struct CompleteOptions<'a> {
+    /// Executor credited in the scorecard (defaults to the lease-holding `agent`).
+    pub executed_by: Option<&'a str>,
+    /// Estimated or actual USD cost for the attempt.
+    pub cost_usd: Option<f64>,
+}
+
+/// What happened after [`TaskBoard::complete_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteOutcome {
+    /// Id of the auto-created `capability="review"` task, if any.
+    pub review_task_id: Option<u64>,
+}
+
+/// What happened after [`TaskBoard::submit_review`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewOutcome {
+    pub review_task_id: u64,
+    pub target_task_id: u64,
+    pub approved: bool,
+    /// Ids requeued because the review rejected the target task.
+    pub requeued: Vec<u64>,
 }
 
 /// Who is asking for work, and what they can do.
@@ -196,10 +239,11 @@ impl BoardCounts {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct BoardState {
     next_id: u64,
     tasks: Vec<BoardTask>, // kept sorted by id
+    scorecard: AgentScorecard,
 }
 
 impl BoardState {
@@ -233,10 +277,20 @@ impl BoardState {
     /// Return expired leases to the queue (or fail them when attempts are exhausted).
     fn reap_expired(&mut self, now: u64) -> Vec<u64> {
         let mut newly_failed = Vec::new();
+        let mut expired_records: Vec<(String, String, u64)> = Vec::new();
         for t in &mut self.tasks {
             if t.status == TaskStatus::Running && t.lease_until_ms <= now {
                 let prev = t.assignee.take().unwrap_or_default();
+                let elapsed = if t.started_ms > 0 {
+                    now.saturating_sub(t.started_ms)
+                } else {
+                    0
+                };
+                if !prev.is_empty() {
+                    expired_records.push((prev.clone(), t.capability.clone(), elapsed));
+                }
                 t.lease_until_ms = 0;
+                t.started_ms = 0;
                 t.updated_ms = now;
                 if t.attempts >= t.max_attempts {
                     t.status = TaskStatus::Failed;
@@ -251,10 +305,68 @@ impl BoardState {
                 }
             }
         }
+        for (agent, cap, elapsed) in expired_records {
+            self.scorecard
+                .record(&agent, &cap, false, elapsed, 0.0, now);
+        }
         if !newly_failed.is_empty() {
             self.cascade_failures(now);
         }
         newly_failed
+    }
+
+    fn requeue_inner(
+        &mut self,
+        id: u64,
+        feedback: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<u64>, String> {
+        let initial_status = self.task_mut(id)?.status;
+        if !matches!(initial_status, TaskStatus::Failed | TaskStatus::Done) {
+            return Err(format!(
+                "task #{id} is {}, only failed or done tasks can be requeued",
+                initial_status.as_str()
+            ));
+        }
+        let mut revived: Vec<u64> = vec![id];
+        if initial_status == TaskStatus::Failed {
+            let mut queue = vec![id];
+            while let Some(cur) = queue.pop() {
+                for dep_t in &self.tasks {
+                    let cascaded_from_cur = dep_t.status == TaskStatus::Failed
+                        && dep_t.deps.contains(&cur)
+                        && dep_t
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with(DEPENDENCY_FAILED_PREFIX));
+                    if cascaded_from_cur && !revived.contains(&dep_t.id) {
+                        revived.push(dep_t.id);
+                        queue.push(dep_t.id);
+                    }
+                }
+            }
+        }
+        let clean_fb = feedback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        for rid in &revived {
+            let t = self.task_mut(*rid)?;
+            t.status = TaskStatus::Pending;
+            t.assignee = None;
+            t.lease_until_ms = 0;
+            t.started_ms = 0;
+            t.attempts = 0;
+            t.error = None;
+            t.result = None;
+            if *rid == id {
+                t.feedback = clean_fb.clone();
+            }
+            t.updated_ms = now;
+        }
+        self.cascade_failures(now);
+        revived.sort_unstable();
+        Ok(revived)
     }
 
     /// Fail every pending task that depends (transitively) on a failed task.
@@ -408,6 +520,7 @@ impl TaskBoard {
             state: Mutex::new(BoardState {
                 next_id: 1,
                 tasks: Vec::new(),
+                scorecard: AgentScorecard::default(),
             }),
             lock_timeout: Duration::from_secs(10),
             stale_lock_after: Duration::from_secs(30),
@@ -460,12 +573,14 @@ impl TaskBoard {
                 Ok(text) if text.trim().is_empty() => Ok(BoardState {
                     next_id: 1,
                     tasks: Vec::new(),
+                    scorecard: AgentScorecard::default(),
                 }),
                 Ok(text) => parse_board_json(&text)
                     .map_err(|e| format!("invalid board file {}: {e}", path.display())),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(BoardState {
                     next_id: 1,
                     tasks: Vec::new(),
+                    scorecard: AgentScorecard::default(),
                 }),
                 Err(e) => Err(format!("cannot read board {}: {e}", path.display())),
             },
@@ -545,8 +660,13 @@ impl TaskBoard {
                 status: TaskStatus::Pending,
                 assignee: None,
                 lease_until_ms: 0,
+                started_ms: 0,
                 attempts: 0,
                 max_attempts: task.max_attempts.max(1),
+                needs_review: task.needs_review,
+                review_of: None,
+                feedback: None,
+                cost_usd: None,
                 result: None,
                 error: None,
                 created_ms: now,
@@ -592,8 +712,13 @@ impl TaskBoard {
                     status: TaskStatus::Pending,
                     assignee: None,
                     lease_until_ms: 0,
+                    started_ms: 0,
                     attempts: 0,
                     max_attempts: max_attempts.max(1),
+                    needs_review: n.needs_review,
+                    review_of: None,
+                    feedback: None,
+                    cost_usd: None,
                     result: None,
                     error: None,
                     created_ms: now,
@@ -619,8 +744,9 @@ impl TaskBoard {
         self.claim_at(agent, Some(group), lease_ms, now_ms())
     }
 
-    /// Claim with an explicit clock. Expired leases are reclaimed first, then the ready task
-    /// preferring this agent (if any) wins, then the oldest (lowest id).
+    /// Claim with an explicit clock. Expired leases are reclaimed first; among ready tasks,
+    /// `preferred_agent` matching `agent` wins first, then the highest scorecard score for
+    /// `(agent, task.capability)`, then the oldest (lowest id).
     pub fn claim_at(
         &self,
         agent: &AgentSpec,
@@ -633,7 +759,7 @@ impl TaskBoard {
         }
         self.with_state(true, |st| {
             st.reap_expired(now);
-            let mut best: Option<(u8, u64, usize)> = None;
+            let mut best: Option<(u8, u32, u64, usize)> = None;
             for (idx, t) in st.tasks.iter().enumerate() {
                 if t.status != TaskStatus::Pending
                     || group.is_some_and(|g| t.group != g)
@@ -646,18 +772,22 @@ impl TaskBoard {
                     Some(p) if p.eq_ignore_ascii_case(&agent.name) => 0,
                     _ => 1,
                 };
-                let key = (rank, t.id, idx);
-                if best.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
+                let q =
+                    (st.scorecard.score(&agent.name, &t.capability) * 1_000_000.0).round() as u32;
+                let inv_score = u32::MAX - q;
+                let key = (rank, inv_score, t.id, idx);
+                if best.is_none_or(|b| (key.0, key.1, key.2) < (b.0, b.1, b.2)) {
                     best = Some(key);
                 }
             }
-            let Some((_, _, idx)) = best else {
+            let Some((_, _, _, idx)) = best else {
                 return Ok(None);
             };
             let t = &mut st.tasks[idx];
             t.status = TaskStatus::Running;
             t.assignee = Some(agent.name.clone());
             t.lease_until_ms = now.saturating_add(lease_ms.max(1));
+            t.started_ms = now;
             t.attempts += 1;
             t.updated_ms = now;
             Ok(Some(t.clone()))
@@ -686,25 +816,106 @@ impl TaskBoard {
 
     /// Record a successful result. Fails if the agent no longer holds the lease.
     pub fn complete(&self, id: u64, agent: &str, result: &str) -> Result<(), String> {
-        self.complete_at(id, agent, result, now_ms())
+        self.complete_with_at(id, agent, result, CompleteOptions::default(), now_ms())
+            .map(|_| ())
     }
 
     pub fn complete_at(&self, id: u64, agent: &str, result: &str, now: u64) -> Result<(), String> {
+        self.complete_with_at(id, agent, result, CompleteOptions::default(), now)
+            .map(|_| ())
+    }
+
+    /// Record a successful result with scorecard metadata and optional auto-review spawning.
+    pub fn complete_with(
+        &self,
+        id: u64,
+        agent: &str,
+        result: &str,
+        opts: CompleteOptions<'_>,
+    ) -> Result<CompleteOutcome, String> {
+        self.complete_with_at(id, agent, result, opts, now_ms())
+    }
+
+    pub fn complete_with_at(
+        &self,
+        id: u64,
+        agent: &str,
+        result: &str,
+        opts: CompleteOptions<'_>,
+        now: u64,
+    ) -> Result<CompleteOutcome, String> {
         self.with_state(true, |st| {
-            let t = owned_running(st, id, agent)?;
-            t.status = TaskStatus::Done;
-            t.lease_until_ms = 0;
-            t.result = Some(result.to_string());
-            t.error = None;
-            t.updated_ms = now;
-            Ok(())
+            let cost = opts.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+            let (cap, elapsed, spawn_info) = {
+                let t = owned_running(st, id, agent)?;
+                let elapsed = if t.started_ms > 0 {
+                    now.saturating_sub(t.started_ms)
+                } else {
+                    0
+                };
+                t.status = TaskStatus::Done;
+                t.lease_until_ms = 0;
+                t.started_ms = 0;
+                t.result = Some(result.to_string());
+                t.error = None;
+                t.cost_usd = cost;
+                t.updated_ms = now;
+                let spawn = if t.needs_review && t.capability != "review" {
+                    Some((t.group.clone(), t.title.clone(), t.prompt.clone()))
+                } else {
+                    None
+                };
+                (t.capability.clone(), elapsed, spawn)
+            };
+            let credit = opts
+                .executed_by
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(agent);
+            st.scorecard
+                .record(credit, &cap, true, elapsed, cost.unwrap_or(0.0), now);
+            let review_task_id = if let Some((group, orig_title, orig_prompt)) = spawn_info {
+                let existing = st.tasks.iter().filter(|x| x.review_of == Some(id)).count();
+                if existing < MAX_AUTO_REVIEW_ROUNDS {
+                    let rid = st.alloc_id();
+                    st.insert(BoardTask {
+                        id: rid,
+                        group,
+                        title: format!("review: {orig_title}"),
+                        prompt: build_review_prompt(id, &orig_title, &orig_prompt),
+                        capability: "review".to_string(),
+                        preferred_agent: None,
+                        deps: vec![id],
+                        status: TaskStatus::Pending,
+                        assignee: None,
+                        lease_until_ms: 0,
+                        started_ms: 0,
+                        attempts: 0,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        needs_review: false,
+                        review_of: Some(id),
+                        feedback: None,
+                        cost_usd: None,
+                        result: None,
+                        error: None,
+                        created_ms: now,
+                        updated_ms: now,
+                    });
+                    Some(rid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(CompleteOutcome { review_task_id })
         })
     }
 
     /// Record a failed attempt: requeue while attempts remain, otherwise fail the task and
     /// every task that depends on it.
     pub fn fail(&self, id: u64, agent: &str, error: &str) -> Result<FailOutcome, String> {
-        self.fail_at(id, agent, error, now_ms())
+        self.fail_with_at(id, agent, error, CompleteOptions::default(), now_ms())
     }
 
     pub fn fail_at(
@@ -714,24 +925,148 @@ impl TaskBoard {
         error: &str,
         now: u64,
     ) -> Result<FailOutcome, String> {
+        self.fail_with_at(id, agent, error, CompleteOptions::default(), now)
+    }
+
+    pub fn fail_with(
+        &self,
+        id: u64,
+        agent: &str,
+        error: &str,
+        opts: CompleteOptions<'_>,
+    ) -> Result<FailOutcome, String> {
+        self.fail_with_at(id, agent, error, opts, now_ms())
+    }
+
+    pub fn fail_with_at(
+        &self,
+        id: u64,
+        agent: &str,
+        error: &str,
+        opts: CompleteOptions<'_>,
+        now: u64,
+    ) -> Result<FailOutcome, String> {
         self.with_state(true, |st| {
-            let t = owned_running(st, id, agent)?;
-            t.lease_until_ms = 0;
-            t.error = Some(error.to_string());
-            t.updated_ms = now;
-            if t.attempts < t.max_attempts {
-                t.status = TaskStatus::Pending;
-                t.assignee = None;
-                let (attempts, max_attempts) = (t.attempts, t.max_attempts);
-                Ok(FailOutcome::Retrying {
-                    attempts,
-                    max_attempts,
-                })
-            } else {
-                t.status = TaskStatus::Failed;
-                let cascaded = st.cascade_failures(now);
-                Ok(FailOutcome::Failed { cascaded })
+            let cost = opts.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+            let (cap, elapsed, outcome) = {
+                let t = owned_running(st, id, agent)?;
+                let elapsed = if t.started_ms > 0 {
+                    now.saturating_sub(t.started_ms)
+                } else {
+                    0
+                };
+                t.lease_until_ms = 0;
+                t.started_ms = 0;
+                t.error = Some(error.to_string());
+                t.cost_usd = cost;
+                t.updated_ms = now;
+                let cap = t.capability.clone();
+                if t.attempts < t.max_attempts {
+                    t.status = TaskStatus::Pending;
+                    t.assignee = None;
+                    (
+                        cap,
+                        elapsed,
+                        Some(FailOutcome::Retrying {
+                            attempts: t.attempts,
+                            max_attempts: t.max_attempts,
+                        }),
+                    )
+                } else {
+                    t.status = TaskStatus::Failed;
+                    (cap, elapsed, None)
+                }
+            };
+            let credit = opts
+                .executed_by
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(agent);
+            st.scorecard
+                .record(credit, &cap, false, elapsed, cost.unwrap_or(0.0), now);
+            match outcome {
+                Some(retrying) => Ok(retrying),
+                None => {
+                    let cascaded = st.cascade_failures(now);
+                    Ok(FailOutcome::Failed { cascaded })
+                }
             }
+        })
+    }
+
+    /// Atomically finish a `review` task and, when `approved` is false, requeue its target
+    /// task with `feedback`.
+    pub fn submit_review(
+        &self,
+        review_id: u64,
+        agent: &str,
+        approved: bool,
+        feedback: Option<&str>,
+        opts: CompleteOptions<'_>,
+    ) -> Result<ReviewOutcome, String> {
+        self.submit_review_at(review_id, agent, approved, feedback, opts, now_ms())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_review_at(
+        &self,
+        review_id: u64,
+        agent: &str,
+        approved: bool,
+        feedback: Option<&str>,
+        opts: CompleteOptions<'_>,
+        now: u64,
+    ) -> Result<ReviewOutcome, String> {
+        self.with_state(true, |st| {
+            let cost = opts.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+            let clean_fb = feedback.map(str::trim).filter(|s| !s.is_empty());
+            let (target_id, cap, elapsed) = {
+                let t = owned_running(st, review_id, agent)?;
+                let target = t
+                    .review_of
+                    .or_else(|| {
+                        (t.capability == "review" && t.deps.len() == 1).then_some(t.deps[0])
+                    })
+                    .ok_or_else(|| {
+                        format!("task #{review_id} is not linked to a target task for review")
+                    })?;
+                let elapsed = if t.started_ms > 0 {
+                    now.saturating_sub(t.started_ms)
+                } else {
+                    0
+                };
+                t.status = TaskStatus::Done;
+                t.lease_until_ms = 0;
+                t.started_ms = 0;
+                t.cost_usd = cost;
+                t.error = None;
+                t.result = Some(match (approved, clean_fb) {
+                    (true, Some(fb)) => format!("APPROVE: {fb}"),
+                    (true, None) => "APPROVE".to_string(),
+                    (false, Some(fb)) => format!("REJECT: {fb}"),
+                    (false, None) => "REJECT".to_string(),
+                });
+                t.updated_ms = now;
+                (target, t.capability.clone(), elapsed)
+            };
+            let credit = opts
+                .executed_by
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(agent);
+            st.scorecard
+                .record(credit, &cap, true, elapsed, cost.unwrap_or(0.0), now);
+            let requeued = if !approved {
+                st.requeue_inner(target_id, clean_fb, now)?
+            } else {
+                Vec::new()
+            };
+            Ok(ReviewOutcome {
+                review_task_id: review_id,
+                target_task_id: target_id,
+                approved,
+                requeued,
+            })
         })
     }
 
@@ -743,55 +1078,35 @@ impl TaskBoard {
             t.status = TaskStatus::Pending;
             t.assignee = None;
             t.lease_until_ms = 0;
+            t.started_ms = 0;
             t.attempts = t.attempts.saturating_sub(1);
             t.updated_ms = now;
             Ok(())
         })
     }
 
-    /// Put a failed task back in the queue with a fresh attempt budget. Dependents that were
-    /// failed only because of it are requeued too. Returns every requeued id.
+    /// Put a failed or done task back in the queue with a fresh attempt budget. Dependents
+    /// that were failed only because of a failed task are requeued too. Returns every requeued id.
     pub fn requeue(&self, id: u64) -> Result<Vec<u64>, String> {
-        let now = now_ms();
-        self.with_state(true, |st| {
-            let t = st.task_mut(id)?;
-            if t.status != TaskStatus::Failed {
-                return Err(format!(
-                    "task #{id} is {}, only failed tasks can be requeued",
-                    t.status.as_str()
-                ));
-            }
-            let mut revived: Vec<u64> = vec![id];
-            let mut queue = vec![id];
-            while let Some(cur) = queue.pop() {
-                for dep_t in st.tasks.iter() {
-                    let cascaded_from_cur = dep_t.status == TaskStatus::Failed
-                        && dep_t.deps.contains(&cur)
-                        && dep_t
-                            .error
-                            .as_deref()
-                            .is_some_and(|e| e.starts_with(DEPENDENCY_FAILED_PREFIX));
-                    if cascaded_from_cur && !revived.contains(&dep_t.id) {
-                        revived.push(dep_t.id);
-                        queue.push(dep_t.id);
-                    }
-                }
-            }
-            for rid in &revived {
-                let t = st.task_mut(*rid)?;
-                t.status = TaskStatus::Pending;
-                t.assignee = None;
-                t.lease_until_ms = 0;
-                t.attempts = 0;
-                t.error = None;
-                t.result = None;
-                t.updated_ms = now;
-            }
-            // A revived dependent may still depend on another failed task.
-            st.cascade_failures(now);
-            revived.sort_unstable();
-            Ok(revived)
-        })
+        self.requeue_with_feedback_at(id, None, now_ms())
+    }
+
+    /// Like [`TaskBoard::requeue`], attaching optional review `feedback` shown on the next run.
+    pub fn requeue_with_feedback(
+        &self,
+        id: u64,
+        feedback: Option<&str>,
+    ) -> Result<Vec<u64>, String> {
+        self.requeue_with_feedback_at(id, feedback, now_ms())
+    }
+
+    pub fn requeue_with_feedback_at(
+        &self,
+        id: u64,
+        feedback: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<u64>, String> {
+        self.with_state(true, |st| st.requeue_inner(id, feedback, now))
     }
 
     /// Reclaim expired leases now (normally done lazily on every claim).
@@ -852,19 +1167,31 @@ impl TaskBoard {
     }
 
     /// The prompt an agent should actually run: the task prompt preceded by the results of
-    /// its (done) dependencies, so later steps build on earlier ones.
+    /// its (done) dependencies and any review feedback attached via `requeue_with_feedback`.
     pub fn prompt_with_dependency_results(&self, task: &BoardTask) -> Result<String, String> {
-        if task.deps.is_empty() {
+        let has_feedback = task
+            .feedback
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty());
+        if task.deps.is_empty() && !has_feedback {
             return Ok(task.prompt.clone());
         }
-        let deps = self.with_state(false, |st| {
-            Ok(task
-                .deps
-                .iter()
-                .filter_map(|d| st.index_of(*d).map(|i| st.tasks[i].clone()))
-                .collect::<Vec<_>>())
-        })?;
+        let deps = if task.deps.is_empty() {
+            Vec::new()
+        } else {
+            self.with_state(false, |st| {
+                Ok(task
+                    .deps
+                    .iter()
+                    .filter_map(|d| st.index_of(*d).map(|i| st.tasks[i].clone()))
+                    .collect::<Vec<_>>())
+            })?
+        };
         Ok(render_prompt_with_deps(task, &deps))
+    }
+
+    pub fn scorecard(&self) -> Result<AgentScorecard, String> {
+        self.with_state(false, |st| Ok(st.scorecard.clone()))
     }
 
     pub fn to_json(&self) -> Result<String, String> {
@@ -967,19 +1294,86 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Build the dependency-aware prompt for `task` from its dependency tasks.
-pub fn render_prompt_with_deps(task: &BoardTask, deps: &[BoardTask]) -> String {
-    let mut out = String::from("Results from prerequisite tasks:\n");
-    for d in deps {
-        let body = d.result.as_deref().unwrap_or("(no result)");
-        out.push_str(&format!(
-            "\n### #{} {}\n{}\n",
-            d.id,
-            d.title,
-            truncate_chars(body.trim(), MAX_DEP_RESULT_CHARS)
-        ));
+fn build_review_prompt(task_id: u64, title: &str, orig_prompt: &str) -> String {
+    format!(
+        "Review the result of task #{task_id} (\"{title}\").\n\nOriginal prompt:\n{}\n\nRespond starting with \"APPROVE\" if the result is correct and complete, or \"REJECT: <specific feedback>\" explaining what must be fixed.",
+        orig_prompt.trim()
+    )
+}
+
+/// Parse a review agent's reply into `(approved, feedback)`.
+///
+/// Replies starting (after stripping `<think>` blocks) with `REJECT` return `(false, reason)`;
+/// `APPROVE` or other replies default to `(true, None)`.
+pub fn parse_review_verdict(reply: &str) -> (bool, Option<String>) {
+    let stripped = strip_think_blocks(reply);
+    let trimmed = stripped.trim();
+    let first = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let upper = first.to_ascii_uppercase();
+    if upper.starts_with("REJECT") {
+        let rest = first
+            .get("REJECT".len()..)
+            .unwrap_or("")
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start_matches([':', '-', ' ', '\t'])
+            .trim();
+        let extra: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .skip(1)
+            .collect();
+        let mut fb = String::new();
+        if !rest.is_empty() {
+            fb.push_str(rest);
+        }
+        if !extra.is_empty() {
+            if !fb.is_empty() {
+                fb.push('\n');
+            }
+            fb.push_str(&extra.join("\n"));
+        }
+        let fb_opt = if fb.is_empty() { None } else { Some(fb) };
+        return (false, fb_opt);
     }
-    out.push_str("\nTask:\n");
+    (true, None)
+}
+
+/// Build the dependency- and feedback-aware prompt for `task`.
+pub fn render_prompt_with_deps(task: &BoardTask, deps: &[BoardTask]) -> String {
+    let mut out = String::new();
+    if !deps.is_empty() {
+        out.push_str("Results from prerequisite tasks:\n");
+        for d in deps {
+            let body = d.result.as_deref().unwrap_or("(no result)");
+            out.push_str(&format!(
+                "\n### #{} {}\n{}\n",
+                d.id,
+                d.title,
+                truncate_chars(body.trim(), MAX_DEP_RESULT_CHARS)
+            ));
+        }
+    }
+    if let Some(fb) = task
+        .feedback
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Previous attempt feedback (address these issues):\n");
+        out.push_str(&truncate_chars(fb, MAX_DEP_RESULT_CHARS));
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push_str("\nTask:\n");
+    }
     out.push_str(task.prompt.trim());
     out
 }
@@ -1021,11 +1415,25 @@ fn opt_str_json(v: &Option<String>) -> String {
     }
 }
 
+fn opt_u64_json(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn opt_f64_json(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.is_finite() => format!("{n:.6}"),
+        _ => "null".to_string(),
+    }
+}
+
 /// Serialize one task as a JSON object.
 pub fn task_to_json(t: &BoardTask) -> String {
     let deps: Vec<String> = t.deps.iter().map(u64::to_string).collect();
     format!(
-        "{{\"id\":{},\"group\":\"{}\",\"title\":\"{}\",\"prompt\":\"{}\",\"capability\":\"{}\",\"preferred_agent\":{},\"deps\":[{}],\"status\":\"{}\",\"assignee\":{},\"lease_until_ms\":{},\"attempts\":{},\"max_attempts\":{},\"result\":{},\"error\":{},\"created_ms\":{},\"updated_ms\":{}}}",
+        "{{\"id\":{},\"group\":\"{}\",\"title\":\"{}\",\"prompt\":\"{}\",\"capability\":\"{}\",\"preferred_agent\":{},\"deps\":[{}],\"status\":\"{}\",\"assignee\":{},\"lease_until_ms\":{},\"started_ms\":{},\"attempts\":{},\"max_attempts\":{},\"needs_review\":{},\"review_of\":{},\"feedback\":{},\"cost_usd\":{},\"result\":{},\"error\":{},\"created_ms\":{},\"updated_ms\":{}}}",
         t.id,
         json_escape(&t.group),
         json_escape(&t.title),
@@ -1036,8 +1444,13 @@ pub fn task_to_json(t: &BoardTask) -> String {
         t.status.as_str(),
         opt_str_json(&t.assignee),
         t.lease_until_ms,
+        t.started_ms,
         t.attempts,
         t.max_attempts,
+        t.needs_review,
+        opt_u64_json(t.review_of),
+        opt_str_json(&t.feedback),
+        opt_f64_json(t.cost_usd),
         opt_str_json(&t.result),
         opt_str_json(&t.error),
         t.created_ms,
@@ -1057,7 +1470,9 @@ fn board_to_json(st: &BoardState) -> String {
         out.push('\n');
         out.push_str(&task_to_json(t));
     }
-    out.push_str("\n]}\n");
+    out.push_str("\n],\"scorecard\":");
+    out.push_str(&st.scorecard.to_json());
+    out.push_str("}\n");
     out
 }
 
@@ -1093,7 +1508,7 @@ fn get_opt_string(m: &HashMap<String, JsonVal>, key: &str) -> Option<String> {
     m.get(key).and_then(JsonVal::as_str).map(str::to_string)
 }
 
-/// Parse one task object (as produced by [`task_to_json`]).
+/// Parse one task object (as produced by [`task_to_json`], tolerating missing v2 fields).
 pub fn task_from_json(v: &JsonVal) -> Result<BoardTask, String> {
     let m = v.as_obj().ok_or("task must be a JSON object")?;
     let deps = match m.get("deps") {
@@ -1111,6 +1526,16 @@ pub fn task_from_json(v: &JsonVal) -> Result<BoardTask, String> {
     if id == 0 {
         return Err("task id must be >= 1".to_string());
     }
+    let review_of = match m.get("review_of") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) if *n >= 1.0 && n.fract() == 0.0 => Some(*n as u64),
+        _ => return Err("field \"review_of\" must be a positive integer or null".to_string()),
+    };
+    let cost_usd = match m.get("cost_usd") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) if n.is_finite() && *n >= 0.0 => Some(*n),
+        _ => return Err("field \"cost_usd\" must be a non-negative number or null".to_string()),
+    };
     Ok(BoardTask {
         id,
         group: get_string(m, "group"),
@@ -1122,8 +1547,16 @@ pub fn task_from_json(v: &JsonVal) -> Result<BoardTask, String> {
         status: TaskStatus::parse(m.get("status").and_then(JsonVal::as_str).unwrap_or(""))?,
         assignee: get_opt_string(m, "assignee"),
         lease_until_ms: get_u64(m, "lease_until_ms")?,
+        started_ms: get_u64(m, "started_ms")?,
         attempts: get_u64(m, "attempts")? as u32,
         max_attempts: (get_u64(m, "max_attempts")? as u32).max(1),
+        needs_review: m
+            .get("needs_review")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false),
+        review_of,
+        feedback: get_opt_string(m, "feedback"),
+        cost_usd,
         result: get_opt_string(m, "result"),
         error: get_opt_string(m, "error"),
         created_ms: get_u64(m, "created_ms")?,
@@ -1148,11 +1581,19 @@ fn parse_board_json(text: &str) -> Result<BoardState, String> {
         None => Vec::new(),
         _ => return Err("tasks must be an array".to_string()),
     };
+    let scorecard = match m.get("scorecard") {
+        None | Some(JsonVal::Null) => AgentScorecard::default(),
+        Some(sv) => AgentScorecard::from_json_val(sv)?,
+    };
     tasks.sort_by_key(|t| t.id);
     tasks.dedup_by_key(|t| t.id);
     let max_id = tasks.iter().map(|t| t.id).max().unwrap_or(0);
     let next_id = get_u64(m, "next_id")?.max(max_id + 1);
-    Ok(BoardState { next_id, tasks })
+    Ok(BoardState {
+        next_id,
+        tasks,
+        scorecard,
+    })
 }
 
 #[cfg(test)]
@@ -1178,6 +1619,7 @@ mod tests {
             capability: cap.to_string(),
             preferred_agent: None,
             deps: deps.to_vec(),
+            needs_review: false,
         }
     }
 
@@ -1510,5 +1952,131 @@ mod tests {
         fs::write(&path, "{\"version\":99,\"tasks\":[]}").unwrap();
         assert!(TaskBoard::open(&path).unwrap_err().contains("newer"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v1_board_file_loads_and_upgrades_to_v2() {
+        let path = temp_board_path("v1");
+        let v1 = r#"{"version":1,"next_id":2,"tasks":[{"id":1,"group":"g","title":"old","prompt":"legacy","capability":"code","preferred_agent":null,"deps":[],"status":"done","assignee":"a","lease_until_ms":0,"attempts":1,"max_attempts":3,"result":"ok","error":null,"created_ms":10,"updated_ms":20}]}"#;
+        fs::write(&path, v1).unwrap();
+        let board = TaskBoard::open(&path).unwrap();
+        let t = board.get(1).unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Done);
+        assert!(!t.needs_review);
+        assert_eq!(t.feedback, None);
+        assert_eq!(t.started_ms, 0);
+        assert!(board.scorecard().unwrap().is_empty());
+
+        board
+            .requeue_with_feedback_at(1, Some("fix edge case"), 30)
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":2"), "{raw}");
+        let t2 = TaskBoard::open(&path).unwrap().get(1).unwrap().unwrap();
+        assert_eq!(t2.status, TaskStatus::Pending);
+        assert_eq!(t2.feedback.as_deref(), Some("fix edge case"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn review_spawns_rejects_with_feedback_and_caps_rounds() {
+        let board = TaskBoard::in_memory();
+        let mut nt = NewTask::new("impl", "write parser", "code");
+        nt.needs_review = true;
+        nt.group = "g1".to_string();
+        let id = board.add_task_at(nt, 1).unwrap();
+        let coder = AgentSpec::new("coder", &["code"]);
+        let reviewer = AgentSpec::new("rev", &["review"]);
+
+        for round in 0..MAX_AUTO_REVIEW_ROUNDS {
+            let t = board
+                .claim_at(&coder, None, 1000, 10 + (round as u64) * 10)
+                .unwrap()
+                .unwrap();
+            assert_eq!(t.id, id);
+            if round > 0 {
+                let p = board.prompt_with_dependency_results(&t).unwrap();
+                assert!(p.contains("missing test"), "{p}");
+            }
+            let out = board
+                .complete_with_at(
+                    id,
+                    "coder",
+                    "draft",
+                    CompleteOptions::default(),
+                    12 + (round as u64) * 10,
+                )
+                .unwrap();
+            let rid = out.review_task_id.expect("review task spawned");
+            let rt = board
+                .claim_at(&reviewer, None, 1000, 13 + (round as u64) * 10)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (rt.id, rt.review_of, rt.capability.as_str()),
+                (rid, Some(id), "review")
+            );
+            let ro = board
+                .submit_review_at(
+                    rid,
+                    "rev",
+                    false,
+                    Some("missing test"),
+                    CompleteOptions::default(),
+                    14 + (round as u64) * 10,
+                )
+                .unwrap();
+            assert_eq!(ro.requeued, vec![id]);
+            assert_eq!(board.get(id).unwrap().unwrap().status, TaskStatus::Pending);
+        }
+
+        let t = board.claim_at(&coder, None, 1000, 100).unwrap().unwrap();
+        let out = board
+            .complete_with_at(t.id, "coder", "final", CompleteOptions::default(), 101)
+            .unwrap();
+        assert_eq!(out.review_task_id, None);
+        assert!(board.group_finished("g1").unwrap());
+    }
+
+    #[test]
+    fn scorecard_prioritizes_stronger_capability_on_claim() {
+        let board = TaskBoard::in_memory();
+        let agent = AgentSpec::new("alice", &[]);
+        for i in 0..2 {
+            let cid = board
+                .add_task_at(NewTask::new("c", "c", "code"), i)
+                .unwrap();
+            board.claim_at(&agent, None, 100, i).unwrap().unwrap();
+            board.complete_at(cid, "alice", "ok", i + 10).unwrap();
+
+            let mut rt = NewTask::new("r", "r", "research");
+            rt.max_attempts = 1;
+            let rid = board.add_task_at(rt, i).unwrap();
+            board.claim_at(&agent, None, 100, i).unwrap().unwrap();
+            board.fail_at(rid, "alice", "err", i + 10).unwrap();
+        }
+        let r_new = board
+            .add_task_at(NewTask::new("r-new", "r", "research"), 50)
+            .unwrap();
+        let c_new = board
+            .add_task_at(NewTask::new("c-new", "c", "code"), 50)
+            .unwrap();
+        assert!(r_new < c_new);
+        let picked = board.claim_at(&agent, None, 100, 51).unwrap().unwrap();
+        assert_eq!(picked.id, c_new);
+    }
+
+    #[test]
+    fn parse_review_verdict_handles_approve_reject_and_think() {
+        assert_eq!(parse_review_verdict("APPROVE"), (true, None));
+        assert_eq!(
+            parse_review_verdict("<think>hmm</think>\nREJECT: add null check\nline2"),
+            (false, Some("add null check\nline2".to_string()))
+        );
+        assert_eq!(
+            parse_review_verdict("REJECTED - bad"),
+            (false, Some("bad".to_string()))
+        );
+        assert_eq!(parse_review_verdict("Looks fine"), (true, None));
     }
 }

@@ -762,6 +762,7 @@ fn http_server_endpoints_and_sse_streaming() {
         peers: PeerHub::empty(),
         vault_dir: None,
         distill_path: None,
+        board_path: None,
         auto_shutdown: false,
     };
     assert!(serve(&model, &tok, &bad_cfg).is_err());
@@ -796,6 +797,7 @@ fn http_server_endpoints_and_sse_streaming() {
             peers: PeerHub::empty(),
             vault_dir: Some(vault_bg),
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1061,6 +1063,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             peers: PeerHub::empty(),
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(
@@ -1201,6 +1204,7 @@ fn hub_mcp_http_and_failover_end_to_end() {
             peers: hub_peers,
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
@@ -1374,6 +1378,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             peers: PeerHub::empty(),
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(
@@ -1479,6 +1484,7 @@ fn orchestrator_parallel_fanout_http_mcp_and_cli() {
             peers: hub_peers,
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(hub_listener, &hub_model_bg, &hub_tok_bg, &cfg, &hub_stop_bg).unwrap();
@@ -1570,6 +1576,7 @@ fn http_server_auto_shutdown_grace_and_reload_cancel() {
             peers: PeerHub::empty(),
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: true,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1641,6 +1648,7 @@ fn http_server_econ_cascade_cache_and_savings_endpoint() {
             peers: PeerHub::empty(),
             vault_dir: None,
             distill_path: None,
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1935,6 +1943,7 @@ fn http_server_distill_endpoints_and_local_memory_recall() {
                 peers: PeerHub::empty(),
                 vault_dir: None,
                 distill_path: None,
+                board_path: None,
                 auto_shutdown: false,
             };
             serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -1973,6 +1982,7 @@ fn http_server_distill_endpoints_and_local_memory_recall() {
             peers: PeerHub::empty(),
             vault_dir: None,
             distill_path: Some(distill_bg),
+            board_path: None,
             auto_shutdown: false,
         };
         serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
@@ -2290,5 +2300,401 @@ fn cli_orchestrate_plan_mode_board_and_fallback() {
         Some(2.0)
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_server_board_review_scorecard_and_orchestrate_plan_mode() {
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{parse_json, serve_with_listener, JsonVal, ServeConfig};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let send_to = |addr: std::net::SocketAddr, raw_req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let get = |addr: std::net::SocketAddr, path: &str| -> String {
+        send_to(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        )
+    };
+    let post_json = |addr: std::net::SocketAddr, path: &str, body: &str| -> String {
+        send_to(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let body_json = |resp: &str| -> JsonVal {
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap_or(("", resp));
+        parse_json(body).unwrap_or_else(|e| panic!("bad json ({e}): {resp}"))
+    };
+
+    // 1. Disabled board mode returns 400 and advertises false.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_bg, model_bg, tok_bg) = (Arc::clone(&stop), Arc::clone(&model), Arc::clone(&tok));
+        let handle = thread::spawn(move || {
+            let cfg = ServeConfig {
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                threads: 1,
+                default_raw: false,
+                allow_remote: false,
+                seed: 42,
+                peers: PeerHub::empty(),
+                vault_dir: None,
+                distill_path: None,
+                board_path: None,
+                auto_shutdown: false,
+            };
+            serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+        });
+        assert!(get(addr, "/v1/board").starts_with("HTTP/1.1 400"));
+        assert!(get(addr, "/v1/board/tasks").starts_with("HTTP/1.1 400"));
+        let h = get(addr, "/health");
+        assert!(h.contains("\"board_enabled\":false"), "{h}");
+        let card = get(addr, "/.well-known/agent.json");
+        assert!(card.contains("\"task_board\":false"), "{card}");
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        handle.join().unwrap();
+    }
+
+    // 2. Enabled board mode + review + scorecard + POST /v1/orchestrate plan_mode.
+    let dir = std::env::temp_dir().join(format!("minibrain_http_board_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let board_path = dir.join("board.json");
+    let stub = dir.join("planner.sh");
+    fs::write(
+        &stub,
+        "#!/usr/bin/env bash\nprintf '%s\\n' '[{\"title\":\"s1\",\"prompt\":\"first\",\"capability\":\"research\",\"deps\":[]},{\"title\":\"s2\",\"prompt\":\"second\",\"capability\":\"code\",\"deps\":[0]}]'\n",
+    )
+    .unwrap();
+    let peers = PeerHub::from_json(&format!(
+        "{{\"peers\":[{{\"name\":\"stub-planner\",\"kind\":\"cli\",\"command\":\"bash\",\"args\":[\"{}\"],\"prompt_mode\":\"stdin\",\"capabilities\":[\"planning\"],\"priority\":90,\"enabled\":true}}]}}",
+        stub.display()
+    ))
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_bg, model_bg, tok_bg, bp_bg) = (
+        Arc::clone(&stop),
+        Arc::clone(&model),
+        Arc::clone(&tok),
+        board_path.clone(),
+    );
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers,
+            vault_dir: None,
+            distill_path: None,
+            board_path: Some(bp_bg),
+            auto_shutdown: false,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let h = get(addr, "/health");
+    assert!(h.contains("\"board_enabled\":true"), "{h}");
+    let card = get(addr, "/.well-known/agent.json");
+    assert!(card.contains("\"task_board\":true"), "{card}");
+    assert!(card.contains("/v1/board/scorecard"), "{card}");
+
+    // Add task with needs_review, fetch, 404 check.
+    let add_r = post_json(
+        addr,
+        "/v1/board/tasks",
+        r#"{"prompt":"impl api","capability":"code","group":"g1","needs_review":true}"#,
+    );
+    assert!(add_r.starts_with("HTTP/1.1 200"), "{add_r}");
+    let t1 = body_json(&add_r)
+        .as_obj()
+        .unwrap()
+        .get("id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+    let list_r = get(addr, "/v1/board/tasks?status=pending&group=g1");
+    assert_eq!(
+        body_json(&list_r)
+            .as_obj()
+            .unwrap()
+            .get("tasks")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(get(addr, &format!("/v1/board/tasks/{t1}")).contains("\"needs_review\":true"));
+    assert!(get(addr, "/v1/board/tasks/99999").starts_with("HTTP/1.1 404"));
+
+    // Claim -> heartbeat -> wrong-agent 409 -> complete (spawns review).
+    let cl = post_json(
+        addr,
+        "/v1/board/claim",
+        r#"{"agent":"coder","capabilities":["code"],"group":"g1"}"#,
+    );
+    assert_eq!(
+        body_json(&cl)
+            .as_obj()
+            .unwrap()
+            .get("task")
+            .unwrap()
+            .as_obj()
+            .unwrap()
+            .get("id")
+            .and_then(JsonVal::as_f64),
+        Some(t1 as f64)
+    );
+    assert!(post_json(
+        addr,
+        &format!("/v1/board/tasks/{t1}/heartbeat"),
+        r#"{"agent":"coder","lease_sec":120}"#,
+    )
+    .starts_with("HTTP/1.1 200"));
+    assert!(post_json(
+        addr,
+        &format!("/v1/board/tasks/{t1}/complete"),
+        r#"{"agent":"intruder","result":"x"}"#,
+    )
+    .starts_with("HTTP/1.1 409"));
+    let c1 = post_json(
+        addr,
+        &format!("/v1/board/tasks/{t1}/complete"),
+        r#"{"agent":"coder","result":"v1","cost_usd":0.002}"#,
+    );
+    let r1 = body_json(&c1)
+        .as_obj()
+        .unwrap()
+        .get("review_task_id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+
+    // Review reject -> requeue with feedback -> reclaim sees feedback -> approve.
+    let rcl = post_json(
+        addr,
+        "/v1/board/claim",
+        r#"{"agent":"rev","capabilities":["review"],"group":"g1"}"#,
+    );
+    assert_eq!(
+        body_json(&rcl)
+            .as_obj()
+            .unwrap()
+            .get("task")
+            .unwrap()
+            .as_obj()
+            .unwrap()
+            .get("id")
+            .and_then(JsonVal::as_f64),
+        Some(r1 as f64)
+    );
+    let rej = post_json(
+        addr,
+        &format!("/v1/board/tasks/{r1}/review"),
+        r#"{"agent":"rev","approved":false,"feedback":"check edge case"}"#,
+    );
+    assert_eq!(
+        body_json(&rej)
+            .as_obj()
+            .unwrap()
+            .get("approved")
+            .and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    let cl2 = post_json(
+        addr,
+        "/v1/board/claim",
+        r#"{"agent":"coder","capabilities":["code"],"group":"g1"}"#,
+    );
+    assert!(body_json(&cl2)
+        .as_obj()
+        .unwrap()
+        .get("run_prompt")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .contains("check edge case"));
+    let c2 = post_json(
+        addr,
+        &format!("/v1/board/tasks/{t1}/complete"),
+        r#"{"agent":"coder","result":"v2"}"#,
+    );
+    let r2 = body_json(&c2)
+        .as_obj()
+        .unwrap()
+        .get("review_task_id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+    post_json(
+        addr,
+        "/v1/board/claim",
+        r#"{"agent":"rev","capabilities":["review"],"group":"g1"}"#,
+    );
+    let app = post_json(
+        addr,
+        &format!("/v1/board/tasks/{r2}/review"),
+        r#"{"agent":"rev","approved":true}"#,
+    );
+    assert_eq!(
+        body_json(&app)
+            .as_obj()
+            .unwrap()
+            .get("approved")
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    // Requeue done task -> claim -> release.
+    assert!(
+        post_json(addr, &format!("/v1/board/tasks/{t1}/requeue"), "").starts_with("HTTP/1.1 200")
+    );
+    post_json(
+        addr,
+        "/v1/board/claim",
+        r#"{"agent":"coder","capabilities":["code"],"group":"g1"}"#,
+    );
+    assert!(post_json(
+        addr,
+        &format!("/v1/board/tasks/{t1}/release"),
+        r#"{"agent":"coder"}"#,
+    )
+    .starts_with("HTTP/1.1 200"));
+
+    // Scorecard & full board snapshot & plan endpoint.
+    let sc = body_json(&get(addr, "/v1/board/scorecard"));
+    assert!(
+        sc.as_obj()
+            .unwrap()
+            .get("entries")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .len()
+            >= 2
+    );
+    assert_eq!(
+        body_json(&get(addr, "/v1/board"))
+            .as_obj()
+            .unwrap()
+            .get("version")
+            .and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+    let pl = post_json(
+        addr,
+        "/v1/board/plan",
+        r#"{"group":"gp","nodes":[{"title":"a","prompt":"pa","deps":[]},{"title":"b","prompt":"pb","deps":[0],"needs_review":true}]}"#,
+    );
+    assert!(pl.starts_with("HTTP/1.1 200"), "{pl}");
+    assert_eq!(
+        body_json(&pl)
+            .as_obj()
+            .unwrap()
+            .get("task_ids")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(post_json(
+        addr,
+        "/v1/board/plan",
+        r#"{"nodes":[{"prompt":"a","deps":[0]}]}"#,
+    )
+    .starts_with("HTTP/1.1 400"));
+
+    // POST /v1/orchestrate validation + plan_mode.
+    assert!(post_json(addr, "/v1/orchestrate", r#"{"task":"   "}"#).starts_with("HTTP/1.1 400"));
+    assert!(post_json(
+        addr,
+        "/v1/orchestrate",
+        r#"{"task":"hi","plan_mode":"bogus"}"#
+    )
+    .starts_with("HTTP/1.1 400"));
+    let ob = post_json(
+        addr,
+        "/v1/orchestrate",
+        r#"{"task":"plan me","plan_mode":"board","planner":"stub-planner","max_tokens":4,"temperature":0}"#,
+    );
+    assert!(ob.starts_with("HTTP/1.1 200"), "{ob}");
+    let ob_v = body_json(&ob);
+    let ob_o = ob_v.as_obj().unwrap();
+    assert_eq!(
+        ob_o.get("plan_mode").and_then(JsonVal::as_str),
+        Some("board")
+    );
+    assert_eq!(
+        ob_o.get("planner").and_then(JsonVal::as_str),
+        Some("stub-planner")
+    );
+    assert!(ob_o
+        .get("planning_task_id")
+        .and_then(JsonVal::as_f64)
+        .is_some());
+    assert_eq!(
+        ob_o.get("subtask_count").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+
+    let os = post_json(
+        addr,
+        "/v1/orchestrate",
+        r#"{"task":"strict fail","plan_mode":"llm","plan_strict":true,"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(os.starts_with("HTTP/1.1 500"), "{os}");
+
+    let ofb = post_json(
+        addr,
+        "/v1/orchestrate",
+        r#"{"task":"[research] a ; [code] b","plan_mode":"llm","max_tokens":4,"temperature":0}"#,
+    );
+    assert!(ofb.starts_with("HTTP/1.1 200"), "{ofb}");
+    let ofb_v = body_json(&ofb);
+    let ofb_o = ofb_v.as_obj().unwrap();
+    assert_eq!(
+        ofb_o.get("plan_mode").and_then(JsonVal::as_str),
+        Some("llm")
+    );
+    assert_eq!(
+        ofb_o.get("planner").and_then(JsonVal::as_str),
+        Some("rule-fallback")
+    );
+    assert!(ofb_o
+        .get("plan_fallback")
+        .and_then(JsonVal::as_str)
+        .is_some());
+    assert_eq!(
+        ofb_o.get("subtask_count").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

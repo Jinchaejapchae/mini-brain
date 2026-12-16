@@ -20,7 +20,7 @@ use crate::distill::strip_think_blocks;
 use crate::grammar::Grammar;
 use crate::hub::{infer_capability, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
-use crate::orchestrator::BoardOrchestrateConfig;
+use crate::orchestrator::{decompose_task, subtasks_to_plan, BoardOrchestrateConfig};
 use crate::server::{parse_json, JsonVal};
 use crate::tokenizer::Tokenizer;
 
@@ -55,6 +55,14 @@ pub enum PlanMode {
 }
 
 impl PlanMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Llm => "llm",
+            Self::Board => "board",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rule" => Ok(Self::Rule),
@@ -74,6 +82,16 @@ pub struct PlanningResult {
     pub planner: String,
     pub planning_task_id: Option<u64>,
     pub raw_json: String,
+}
+
+/// Outcome of resolving a task plan according to [`PlanMode`] and strictness.
+#[derive(Debug, Clone)]
+pub struct PlanResolution {
+    pub nodes: Vec<PlanNode>,
+    pub planner: String,
+    pub planning_task_id: Option<u64>,
+    /// Present when LLM or board planning failed and fell back to rule-based decomposition.
+    pub fallback_reason: Option<String>,
 }
 
 fn short_title(text: &str, max_chars: usize) -> String {
@@ -243,12 +261,20 @@ pub fn parse_plan_json(raw: &str, max_subtasks: usize) -> Result<Vec<PlanNode>, 
                 }
             }
         }
+        let needs_review = match obj.get("needs_review") {
+            None | Some(JsonVal::Null) => false,
+            Some(JsonVal::Bool(b)) => *b,
+            Some(_) => {
+                return Err(format!("plan task {idx} 'needs_review' must be a boolean"));
+            }
+        };
         nodes.push(PlanNode {
             title,
             prompt,
             capability,
             preferred_agent,
             deps,
+            needs_review,
         });
     }
     validate_plan(&nodes)?;
@@ -381,6 +407,73 @@ where
     }
 }
 
+/// Resolve a validated plan for `task` using `mode`, falling back to rule-based
+/// decomposition unless `plan_strict` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_plan<F>(
+    mode: PlanMode,
+    hub: &PeerHub,
+    board: &TaskBoard,
+    group: &str,
+    task: &str,
+    context_summary: &str,
+    preferred_planner: Option<&str>,
+    plan_strict: bool,
+    bcfg: &BoardOrchestrateConfig,
+    mut local_llm_plan: F,
+) -> Result<PlanResolution, String>
+where
+    F: FnMut() -> Result<PlanningResult, String>,
+{
+    if task.trim().is_empty() {
+        return Err("task must not be empty".to_string());
+    }
+    let rule_nodes = || {
+        let nodes = subtasks_to_plan(&decompose_task(task, bcfg.base.max_subtasks));
+        if nodes.is_empty() {
+            Err("task must not be empty".to_string())
+        } else {
+            Ok(nodes)
+        }
+    };
+    let attempt = match mode {
+        PlanMode::Rule => {
+            return Ok(PlanResolution {
+                nodes: rule_nodes()?,
+                planner: "rule".to_string(),
+                planning_task_id: None,
+                fallback_reason: None,
+            });
+        }
+        PlanMode::Llm => local_llm_plan(),
+        PlanMode::Board => plan_on_board(
+            hub,
+            board,
+            group,
+            task,
+            context_summary,
+            preferred_planner,
+            bcfg,
+            || local_llm_plan().map(|r| r.raw_json),
+        ),
+    };
+    match attempt {
+        Ok(pr) => Ok(PlanResolution {
+            nodes: pr.nodes,
+            planner: pr.planner,
+            planning_task_id: pr.planning_task_id,
+            fallback_reason: None,
+        }),
+        Err(e) if plan_strict => Err(format!("planning failed: {e}")),
+        Err(e) => Ok(PlanResolution {
+            nodes: rule_nodes()?,
+            planner: "rule-fallback".to_string(),
+            planning_task_id: None,
+            fallback_reason: Some(e),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +582,18 @@ mod tests {
         let tasks = board.group_tasks("g-bad").unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, TaskStatus::Failed);
+    }
+
+    #[test]
+    fn parse_plan_json_parses_needs_review_flag() {
+        let nodes = parse_plan_json(
+            r#"[{"prompt":"a","deps":[]},{"prompt":"b","deps":[0],"needs_review":true},{"prompt":"c","deps":[],"needs_review":null}]"#,
+            4,
+        )
+        .unwrap();
+        assert!(!nodes[0].needs_review);
+        assert!(nodes[1].needs_review);
+        assert!(!nodes[2].needs_review);
+        assert!(parse_plan_json(r#"[{"prompt":"a","needs_review":"yes"}]"#, 4).is_err());
     }
 }

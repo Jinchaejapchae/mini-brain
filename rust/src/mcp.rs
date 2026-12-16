@@ -8,8 +8,8 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use crate::board::{
-    counts_to_json, task_to_json, AgentSpec, FailOutcome, NewTask, TaskBoard, TaskStatus,
-    DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
+    counts_to_json, task_to_json, AgentSpec, CompleteOptions, FailOutcome, NewTask, TaskBoard,
+    TaskStatus, DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS,
 };
 use crate::chat::{
     encode_messages_fit, generate_reply, resolve_system_prompt, ChatMessage, GenerateConfig,
@@ -129,10 +129,11 @@ const BOARD_TOOLS_JSON: &str = concat!(
         "\"deps\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"Ids of tasks that must finish first\"},",
         "\"preferred_agent\":{\"type\":\"string\",\"description\":\"Agent that should be offered this task first\"},",
         "\"group\":{\"type\":\"string\",\"description\":\"Optional group name\"},",
-        "\"max_attempts\":{\"type\":\"integer\",\"description\":\"Attempts before the task is marked failed (default 3)\"}",
+        "\"max_attempts\":{\"type\":\"integer\",\"description\":\"Attempts before the task is marked failed (default 3)\"},",
+        "\"needs_review\":{\"type\":\"boolean\",\"description\":\"Auto-spawn a capability=review task when this task completes\"}",
         "},\"required\":[\"prompt\"]}},",
         "{\"name\":\"minibrain_board_claim\",",
-        "\"description\":\"Atomically claim the next ready task you can do. Returns the task (run_prompt includes results of its dependencies) or null.\",",
+        "\"description\":\"Atomically claim the next ready task you can do. Returns the task (run_prompt includes results of its dependencies and any review feedback) or null.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"agent\":{\"type\":\"string\",\"description\":\"Your agent name (used for complete/fail)\"},",
         "\"capabilities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Capabilities you can handle (empty = any)\"},",
@@ -146,17 +147,36 @@ const BOARD_TOOLS_JSON: &str = concat!(
         "\"lease_sec\":{\"type\":\"integer\",\"description\":\"New lease length in seconds (default 600)\"}",
         "},\"required\":[\"id\",\"agent\"]}},",
         "{\"name\":\"minibrain_board_complete\",",
-        "\"description\":\"Report the result of a task you claimed.\",",
+        "\"description\":\"Report the result of a task you claimed. Returns review_task_id if an auto-review task was spawned.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
-        "\"result\":{\"type\":\"string\",\"description\":\"Task output\"}",
+        "\"result\":{\"type\":\"string\",\"description\":\"Task output\"},",
+        "\"cost_usd\":{\"type\":\"number\",\"description\":\"Optional estimated USD cost for the scorecard\"}",
         "},\"required\":[\"id\",\"agent\",\"result\"]}},",
         "{\"name\":\"minibrain_board_fail\",",
         "\"description\":\"Report that a claimed task failed. It is retried until its attempts run out.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
-        "\"error\":{\"type\":\"string\",\"description\":\"What went wrong\"}",
-        "},\"required\":[\"id\",\"agent\",\"error\"]}}"
+        "\"error\":{\"type\":\"string\",\"description\":\"What went wrong\"},",
+        "\"cost_usd\":{\"type\":\"number\",\"description\":\"Optional estimated USD cost for the scorecard\"}",
+        "},\"required\":[\"id\",\"agent\",\"error\"]}},",
+        "{\"name\":\"minibrain_board_requeue\",",
+        "\"description\":\"Requeue a failed or done task back to pending with optional feedback shown on the next run.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"id\":{\"type\":\"integer\"},",
+        "\"feedback\":{\"type\":\"string\",\"description\":\"Optional review feedback attached to the task\"}",
+        "},\"required\":[\"id\"]}},",
+        "{\"name\":\"minibrain_board_review\",",
+        "\"description\":\"Submit a review verdict for a claimed review task. Rejecting atomically requeues the target task with feedback.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
+        "\"id\":{\"type\":\"integer\"},\"agent\":{\"type\":\"string\"},",
+        "\"approved\":{\"type\":\"boolean\"},",
+        "\"feedback\":{\"type\":\"string\",\"description\":\"Optional feedback (required context when rejecting)\"},",
+        "\"cost_usd\":{\"type\":\"number\",\"description\":\"Optional estimated USD cost for the scorecard\"}",
+        "},\"required\":[\"id\",\"agent\",\"approved\"]}},",
+        "{\"name\":\"minibrain_board_scorecard\",",
+        "\"description\":\"Return per-(agent, capability) success rate, latency, cost, and routing score from the task board.\",",
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
 );
 
 fn tools_list_json(board_enabled: bool) -> String {
@@ -177,8 +197,14 @@ fn arg_str<'a>(args: &'a std::collections::HashMap<String, JsonVal>, key: &str) 
 fn arg_u64(args: &std::collections::HashMap<String, JsonVal>, key: &str) -> Option<u64> {
     args.get(key)
         .and_then(JsonVal::as_f64)
-        .filter(|v| *v >= 0.0 && v.fract() == 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
         .map(|v| v as u64)
+}
+
+fn arg_cost_usd(args: &std::collections::HashMap<String, JsonVal>) -> Option<f64> {
+    args.get("cost_usd")
+        .and_then(JsonVal::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn arg_str_list(args: &std::collections::HashMap<String, JsonVal>, key: &str) -> Vec<String> {
@@ -258,6 +284,10 @@ fn handle_board_tool(
                     max_attempts: arg_u64(args, "max_attempts")
                         .map(|v| v.clamp(1, 100) as u32)
                         .unwrap_or(DEFAULT_MAX_ATTEMPTS),
+                    needs_review: args
+                        .get("needs_review")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false),
                 })?;
                 Ok(format!("{{\"id\":{id}}}"))
             }
@@ -293,12 +323,28 @@ fn handle_board_tool(
                     .ok_or_else(|| {
                         "minibrain_board_complete requires string 'result'".to_string()
                     })?;
-                board.complete(need_id()?, need_agent()?, result)?;
-                Ok("{\"status\":\"done\"}".to_string())
+                let out = board.complete_with(
+                    need_id()?,
+                    need_agent()?,
+                    result,
+                    CompleteOptions {
+                        executed_by: None,
+                        cost_usd: arg_cost_usd(args),
+                    },
+                )?;
+                let rid = out
+                    .review_task_id
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                Ok(format!("{{\"status\":\"done\",\"review_task_id\":{rid}}}"))
             }
             "minibrain_board_fail" => {
                 let error = arg_str(args, "error").unwrap_or("failed without details");
-                Ok(match board.fail(need_id()?, need_agent()?, error)? {
+                let opts = CompleteOptions {
+                    executed_by: None,
+                    cost_usd: arg_cost_usd(args),
+                };
+                Ok(match board.fail_with(need_id()?, need_agent()?, error, opts)? {
                     FailOutcome::Retrying {
                         attempts,
                         max_attempts,
@@ -314,6 +360,41 @@ fn handle_board_tool(
                     }
                 })
             }
+            "minibrain_board_requeue" => {
+                let ids: Vec<String> = board
+                    .requeue_with_feedback(need_id()?, arg_str(args, "feedback"))?
+                    .iter()
+                    .map(u64::to_string)
+                    .collect();
+                Ok(format!("{{\"requeued\":[{}]}}", ids.join(",")))
+            }
+            "minibrain_board_review" => {
+                let approved =
+                    args.get("approved")
+                        .and_then(JsonVal::as_bool)
+                        .ok_or_else(|| {
+                            "minibrain_board_review requires boolean 'approved'".to_string()
+                        })?;
+                let out = board.submit_review(
+                    need_id()?,
+                    need_agent()?,
+                    approved,
+                    arg_str(args, "feedback"),
+                    CompleteOptions {
+                        executed_by: None,
+                        cost_usd: arg_cost_usd(args),
+                    },
+                )?;
+                let req: Vec<String> = out.requeued.iter().map(u64::to_string).collect();
+                Ok(format!(
+                    "{{\"review_task_id\":{},\"target_task_id\":{},\"approved\":{},\"requeued\":[{}]}}",
+                    out.review_task_id,
+                    out.target_task_id,
+                    out.approved,
+                    req.join(",")
+                ))
+            }
+            "minibrain_board_scorecard" => Ok(board.scorecard()?.to_json()),
             other => Err(format!("unknown board tool {other:?}")),
         }
     };
@@ -719,7 +800,7 @@ mod tests {
 
     #[test]
     fn tools_list_schema_is_valid_json() {
-        for (board, expected) in [(false, 6), (true, 12)] {
+        for (board, expected) in [(false, 6), (true, 15)] {
             let parsed = parse_json(&tools_list_json(board)).unwrap();
             let tools = parsed
                 .as_obj()
@@ -811,6 +892,108 @@ mod tests {
         let listed = call("minibrain_board_list", r#"{"status":"done"}"#).unwrap();
         let obj = listed.as_obj().unwrap();
         assert_eq!(obj.get("tasks").and_then(JsonVal::as_arr).unwrap().len(), 1);
+
+        // Review spawn -> reject with feedback -> retry -> approve -> scorecard.
+        let rev_added = call(
+            "minibrain_board_add",
+            r#"{"prompt":"ship patch","capability":"code","needs_review":true,"group":"rev"}"#,
+        )
+        .unwrap();
+        let tid = rev_added
+            .as_obj()
+            .unwrap()
+            .get("id")
+            .and_then(JsonVal::as_f64)
+            .unwrap() as u64;
+        call(
+            "minibrain_board_claim",
+            r#"{"agent":"coder","capabilities":["code"],"group":"rev"}"#,
+        )
+        .unwrap();
+        let done = call(
+            "minibrain_board_complete",
+            &format!(r#"{{"id":{tid},"agent":"coder","result":"v1","cost_usd":0.001}}"#),
+        )
+        .unwrap();
+        let rid = done
+            .as_obj()
+            .unwrap()
+            .get("review_task_id")
+            .and_then(JsonVal::as_f64)
+            .unwrap() as u64;
+        call(
+            "minibrain_board_claim",
+            r#"{"agent":"reviewer","capabilities":["review"],"group":"rev"}"#,
+        )
+        .unwrap();
+        let rej = call(
+            "minibrain_board_review",
+            &format!(r#"{{"id":{rid},"agent":"reviewer","approved":false,"feedback":"add test"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            rej.as_obj()
+                .unwrap()
+                .get("approved")
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+        let retry = call(
+            "minibrain_board_claim",
+            r#"{"agent":"coder","capabilities":["code"],"group":"rev"}"#,
+        )
+        .unwrap();
+        assert!(retry
+            .as_obj()
+            .unwrap()
+            .get("run_prompt")
+            .and_then(JsonVal::as_str)
+            .unwrap()
+            .contains("add test"));
+        let done2 = call(
+            "minibrain_board_complete",
+            &format!(r#"{{"id":{tid},"agent":"coder","result":"v2"}}"#),
+        )
+        .unwrap();
+        let rid2 = done2
+            .as_obj()
+            .unwrap()
+            .get("review_task_id")
+            .and_then(JsonVal::as_f64)
+            .unwrap() as u64;
+        call(
+            "minibrain_board_claim",
+            r#"{"agent":"reviewer","capabilities":["review"],"group":"rev"}"#,
+        )
+        .unwrap();
+        call(
+            "minibrain_board_review",
+            &format!(r#"{{"id":{rid2},"agent":"reviewer","approved":true}}"#),
+        )
+        .unwrap();
+        let req = call(
+            "minibrain_board_requeue",
+            &format!(r#"{{"id":{tid},"feedback":"recheck"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            req.as_obj()
+                .unwrap()
+                .get("requeued")
+                .and_then(JsonVal::as_arr)
+                .unwrap()
+                .len(),
+            1
+        );
+        let sc = call("minibrain_board_scorecard", "{}").unwrap();
+        assert!(!sc
+            .as_obj()
+            .unwrap()
+            .get("entries")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .is_empty());
+
         assert!(handle_board_tool("minibrain_chat", &Default::default(), &path).is_none());
         let _ = std::fs::remove_file(&path);
     }
