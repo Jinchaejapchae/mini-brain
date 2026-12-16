@@ -4,10 +4,10 @@
 //! 3. Complexity-aware cascade routing (Local/Ollama $0 first, Frontier only for complex tasks)
 //! 4. Real-time savings ledger (`GET /v1/savings`) measuring baseline vs actual estimated cost.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::hub::{infer_capability, PeerConfig, PeerKind};
-use crate::server::json_escape;
+use crate::server::{json_escape, parse_json, JsonVal};
 
 /// Reference frontier API pricing (USD per 1M tokens) used for savings estimation.
 /// Based on typical frontier reasoning/coding tier ($3/1M input, $15/1M output).
@@ -385,6 +385,249 @@ impl SavingsLedger {
     }
 }
 
+/// Neutral prior score returned when an `(agent, capability)` pair has no recorded history.
+pub const SCORECARD_PRIOR: f64 = 0.5;
+
+/// Cumulative execution metrics for one `(agent, capability)` pair.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentCapStats {
+    pub successes: u64,
+    pub failures: u64,
+    pub total_ms: u64,
+    pub total_cost_usd: f64,
+    pub last_updated_ms: u64,
+}
+
+impl AgentCapStats {
+    pub fn total(&self) -> u64 {
+        self.successes.saturating_add(self.failures)
+    }
+
+    pub fn success_rate(&self) -> f64 {
+        let n = self.total();
+        if n == 0 {
+            0.0
+        } else {
+            (self.successes as f64) / (n as f64)
+        }
+    }
+
+    pub fn avg_ms(&self) -> f64 {
+        let n = self.total();
+        if n == 0 {
+            0.0
+        } else {
+            (self.total_ms as f64) / (n as f64)
+        }
+    }
+
+    pub fn avg_cost_usd(&self) -> f64 {
+        let n = self.total();
+        if n == 0 {
+            0.0
+        } else {
+            self.total_cost_usd / (n as f64)
+        }
+    }
+
+    /// Composite routing score in `[0.0, 1.0]`: Laplace-smoothed reliability minus gentle
+    /// latency and cost penalties (up to 0.10 each). Unseen pairs return [`SCORECARD_PRIOR`].
+    pub fn score(&self) -> f64 {
+        let n = self.total();
+        if n == 0 {
+            return SCORECARD_PRIOR;
+        }
+        let reliability = ((self.successes as f64) + 1.0) / ((n as f64) + 2.0);
+        let avg_ms = self.avg_ms();
+        let speed_penalty = 0.10 * (avg_ms / (avg_ms + 10_000.0));
+        let avg_cost = self.avg_cost_usd().max(0.0);
+        let cost_penalty = 0.10 * (avg_cost / (avg_cost + 0.01));
+        (reliability - speed_penalty - cost_penalty).clamp(0.0, 1.0)
+    }
+}
+
+fn norm_score_key(agent: &str, capability: &str) -> (String, String) {
+    (
+        agent.trim().to_ascii_lowercase(),
+        capability.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Per-agent, per-capability performance ledger stored alongside [`SavingsLedger`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentScorecard {
+    entries: BTreeMap<(String, String), AgentCapStats>,
+}
+
+impl AgentScorecard {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn record(
+        &mut self,
+        agent: &str,
+        capability: &str,
+        success: bool,
+        elapsed_ms: u64,
+        cost_usd: f64,
+        now_ms: u64,
+    ) {
+        let (a, c) = norm_score_key(agent, capability);
+        if a.is_empty() || c.is_empty() {
+            return;
+        }
+        let cost = if cost_usd.is_finite() && cost_usd >= 0.0 {
+            cost_usd
+        } else {
+            0.0
+        };
+        let e = self.entries.entry((a, c)).or_default();
+        if success {
+            e.successes = e.successes.saturating_add(1);
+        } else {
+            e.failures = e.failures.saturating_add(1);
+        }
+        e.total_ms = e.total_ms.saturating_add(elapsed_ms);
+        e.total_cost_usd += cost;
+        e.last_updated_ms = e.last_updated_ms.max(now_ms);
+    }
+
+    pub fn get(&self, agent: &str, capability: &str) -> Option<&AgentCapStats> {
+        let key = norm_score_key(agent, capability);
+        self.entries.get(&key)
+    }
+
+    pub fn score(&self, agent: &str, capability: &str) -> f64 {
+        self.get(agent, capability)
+            .map(AgentCapStats::score)
+            .unwrap_or(SCORECARD_PRIOR)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, &AgentCapStats)> {
+        self.entries
+            .iter()
+            .map(|((a, c), s)| (a.as_str(), c.as_str(), s))
+    }
+
+    /// Return the highest-scoring agent among `candidates` for `capability`, but only when it
+    /// strictly beats [`SCORECARD_PRIOR`] (leaving static priority in charge when unseen).
+    pub fn best_agent_for(&self, capability: &str, candidates: &[&str]) -> Option<String> {
+        let mut best: Option<(u32, String)> = None;
+        let prior_q = (SCORECARD_PRIOR * 1_000_000.0).round() as u32;
+        for &cand in candidates {
+            let q = (self.score(cand, capability) * 1_000_000.0).round() as u32;
+            if q <= prior_q {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some((bq, bname)) => q > *bq || (q == *bq && cand < bname.as_str()),
+            };
+            if replace {
+                best = Some((q, cand.to_string()));
+            }
+        }
+        best.map(|(_, name)| name)
+    }
+
+    pub fn to_json(&self) -> String {
+        let items: Vec<String> = self
+            .entries
+            .iter()
+            .map(|((agent, cap), s)| {
+                format!(
+                    "{{\"agent\":\"{}\",\"capability\":\"{}\",\"successes\":{},\"failures\":{},\"total\":{},\"success_rate\":{:.4},\"total_ms\":{},\"avg_ms\":{:.1},\"total_cost_usd\":{:.6},\"avg_cost_usd\":{:.6},\"score\":{:.4},\"last_updated_ms\":{}}}",
+                    json_escape(agent),
+                    json_escape(cap),
+                    s.successes,
+                    s.failures,
+                    s.total(),
+                    s.success_rate(),
+                    s.total_ms,
+                    s.avg_ms(),
+                    s.total_cost_usd,
+                    s.avg_cost_usd(),
+                    s.score(),
+                    s.last_updated_ms,
+                )
+            })
+            .collect();
+        format!("{{\"entries\":[{}]}}", items.join(","))
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let v = parse_json(raw)?;
+        Self::from_json_val(&v)
+    }
+
+    pub fn from_json_val(v: &JsonVal) -> Result<Self, String> {
+        let items = match v {
+            JsonVal::Null => return Ok(Self::default()),
+            JsonVal::Arr(arr) => arr.as_slice(),
+            JsonVal::Obj(map) => match map.get("entries") {
+                Some(JsonVal::Arr(arr)) => arr.as_slice(),
+                None | Some(JsonVal::Null) => return Ok(Self::default()),
+                _ => return Err("scorecard 'entries' must be an array".to_string()),
+            },
+            _ => return Err("scorecard must be a JSON object or array".to_string()),
+        };
+        let mut sc = Self::default();
+        for item in items {
+            let m = item
+                .as_obj()
+                .ok_or_else(|| "scorecard entry must be an object".to_string())?;
+            let agent = m
+                .get("agent")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "scorecard entry missing 'agent'".to_string())?;
+            let cap = m
+                .get("capability")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "scorecard entry missing 'capability'".to_string())?;
+            let as_u64 = |k: &str| -> u64 {
+                m.get(k)
+                    .and_then(JsonVal::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| n.round() as u64)
+                    .unwrap_or(0)
+            };
+            let total_cost_usd = m
+                .get("total_cost_usd")
+                .and_then(JsonVal::as_f64)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .unwrap_or(0.0);
+            let stats = AgentCapStats {
+                successes: as_u64("successes"),
+                failures: as_u64("failures"),
+                total_ms: as_u64("total_ms"),
+                total_cost_usd,
+                last_updated_ms: as_u64("last_updated_ms"),
+            };
+            sc.entries.insert(norm_score_key(agent, cap), stats);
+        }
+        Ok(sc)
+    }
+}
+
+/// Estimate execution USD cost for an agent reply using `peer_cost_tier` when available.
+pub fn estimate_agent_cost_usd(peer: Option<&PeerConfig>, prompt: &str, reply: &str) -> f64 {
+    match peer.map(peer_cost_tier) {
+        Some(PeerCostTier::FrontierPaid) => {
+            estimate_frontier_usd(estimate_tokens(prompt), estimate_tokens(reply))
+        }
+        Some(PeerCostTier::LocalFree) | None => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +713,38 @@ mod tests {
             ledger.savings_pct()
         );
         assert!(ledger.savings_pct() >= 99.0);
+    }
+
+    #[test]
+    fn scorecard_tracks_metrics_ranks_and_roundtrips() {
+        let mut sc = AgentScorecard::default();
+        assert_eq!(sc.score("claude", "code"), SCORECARD_PRIOR);
+        assert_eq!(sc.best_agent_for("code", &["claude", "codex"]), None);
+
+        for i in 0..5 {
+            sc.record("Claude", "code", true, 200, 0.0, 100 + i);
+            sc.record("slow-coder", "code", true, 40_000, 0.02, 100 + i);
+        }
+        for i in 0..3 {
+            sc.record("claude", "research", false, 500, 0.0, 200 + i);
+        }
+
+        assert!(sc.score("claude", "code") > sc.score("slow-coder", "code"));
+        assert!(sc.score("slow-coder", "code") > SCORECARD_PRIOR);
+        assert!(sc.score("claude", "research") < SCORECARD_PRIOR);
+        assert_eq!(
+            sc.best_agent_for("code", &["slow-coder", "claude"])
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(sc.best_agent_for("research", &["claude"]), None);
+
+        let st = sc.get("claude", "code").unwrap();
+        assert_eq!((st.successes, st.failures, st.total()), (5, 0, 5));
+        assert!((st.avg_ms() - 200.0).abs() < 1e-6);
+
+        let json = sc.to_json();
+        let parsed = AgentScorecard::from_json_str(&json).unwrap();
+        assert_eq!(parsed, sc);
     }
 }
