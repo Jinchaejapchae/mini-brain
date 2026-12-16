@@ -691,17 +691,32 @@ fn call_cli_peer(peer: &PeerConfig, prompt: &str) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("failed spawning cli peer {:?}: {e}", peer.command))?;
 
-    if peer.prompt_mode != "arg" {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(prompt.as_bytes())
-                .map_err(|e| format!("failed writing stdin to {:?}: {e}", peer.name))?;
-        }
-    }
+    // Feed the prompt from a helper thread while `wait_with_output` drains stdout/stderr, so a
+    // peer that prints a lot before reading all of stdin cannot deadlock on full pipes. A peer
+    // that exits without reading (all of) its stdin closes the pipe; that broken pipe is not a
+    // failure in itself, so the exit status and stdout below decide the outcome.
+    let stdin_writer = if peer.prompt_mode != "arg" {
+        child.stdin.take().map(|mut stdin| {
+            let bytes = prompt.as_bytes().to_vec();
+            std::thread::spawn(move || match stdin.write_all(&bytes) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                other => other,
+            })
+        })
+    } else {
+        None
+    };
 
     let output = child
         .wait_with_output()
         .map_err(|e| format!("failed waiting for {:?}: {e}", peer.name))?;
+    if let Some(writer) = stdin_writer {
+        match writer.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("failed writing stdin to {:?}: {e}", peer.name)),
+            Err(_) => return Err(format!("stdin writer for {:?} panicked", peer.name)),
+        }
+    }
     if !output.status.success() {
         let stderr_s = truncate_diag(&String::from_utf8_lossy(&output.stderr), 220);
         let stdout_s = truncate_diag(&String::from_utf8_lossy(&output.stdout), 220);
@@ -1426,6 +1441,40 @@ mod tests {
             Some(("claude".to_string(), "이 함수 리팩토링해줘".to_string()))
         );
         assert_eq!(parse_at_mention("hello world"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_peer_that_ignores_stdin_still_succeeds() {
+        // The peer prints its answer and exits without reading stdin. With a prompt larger than
+        // a pipe buffer the write always hits a closed pipe; that must not count as a failure.
+        let hub = PeerHub::from_json(
+            r#"{"peers":[{"name":"no-read","kind":"cli","command":"sh","args":["-c","printf '[1]'"],"prompt_mode":"stdin","capabilities":["planning"],"priority":90,"enabled":true}]}"#,
+        )
+        .unwrap();
+        let prompt = "x".repeat(1 << 20);
+        assert_eq!(call_cli_peer(&hub.peers[0], &prompt).unwrap(), "[1]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_peer_large_output_before_reading_stdin_does_not_deadlock() {
+        // Writes 256 KiB to stdout before consuming stdin: with the prompt written on the calling
+        // thread first, both pipes would fill and the call would hang.
+        let hub = PeerHub::from_json(
+            r#"{"peers":[{"name":"chatty","kind":"cli","command":"sh","args":["-c","head -c 262144 /dev/zero | tr '\\0' a; wc -c >/dev/null"],"prompt_mode":"stdin","capabilities":["general"],"priority":90,"enabled":true}]}"#,
+        )
+        .unwrap();
+        let prompt = "y".repeat(1 << 20);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(call_cli_peer(&hub.peers[0], &prompt));
+        });
+        let out = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("call_cli_peer deadlocked on full pipes")
+            .unwrap();
+        assert_eq!(out.len(), 262_144);
     }
 
     #[test]
