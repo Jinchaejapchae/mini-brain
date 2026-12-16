@@ -7,8 +7,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::board::{
@@ -486,9 +486,10 @@ fn handle_chat_completions(
     body: &[u8],
     model: &LlamaModel,
     tok: &Tokenizer,
-    session: &mut InferenceSession,
-    cfg: &ServeConfig,
+    session: &Mutex<InferenceSession>,
+    rt: &SharedRuntime,
 ) {
+    let cfg = rt.cfg_snapshot();
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
         Err(_) => {
@@ -585,11 +586,8 @@ fn handle_chat_completions(
         .get("raw")
         .and_then(JsonVal::as_bool)
         .unwrap_or(cfg.default_raw);
-    if let Some(seed_val) = obj.get("seed").and_then(JsonVal::as_f64) {
-        session.rng = crate::sampler::Rng::new(seed_val.max(0.0) as u64);
-    }
+    let seed_val = obj.get("seed").and_then(JsonVal::as_f64);
 
-    let prompt_ids = encode_messages_fit(tok, &messages, raw_mode, session.state.max_ctx);
     let gcfg = GenerateConfig {
         max_tokens,
         sample: SampleConfig {
@@ -603,7 +601,6 @@ fn handle_chat_completions(
     };
 
     let created = unix_secs();
-    let cmpl_id = format!("chatcmpl-{created}-{}", prompt_ids.len());
     let model_esc = json_escape(&model.cfg.name);
 
     if do_stream {
@@ -613,16 +610,26 @@ fn handle_chat_completions(
         if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
-        let res = generate_reply(model, tok, session, &prompt_ids, &gcfg, |chunk| {
-            let payload = format!(
-                "data: {{\"id\":\"{cmpl_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                json_escape(chunk)
-            );
-            stream
-                .write_all(payload.as_bytes())
-                .and_then(|_| stream.flush())
-                .map_err(|e| e.to_string())
-        });
+        let (cmpl_id, res) = {
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sv) = seed_val {
+                sess.rng = crate::sampler::Rng::new(sv.max(0.0) as u64);
+            }
+            let prompt_ids = encode_messages_fit(tok, &messages, raw_mode, sess.state.max_ctx);
+            let id = format!("chatcmpl-{created}-{}", prompt_ids.len());
+            let r = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |chunk| {
+                let payload = format!(
+                    "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(chunk)
+                );
+                stream
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| e.to_string())
+            });
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            (id, r)
+        };
         if let Ok(r) = res {
             let tok_s = if r.decode_ms > 0.0 {
                 (r.generated_tokens as f64) / (r.decode_ms / 1000.0)
@@ -644,7 +651,18 @@ fn handle_chat_completions(
             let _ = stream.flush();
         }
     } else {
-        match generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())) {
+        let (cmpl_id, res) = {
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sv) = seed_val {
+                sess.rng = crate::sampler::Rng::new(sv.max(0.0) as u64);
+            }
+            let prompt_ids = encode_messages_fit(tok, &messages, raw_mode, sess.state.max_ctx);
+            let id = format!("chatcmpl-{created}-{}", prompt_ids.len());
+            let r = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |_| Ok(()));
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            (id, r)
+        };
+        match res {
             Ok(r) => {
                 let tok_s = if r.decode_ms > 0.0 {
                     (r.generated_tokens as f64) / (r.decode_ms / 1000.0)
@@ -684,9 +702,10 @@ fn handle_completions(
     body: &[u8],
     model: &LlamaModel,
     tok: &Tokenizer,
-    session: &mut InferenceSession,
-    cfg: &ServeConfig,
+    session: &Mutex<InferenceSession>,
+    rt: &SharedRuntime,
 ) {
+    let cfg = rt.cfg_snapshot();
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
         Err(_) => {
@@ -748,15 +767,12 @@ fn handle_completions(
         .and_then(JsonVal::as_f64)
         .map(|v| v.max(0.0) as usize)
         .unwrap_or(40);
-    if let Some(seed_val) = obj.get("seed").and_then(JsonVal::as_f64) {
-        session.rng = crate::sampler::Rng::new(seed_val.max(0.0) as u64);
-    }
+    let seed_val = obj.get("seed").and_then(JsonVal::as_f64);
 
     let msgs = vec![ChatMessage {
         role: "user".to_string(),
         content: prompt.to_string(),
     }];
-    let prompt_ids = encode_messages_fit(tok, &msgs, true, session.state.max_ctx);
     let gcfg = GenerateConfig {
         max_tokens,
         sample: SampleConfig {
@@ -770,10 +786,21 @@ fn handle_completions(
     };
 
     let created = unix_secs();
-    let cmpl_id = format!("cmpl-{created}-{}", prompt_ids.len());
     let model_esc = json_escape(&model.cfg.name);
 
-    match generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())) {
+    let (cmpl_id, gen_res) = {
+        let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sv) = seed_val {
+            sess.rng = crate::sampler::Rng::new(sv.max(0.0) as u64);
+        }
+        let prompt_ids = encode_messages_fit(tok, &msgs, true, sess.state.max_ctx);
+        let id = format!("cmpl-{created}-{}", prompt_ids.len());
+        let r = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |_| Ok(()));
+        rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+        (id, r)
+    };
+
+    match gen_res {
         Ok(r) => {
             let resp = format!(
                 "{{\"id\":\"{cmpl_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
@@ -796,25 +823,64 @@ fn handle_completions(
     }
 }
 
-struct ServerRuntime {
-    cfg: ServeConfig,
+struct RuntimeMeta {
     cache: ResponseCache,
     ledger: SavingsLedger,
     distill_count: usize,
-    distill_growing: Arc<AtomicBool>,
-    distill_status: Arc<Mutex<String>>,
     shutdown_deadline: Option<Instant>,
 }
 
-impl ServerRuntime {
-    fn refresh_distill_count(&mut self) -> usize {
-        self.distill_count = self
+struct SharedRuntime {
+    cfg: RwLock<ServeConfig>,
+    meta: Mutex<RuntimeMeta>,
+    distill_io: Mutex<()>,
+    kv_cache_bytes: AtomicUsize,
+    distill_growing: Arc<AtomicBool>,
+    distill_status: Arc<Mutex<String>>,
+    active_requests: AtomicUsize,
+}
+
+impl SharedRuntime {
+    fn cfg_snapshot(&self) -> ServeConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn refresh_distill_count(&self) -> usize {
+        let path = self
             .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .distill_path
-            .as_deref()
-            .map(count_distill_records)
-            .unwrap_or(0);
-        self.distill_count
+            .clone();
+        let count = path.as_deref().map(count_distill_records).unwrap_or(0);
+        let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        m.distill_count = count;
+        m.distill_count
+    }
+
+    fn shutdown_deadline(&self) -> Option<Instant> {
+        self.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_deadline
+    }
+
+    fn set_shutdown_deadline(&self, deadline: Option<Instant>) {
+        self.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_deadline = deadline;
+    }
+
+    fn clear_shutdown_deadline_if_set(&self) {
+        let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if m.shutdown_deadline.is_some() {
+            m.shutdown_deadline = None;
+        }
+    }
+
+    fn record_kv_cache_bytes(&self, bytes: usize) {
+        self.kv_cache_bytes.store(bytes, Ordering::Relaxed);
     }
 }
 
@@ -857,8 +923,8 @@ fn handle_handoff(
     body: &[u8],
     model: &LlamaModel,
     tok: &Tokenizer,
-    session: &mut InferenceSession,
-    rt: &mut ServerRuntime,
+    session: &Mutex<InferenceSession>,
+    rt: &SharedRuntime,
 ) {
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
@@ -950,9 +1016,17 @@ fn handle_handoff(
 
     // Layer 1: Normalized response cache ($0, 0ms) when econ mode is active and no explicit peer forced.
     if econ && requested_peer.is_none() && !volatile {
-        if let Some(hit) = rt.cache.get(&cache_key).cloned() {
-            let out_tok = estimate_tokens(&hit.reply);
-            rt.ledger.record("cache", raw_in_tok, 0, out_tok);
+        let cached = {
+            let mut m = rt.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = m.cache.get(&cache_key).cloned() {
+                let out_tok = estimate_tokens(&hit.reply);
+                m.ledger.record("cache", raw_in_tok, 0, out_tok);
+                Some(hit)
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = cached {
             let hr = HandoffResult {
                 reply: hit.reply,
                 handled_by: format!("cache({})", hit.original_peer),
@@ -992,6 +1066,8 @@ fn handle_handoff(
         }
     }
 
+    let cfg = rt.cfg_snapshot();
+
     // Layer 2: Smart context compaction in econ mode (deduplicates repeated lines & caps budget).
     let mut context_summary = if econ {
         compress_context(&raw_context, 600).0
@@ -1001,8 +1077,7 @@ fn handle_handoff(
 
     // Instant per-turn memory sharing: recall relevant past specialist answers (even 1 turn ago!)
     // so local models immediately leverage everything other agents just taught.
-    let recalled_hits = rt
-        .cfg
+    let recalled_hits = cfg
         .distill_path
         .as_deref()
         .map(|p| search_distill_memory(p, task, 2))
@@ -1024,8 +1099,7 @@ fn handle_handoff(
         let complexity = classify_complexity(task, target_capability.as_deref());
         if complexity != TaskComplexity::Complex {
             // Prefer $0 local HTTP/Ollama peer if enabled; otherwise handle Simple tasks locally on MiniBrain.
-            let local_peer = rt
-                .cfg
+            let local_peer = cfg
                 .peers
                 .peers
                 .iter()
@@ -1040,7 +1114,6 @@ fn handle_handoff(
         }
     }
 
-    let cfg = &rt.cfg;
     let mut emit_event = |ev: HandoffStreamEvent<'_>| {
         if !want_stream {
             return;
@@ -1073,7 +1146,6 @@ fn handle_handoff(
             emit_event(HandoffStreamEvent::Status(&notice));
         }
         let msgs = build_force_local_messages(&context_summary, task);
-        let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
         let gcfg = GenerateConfig {
             max_tokens,
             sample: SampleConfig {
@@ -1085,11 +1157,17 @@ fn handle_handoff(
             raw_mode: cfg.default_raw,
             ignore_eos: false,
         };
-        generate_reply(model, tok, session, &prompt_ids, &gcfg, |piece| {
-            emit_event(HandoffStreamEvent::Delta(piece));
-            Ok(())
-        })
-        .map(|r| HandoffResult {
+        let gen_res = {
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, sess.state.max_ctx);
+            let r = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |piece| {
+                emit_event(HandoffStreamEvent::Delta(piece));
+                Ok(())
+            });
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            r
+        };
+        gen_res.map(|r| HandoffResult {
             reply: r.text,
             handled_by: "local-minibrain".to_string(),
             capability: target_capability.unwrap_or_else(|| "general".to_string()),
@@ -1114,8 +1192,6 @@ fn handle_handoff(
                     role: "user".to_string(),
                     content: rendered.to_string(),
                 }];
-                let prompt_ids =
-                    encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
                 let gcfg = GenerateConfig {
                     max_tokens,
                     sample: SampleConfig {
@@ -1127,11 +1203,16 @@ fn handle_handoff(
                     raw_mode: cfg.default_raw,
                     ignore_eos: false,
                 };
-                generate_reply(model, tok, session, &prompt_ids, &gcfg, |piece| {
+                let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+                let prompt_ids =
+                    encode_messages_fit(tok, &msgs, cfg.default_raw, sess.state.max_ctx);
+                let out = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |piece| {
                     emit(HandoffStreamEvent::Delta(piece));
                     Ok(())
                 })
-                .map(|r| r.text)
+                .map(|r| r.text);
+                rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+                out
             },
         )
     };
@@ -1140,8 +1221,7 @@ fn handle_handoff(
         Ok(hr) => {
             // Layer 4: Record savings telemetry & cache non-volatile replies.
             let is_local_free = hr.handled_by == "local-minibrain"
-                || rt
-                    .cfg
+                || cfg
                     .peers
                     .peers
                     .iter()
@@ -1153,24 +1233,31 @@ fn handle_handoff(
                 "frontier"
             };
             let out_tok = estimate_tokens(&hr.reply);
-            rt.ledger.record(tier, raw_in_tok, sent_in_tok, out_tok);
-            if let Some(ref dpath) = rt.cfg.distill_path {
-                if matches!(
+            let appended = if let Some(ref dpath) = cfg.distill_path {
+                let _io = rt.distill_io.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(
                     append_distill_record(dpath, task, &hr.reply, &hr.handled_by, &hr.capability),
                     Ok(true)
-                ) {
-                    rt.distill_count += 1;
+                )
+            } else {
+                false
+            };
+            {
+                let mut m = rt.meta.lock().unwrap_or_else(|e| e.into_inner());
+                m.ledger.record(tier, raw_in_tok, sent_in_tok, out_tok);
+                if appended {
+                    m.distill_count += 1;
                 }
-            }
-            if econ && !volatile && !hr.reply.trim().is_empty() {
-                rt.cache.insert(
-                    cache_key,
-                    CachedReply {
-                        reply: hr.reply.clone(),
-                        original_peer: hr.handled_by.clone(),
-                        capability: hr.capability.clone(),
-                    },
-                );
+                if econ && !volatile && !hr.reply.trim().is_empty() {
+                    m.cache.insert(
+                        cache_key,
+                        CachedReply {
+                            reply: hr.reply.clone(),
+                            original_peer: hr.handled_by.clone(),
+                            capability: hr.capability.clone(),
+                        },
+                    );
+                }
             }
             if want_stream {
                 let done_ev = format!(
@@ -1212,9 +1299,10 @@ fn handle_orchestrate(
     body: &[u8],
     model: &LlamaModel,
     tok: &Tokenizer,
-    session: &mut InferenceSession,
-    cfg: &ServeConfig,
+    session: &Mutex<InferenceSession>,
+    rt: &SharedRuntime,
 ) {
+    let cfg = rt.cfg_snapshot();
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
         Err(_) => {
@@ -1357,9 +1445,12 @@ fn handle_orchestrate(
                 role: "user".to_string(),
                 content: rendered.to_string(),
             }];
-            let prompt_ids =
-                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
-            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, sess.state.max_ctx);
+            let out = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |_| Ok(()))
+                .map(|r| r.text);
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            out
         });
         match res {
             Ok(or) => write_json_ok(stream, cors, &format_orchestration_json(&or)),
@@ -1399,15 +1490,18 @@ fn handle_orchestrate(
         plan_strict,
         &bcfg,
         || {
-            plan_with_local_llm(
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            let out = plan_with_local_llm(
                 model,
                 tok,
-                session,
+                &mut sess,
                 task,
                 &context_summary,
                 &gcfg,
                 max_subtasks,
-            )
+            );
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            out
         },
     ) {
         Ok(r) => r,
@@ -1428,9 +1522,12 @@ fn handle_orchestrate(
                 role: "user".to_string(),
                 content: rendered.to_string(),
             }];
-            let prompt_ids =
-                encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
-            generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, sess.state.max_ctx);
+            let out = generate_reply(model, tok, &mut sess, &prompt_ids, &gcfg, |_| Ok(()))
+                .map(|r| r.text);
+            rt.record_kv_cache_bytes(sess.state.kv_cache_bytes());
+            out
         },
     );
     match run {
@@ -2065,7 +2162,7 @@ pub fn search_vault_markdown(root: &Path, query: &str, max_hits: usize) -> Vec<(
         .collect()
 }
 
-fn handle_peers_toggle(stream: &mut TcpStream, cors: &str, body: &[u8], cfg: &mut ServeConfig) {
+fn handle_peers_toggle(stream: &mut TcpStream, cors: &str, body: &[u8], rt: &SharedRuntime) {
     let Ok(body_str) = std::str::from_utf8(body) else {
         write_json_error(stream, 400, "Bad Request", cors, "body must be valid UTF-8");
         return;
@@ -2098,19 +2195,26 @@ fn handle_peers_toggle(stream: &mut TcpStream, cors: &str, body: &[u8], cfg: &mu
         );
         return;
     };
-    let mut found = false;
-    for p in &mut cfg.peers.peers {
-        if p.name.eq_ignore_ascii_case(name.trim()) {
-            p.enabled = enabled;
-            found = true;
-            break;
+    let out = {
+        let mut cfg = rt.cfg.write().unwrap_or_else(|e| e.into_inner());
+        let mut found = false;
+        for p in &mut cfg.peers.peers {
+            if p.name.eq_ignore_ascii_case(name.trim()) {
+                p.enabled = enabled;
+                found = true;
+                break;
+            }
         }
-    }
-    if !found {
+        if !found {
+            None
+        } else {
+            Some(cfg.peers.to_summary_json())
+        }
+    };
+    let Some(out) = out else {
         write_json_error(stream, 404, "Not Found", cors, "peer not found");
         return;
-    }
-    let out = cfg.peers.to_summary_json();
+    };
     write_response(
         stream,
         200,
@@ -2212,12 +2316,15 @@ fn handle_client(
     mut stream: TcpStream,
     model: &LlamaModel,
     tok: &Tokenizer,
-    session: &mut InferenceSession,
-    rt: &mut ServerRuntime,
+    session: &Mutex<InferenceSession>,
+    rt: &SharedRuntime,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
         Err((code, msg)) => {
+            if msg == "empty request" {
+                return;
+            }
             let reason = if code == 413 {
                 "Payload Too Large"
             } else {
@@ -2235,13 +2342,18 @@ fn handle_client(
     }
 
     let is_shutdown_req = req.method == "POST" && req.path == "/v1/shutdown";
-    if !is_shutdown_req && rt.shutdown_deadline.is_some() {
+    if !is_shutdown_req {
         // Any normal request (e.g., browser reload GET / or /health) cancels a pending tab-close grace timer.
-        rt.shutdown_deadline = None;
+        rt.clear_shutdown_deadline_if_set();
     }
 
     if is_shutdown_req {
-        if !rt.cfg.auto_shutdown {
+        let auto_shutdown = rt
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_shutdown;
+        if !auto_shutdown {
             write_json_error(
                 &mut stream,
                 403,
@@ -2252,7 +2364,7 @@ fn handle_client(
             return;
         }
         let grace_ms = parse_shutdown_grace_ms(&req.query, &req.body);
-        rt.shutdown_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
+        rt.set_shutdown_deadline(Some(Instant::now() + Duration::from_millis(grace_ms)));
         let body = format!("{{\"status\":\"shutting_down\",\"grace_ms\":{grace_ms}}}");
         write_response(
             &mut stream,
@@ -2278,14 +2390,15 @@ fn handle_client(
         }
         ("GET", "/health") => {
             let distill_count = rt.refresh_distill_count();
-            let cfg = &rt.cfg;
+            let cfg = rt.cfg_snapshot();
+            let kv_bytes = rt.kv_cache_bytes.load(Ordering::Relaxed);
             let body = format!(
                 "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"distill_enabled\":{},\"distill_count\":{},\"board_enabled\":{},\"auto_shutdown\":{}}}",
                 json_escape(&model.cfg.name),
                 simd_backend_name(),
                 model.cfg.context_length,
                 model.cfg.vocab_size,
-                (session.state.kv_cache_bytes() as f64) / 1024.0,
+                (kv_bytes as f64) / 1024.0,
                 cfg.default_raw,
                 cfg.peers.peers.iter().filter(|p| p.enabled).count(),
                 cfg.vault_dir.is_some(),
@@ -2304,7 +2417,10 @@ fn handle_client(
             );
         }
         ("GET", "/v1/savings") => {
-            let body = rt.ledger.to_json(rt.cache.len());
+            let body = {
+                let m = rt.meta.lock().unwrap_or_else(|e| e.into_inner());
+                m.ledger.to_json(m.cache.len())
+            };
             write_response(
                 &mut stream,
                 200,
@@ -2316,10 +2432,14 @@ fn handle_client(
         }
         ("GET", "/v1/distill") => {
             let count = rt.refresh_distill_count();
-            let enabled = rt.cfg.distill_path.is_some();
-            let path_str = rt
+            let distill_path = rt
                 .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .distill_path
+                .clone();
+            let enabled = distill_path.is_some();
+            let path_str = distill_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
@@ -2347,7 +2467,13 @@ fn handle_client(
             );
         }
         ("POST", "/v1/distill/grow") => {
-            let Some(dpath) = rt.cfg.distill_path.clone() else {
+            let Some(dpath) = rt
+                .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .distill_path
+                .clone()
+            else {
                 write_json_error(
                     &mut stream,
                     400,
@@ -2414,7 +2540,12 @@ fn handle_client(
                 );
                 return;
             }
-            let vault_clone = rt.cfg.vault_dir.clone();
+            let vault_clone = rt
+                .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .vault_dir
+                .clone();
             let flag = Arc::clone(&rt.distill_growing);
             let st = Arc::clone(&rt.distill_status);
             if let Ok(mut g) = st.lock() {
@@ -2480,7 +2611,7 @@ fn handle_client(
             );
         }
         ("GET", "/.well-known/agent.json") => {
-            let cfg = &rt.cfg;
+            let cfg = rt.cfg_snapshot();
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let base_esc = json_escape(&base);
             let model_esc = json_escape(&model.cfg.name);
@@ -2499,7 +2630,12 @@ fn handle_client(
             );
         }
         ("GET", "/v1/peers") => {
-            let body = rt.cfg.peers.to_summary_json();
+            let body = rt
+                .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .peers
+                .to_summary_json();
             write_response(
                 &mut stream,
                 200,
@@ -2510,10 +2646,11 @@ fn handle_client(
             );
         }
         ("POST", "/v1/peers/toggle") => {
-            handle_peers_toggle(&mut stream, &cors, &req.body, &mut rt.cfg);
+            handle_peers_toggle(&mut stream, &cors, &req.body, rt);
         }
         ("POST", "/v1/vault/search") => {
-            handle_vault_search(&mut stream, &cors, &req.body, &rt.cfg);
+            let cfg = rt.cfg_snapshot();
+            handle_vault_search(&mut stream, &cors, &req.body, &cfg);
         }
         ("GET", "/v1/models") => {
             let body = format!(
@@ -2549,20 +2686,25 @@ fn handle_client(
             }
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
+            handle_chat_completions(&mut stream, &cors, &req.body, model, tok, session, rt);
             let in_tok = (req.body.len() as u64).div_ceil(3);
-            rt.ledger.record("local-free", in_tok, in_tok, 64);
+            rt.meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ledger
+                .record("local-free", in_tok, in_tok, 64);
         }
         ("POST", "/v1/completions") => {
-            handle_completions(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
+            handle_completions(&mut stream, &cors, &req.body, model, tok, session, rt);
         }
         ("POST", "/v1/handoff") => {
             handle_handoff(&mut stream, &cors, &req.body, model, tok, session, rt);
         }
         ("POST", "/v1/orchestrate") => {
-            handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, &rt.cfg);
+            handle_orchestrate(&mut stream, &cors, &req.body, model, tok, session, rt);
         }
         (method, path) if path == "/v1/board" || path.starts_with("/v1/board/") => {
+            let cfg = rt.cfg_snapshot();
             handle_board_request(
                 &mut stream,
                 &cors,
@@ -2570,12 +2712,22 @@ fn handle_client(
                 path,
                 &req.query,
                 &req.body,
-                &rt.cfg,
+                &cfg,
             );
         }
         _ => {
             write_json_error(&mut stream, 404, "Not Found", &cors, "endpoint not found");
         }
+    }
+}
+
+const MAX_CONCURRENT_REQUESTS: usize = 32;
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2586,43 +2738,76 @@ pub fn serve_with_listener(
     cfg: &ServeConfig,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let mut session = InferenceSession::new(model, cfg.seed);
+    let session = InferenceSession::new(model, cfg.seed);
+    let initial_kv = session.state.kv_cache_bytes();
+    let session = Mutex::new(session);
     let initial_distill = cfg
         .distill_path
         .as_deref()
         .map(count_distill_records)
         .unwrap_or(0);
-    let mut rt = ServerRuntime {
-        cfg: cfg.clone(),
-        cache: ResponseCache::default(),
-        ledger: SavingsLedger::default(),
-        distill_count: initial_distill,
+    let rt = SharedRuntime {
+        cfg: RwLock::new(cfg.clone()),
+        meta: Mutex::new(RuntimeMeta {
+            cache: ResponseCache::default(),
+            ledger: SavingsLedger::default(),
+            distill_count: initial_distill,
+            shutdown_deadline: None,
+        }),
+        distill_io: Mutex::new(()),
+        kv_cache_bytes: AtomicUsize::new(initial_kv),
         distill_growing: Arc::new(AtomicBool::new(false)),
         distill_status: Arc::new(Mutex::new(String::new())),
-        shutdown_deadline: None,
+        active_requests: AtomicUsize::new(0),
     };
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking listener: {e}"))?;
 
-    while !stop.load(Ordering::Relaxed) {
-        if let Some(deadline) = rt.shutdown_deadline {
-            if Instant::now() >= deadline {
-                break;
+    std::thread::scope(|scope| {
+        while !stop.load(Ordering::Relaxed) {
+            if let Some(deadline) = rt.shutdown_deadline() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            match listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let prev = rt.active_requests.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_REQUESTS {
+                        rt.active_requests.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        write_json_error(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "",
+                            "too many concurrent requests",
+                        );
+                        continue;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    let rt_ref = &rt;
+                    let sess_ref = &session;
+                    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = ActiveGuard(&rt_ref.active_requests);
+                        handle_client(stream, model, tok, sess_ref, rt_ref);
+                    });
+                    if spawned.is_err() {
+                        rt.active_requests.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(format!("accept failed: {e}")),
             }
         }
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                let _ = stream.set_nonblocking(false);
-                handle_client(stream, model, tok, &mut session, &mut rt);
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => return Err(format!("accept failed: {e}")),
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn serve(model: &LlamaModel, tok: &Tokenizer, cfg: &ServeConfig) -> Result<(), String> {
@@ -2675,7 +2860,18 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .controls input[type=number]{width:56px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
   .btn{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}
   .btn:hover{border-color:var(--accent)}
-  #peersPanel,#distillPanel{display:none;position:absolute;top:100%;left:16px;margin-top:6px;min-width:300px;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px 12px;z-index:40}
+  #peersPanel,#distillPanel,#boardPanel{display:none;position:absolute;top:100%;left:16px;margin-top:6px;min-width:300px;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px 12px;z-index:40}
+  #boardPanel{min-width:340px;max-width:520px;max-height:70vh;overflow-y:auto}
+  .bp-opts{display:flex;gap:10px;align-items:center;font-size:11.5px;color:var(--muted);padding:6px 0;border-top:1px solid #21262d;border-bottom:1px solid #21262d;margin-bottom:6px;flex-wrap:wrap}
+  .bp-opts select{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:2px 6px;font-size:11.5px}
+  .bp-tabs{display:flex;gap:6px;margin-bottom:6px}
+  .bp-tabs .btn.active{border-color:var(--accent);color:var(--accent)}
+  .bp-row{display:flex;flex-direction:column;gap:4px;padding:6px 4px;border-top:1px solid #21262d;font-size:12px}
+  .bp-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .bp-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+  .bp-table{width:100%;border-collapse:collapse;font-size:11.5px;margin-top:4px}
+  .bp-table th,.bp-table td{border-bottom:1px solid #21262d;padding:4px 5px;text-align:left}
+  .bp-table th{color:var(--muted);font-weight:600}
   .dp-meta{font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:6px}
   .dp-status{font-size:12px;line-height:1.45;padding:6px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);margin:6px 0 8px;word-break:break-word}
   .dp-status.ok{color:var(--ok);border-color:#238636}
@@ -2763,6 +2959,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
     <span id="savingsBadge" class="pill pill-ok" title="캐시·로컬 우선 캐스케이드로 절감된 누적 비용">💰 절감 대기</span>
     <button id="distillBadge" class="pill pill-btn" type="button" style="display:none" title="매 대화 자동 수집·실시간 기억 공유 중! 클릭하면 학습 상태 확인 및 모델 키우기">📚 학습 0건</button>
+    <button id="boardBadge" class="pill pill-btn" type="button" style="display:none" title="공유 작업판 · 작업 목록 · 성적표 · 계획 모드 설정">📋 작업판 0</button>
   </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
@@ -2776,6 +2973,19 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   </div>
   <div id="peersPanel" role="dialog" aria-label="에이전트 연결 관리"></div>
   <div id="distillPanel" role="dialog" aria-label="모델 자동 학습 관리"></div>
+  <div id="boardPanel" role="dialog" aria-label="공유 작업판 관리">
+    <div class="pp-title"><span>공유 작업판</span><span id="boardSummary" class="pill">0건</span></div>
+    <div class="bp-opts">
+      <label>계획 <select id="planMode"><option value="rule">rule</option><option value="llm">llm</option><option value="board">board</option></select></label>
+      <label><input id="reviewMode" type="checkbox"> 자동 검토</label>
+      <button id="boardRefreshBtn" class="btn" type="button">새로고침</button>
+    </div>
+    <div class="bp-tabs">
+      <button id="boardTabTasks" class="btn active" type="button">작업</button>
+      <button id="boardTabScore" class="btn" type="button">성적표</button>
+    </div>
+    <div id="boardBody"></div>
+  </div>
 </header>
 <div class="workspace">
   <aside id="sidebar">
@@ -2796,10 +3006,10 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 <script>
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
-const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),quitBtn=document.getElementById('quitBtn');
-const peersPanel=document.getElementById('peersPanel'),distillPanel=document.getElementById('distillPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
+const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),boardBadge=document.getElementById('boardBadge'),quitBtn=document.getElementById('quitBtn');
+const peersPanel=document.getElementById('peersPanel'),distillPanel=document.getElementById('distillPanel'),boardPanel=document.getElementById('boardPanel'),boardSummary=document.getElementById('boardSummary'),boardBody=document.getElementById('boardBody'),boardTabTasks=document.getElementById('boardTabTasks'),boardTabScore=document.getElementById('boardTabScore'),boardRefreshBtn=document.getElementById('boardRefreshBtn'),planModeEl=document.getElementById('planMode'),reviewModeEl=document.getElementById('reviewMode'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
 const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),thinkEl=document.getElementById('thinkMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
-let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],distillData=null,vaultEnabled=false,autoShutdown=false,shutdownSent=false,distillPoll=null;
+let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],distillData=null,vaultEnabled=false,boardEnabled=false,boardTasksData=null,boardScoreData=null,boardTab='tasks',boardPoll=null,teamBusy=false,autoShutdown=false,shutdownSent=false,distillPoll=null;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
@@ -2905,9 +3115,83 @@ distillBadge.onclick=ev=>{
   ev.stopPropagation();
   const open=distillPanel.style.display==='block';
   peersPanel.style.display='none';
+  boardPanel.style.display='none';syncBoardPoll();
   distillPanel.style.display=open?'none':'block';
   if(!open){refreshSavings();}
 };
+
+function syncBoardPoll(){
+  const need=boardEnabled&&(boardPanel.style.display==='block'||teamBusy);
+  if(need&&!boardPoll){boardPoll=setInterval(refreshBoard,2000);}
+  else if(!need&&boardPoll){clearInterval(boardPoll);boardPoll=null;}
+}
+function renderBoardPanel(){
+  if(!boardEnabled)return;
+  const c=(boardTasksData&&boardTasksData.counts)||{total:0,pending:0,ready:0,running:0,done:0,failed:0};
+  const total=c.total||0,running=c.running||0,pending=c.pending||0,done=c.done||0,failed=c.failed||0;
+  boardBadge.className='pill pill-btn'+(failed>0?' pill-err':(running>0?' pill-warn':(total>0&&done===total?' pill-ok':'')));
+  boardBadge.textContent=running>0?`📋 작업판 ${running} 실행중 / ${total}`:(failed>0?`📋 작업판 ${total} (실패 ${failed})`:`📋 작업판 ${total}`);
+  boardSummary.textContent=`${total}건 · 실행 ${running} · 대기 ${pending} · 완료 ${done}`+(failed?` · 실패 ${failed}`:'');
+  boardTabTasks.classList.toggle('active',boardTab==='tasks');
+  boardTabScore.classList.toggle('active',boardTab==='score');
+  boardBody.innerHTML='';
+  if(boardTab==='score'){
+    const entries=((boardScoreData&&boardScoreData.entries)||[]).slice().sort((a,b)=>(b.score||0)-(a.score||0));
+    if(!entries.length){
+      const empty=document.createElement('div');empty.className='dp-meta';empty.textContent='기록된 성적표가 없습니다.';
+      boardBody.appendChild(empty);return;
+    }
+    const tbl=document.createElement('table');tbl.className='bp-table';
+    const thead=document.createElement('thead');const hr=document.createElement('tr');
+    ['에이전트','능력','성공/실패','평균ms','점수'].forEach(h=>{const th=document.createElement('th');th.textContent=h;hr.appendChild(th);});
+    thead.appendChild(hr);tbl.appendChild(thead);
+    const tb=document.createElement('tbody');
+    entries.forEach(e=>{
+      const tr=document.createElement('tr');
+      const vals=[e.agent||'-',e.capability||'-',`${e.successes||0}/${e.failures||0}`,String(Math.round(e.avg_ms||0)),(e.score||0).toFixed(2)];
+      vals.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.appendChild(td);});
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);boardBody.appendChild(tbl);return;
+  }
+  const tasks=((boardTasksData&&boardTasksData.tasks)||[]).slice().reverse().slice(0,30);
+  if(!tasks.length){
+    const empty=document.createElement('div');empty.className='dp-meta';empty.textContent='등록된 작업이 없습니다.';
+    boardBody.appendChild(empty);return;
+  }
+  tasks.forEach(t=>{
+    const row=document.createElement('div');row.className='bp-row';
+    const top=document.createElement('div');top.className='bp-head';
+    const ttl=document.createElement('span');ttl.className='bp-title';ttl.textContent=`#${t.id} ${t.title||t.prompt||'(제목 없음)'}`;
+    const st=document.createElement('span');
+    st.className='pill'+(t.status==='done'?' pill-ok':(t.status==='failed'?' pill-err':(t.status==='running'?' pill-warn':'')));
+    st.textContent=t.status||'pending';
+    top.appendChild(ttl);top.appendChild(st);row.appendChild(top);
+    const sub=document.createElement('div');sub.className='bp-head';
+    const meta=document.createElement('span');meta.className='pp-caps';
+    meta.textContent=`${t.capability||'general'}${t.assignee?` · @${t.assignee}`:''} · ${t.attempts||0}/${t.max_attempts||1}${t.review_of?` · review #${t.review_of}`:''}`;
+    sub.appendChild(meta);
+    if(t.status==='done'||t.status==='failed'){
+      const rb=document.createElement('button');rb.className='btn';rb.type='button';rb.textContent='재시도';
+      rb.onclick=async()=>{
+        rb.disabled=true;
+        try{await fetch(`/v1/board/tasks/${t.id}/requeue`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}catch(_){}
+        refreshBoard();
+      };
+      sub.appendChild(rb);
+    }
+    row.appendChild(sub);boardBody.appendChild(row);
+  });
+}
+async function refreshBoard(){
+  if(!boardEnabled)return;
+  try{
+    const [tr,sr]=await Promise.all([fetch('/v1/board/tasks'),fetch('/v1/board/scorecard')]);
+    if(tr.ok){boardTasksData=await tr.json();}
+    if(sr.ok){boardScoreData=await sr.json();}
+    renderBoardPanel();
+  }catch(_){}
+}
 
 function loadSessions(){
   try{
@@ -3287,17 +3571,32 @@ function renderPeersPanel(){
 peersBadge.onclick=ev=>{
   ev.stopPropagation();
   distillPanel.style.display='none';
+  boardPanel.style.display='none';syncBoardPoll();
   peersPanel.style.display=peersPanel.style.display==='block'?'none':'block';
 };
+boardBadge.onclick=ev=>{
+  ev.stopPropagation();
+  peersPanel.style.display='none';
+  distillPanel.style.display='none';
+  const open=boardPanel.style.display==='block';
+  boardPanel.style.display=open?'none':'block';
+  syncBoardPoll();
+  if(!open){refreshBoard();}
+};
+boardTabTasks.onclick=()=>{boardTab='tasks';renderBoardPanel();};
+boardTabScore.onclick=()=>{boardTab='score';renderBoardPanel();};
+boardRefreshBtn.onclick=()=>{refreshBoard();};
 document.addEventListener('click',ev=>{
   if(!peersPanel.contains(ev.target)&&ev.target!==peersBadge){peersPanel.style.display='none';}
   if(!distillPanel.contains(ev.target)&&ev.target!==distillBadge){distillPanel.style.display='none';}
+  if(!boardPanel.contains(ev.target)&&ev.target!==boardBadge){boardPanel.style.display='none';syncBoardPoll();}
 });
 
 fetch('/health').then(r=>r.json()).then(d=>{
   info.textContent=`${d.model} · ${d.simd} · ctx ${d.ctx}`;
   rawEl.checked=!!d.default_raw;
   vaultEnabled=!!d.vault_enabled;
+  boardEnabled=!!d.board_enabled;
   autoShutdown=!!d.auto_shutdown;
   if(autoShutdown){quitBtn.style.display='inline-block';}
   if(vaultEnabled){
@@ -3305,6 +3604,10 @@ fetch('/health').then(r=>r.json()).then(d=>{
     vaultBadge.className='pill pill-ok';
     vaultBadge.textContent='vault: on';
     vaultBadge.title='/vault 검색어 | 질문 으로 로컬 Obsidian 메모를 참조할 수 있습니다';
+  }
+  if(boardEnabled){
+    boardBadge.style.display='inline-block';
+    refreshBoard();
   }
 }).catch(()=>{info.textContent='offline';});
 fetch('/v1/peers').then(r=>r.json()).then(applyPeersData).catch(()=>{});
@@ -3400,14 +3703,24 @@ document.getElementById('f').onsubmit=async e=>{
       stopWait=startWaiting(botEl,'병렬 팀 협업 중');
       const task=text.slice(6).trim();
       const body={task,context:ctxSummary,temperature:parseFloat(tempEl.value||'0.7'),max_tokens:parseInt(maxEl.value||'256',10)};
-      const res=await fetch('/v1/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const j=await res.json();
+      const pm=planModeEl?planModeEl.value:'rule';
+      if(pm&&pm!=='rule')body.plan_mode=pm;
+      if(reviewModeEl&&reviewModeEl.checked)body.review=true;
+      teamBusy=true;syncBoardPoll();
+      let j={};
+      try{
+        const res=await fetch('/v1/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        j=await res.json();
+      }finally{
+        teamBusy=false;syncBoardPoll();if(boardEnabled)refreshBoard();
+      }
       stopWait();
       full=j.final_reply||(j.error&&j.error.message)||'';
       history.push({role:'assistant',content:full});
       const who=(j.outcomes||[]).map(o=>`${o.handled_by}(${o.capability})`).join(' + ');
       const fails=(j.outcomes||[]).flatMap(o=>(o.attempts||[]).filter(a=>!a.ok).map(a=>`${a.peer}: ${a.detail}`));
-      metaText=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'')+(vaultNote?` · ${vaultNote}`:'');
+      const planInfo=j.plan_mode?` · plan=${j.plan_mode}${j.planner?`(${j.planner})`:''}${j.plan_fallback?` [fallback: ${j.plan_fallback}]`:''}`:'';
+      metaText=`team [${j.subtask_count||0} tasks · ${Math.round(j.total_ms||0)}ms${planInfo}]: ${who}`+(fails.length?` · failover reason: ${fails.join(' | ')}`:'')+(vaultNote?` · ${vaultNote}`:'');
       setBotContent(botEl,full,metaText);
       persistTurn(rawText,localMsg,full,metaText);
       send.disabled=false;inp.focus();return;
