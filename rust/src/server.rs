@@ -796,6 +796,51 @@ struct ServerRuntime {
     shutdown_deadline: Option<Instant>,
 }
 
+impl ServerRuntime {
+    fn refresh_distill_count(&mut self) -> usize {
+        self.distill_count = self
+            .cfg
+            .distill_path
+            .as_deref()
+            .map(count_distill_records)
+            .unwrap_or(0);
+        self.distill_count
+    }
+}
+
+fn parse_grow_target(body: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 body")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok("mid".to_string());
+    }
+    let val = parse_json(trimmed).map_err(|_| "invalid JSON body")?;
+    let Some(obj) = val.as_obj() else {
+        return Err("JSON body must be an object");
+    };
+    match obj.get("target") {
+        None | Some(JsonVal::Null) => Ok("mid".to_string()),
+        Some(JsonVal::Str(t)) if matches!(t.as_str(), "mid" | "mlx" | "both") => Ok(t.clone()),
+        Some(_) => Err("target must be one of: mid, mlx, both"),
+    }
+}
+
+fn build_force_local_messages(context_summary: &str, task: &str) -> Vec<ChatMessage> {
+    let mut msgs = Vec::new();
+    let ctx = context_summary.trim();
+    if !ctx.is_empty() {
+        msgs.push(ChatMessage {
+            role: "system".to_string(),
+            content: ctx.to_string(),
+        });
+    }
+    msgs.push(ChatMessage {
+        role: "user".to_string(),
+        content: task.to_string(),
+    });
+    msgs
+}
+
 fn handle_handoff(
     stream: &mut TcpStream,
     cors: &str,
@@ -1006,13 +1051,18 @@ fn handle_handoff(
     };
 
     let res = if force_local_only {
-        emit_event(HandoffStreamEvent::Status(
-            "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.",
-        ));
-        let msgs = vec![ChatMessage {
-            role: "user".to_string(),
-            content: task.to_string(),
-        }];
+        if recalled_hits.is_empty() {
+            emit_event(HandoffStreamEvent::Status(
+                "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.",
+            ));
+        } else {
+            let notice = format!(
+                "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 과거 기억 {}건을 참고해 바로 처리하겠습니다.",
+                recalled_hits.len()
+            );
+            emit_event(HandoffStreamEvent::Status(&notice));
+        }
+        let msgs = build_force_local_messages(&context_summary, task);
         let prompt_ids = encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
         let gcfg = GenerateConfig {
             max_tokens,
@@ -1586,6 +1636,7 @@ fn handle_client(
             );
         }
         ("GET", "/health") => {
+            let distill_count = rt.refresh_distill_count();
             let cfg = &rt.cfg;
             let body = format!(
                 "{{\"status\":\"ok\",\"model\":\"{}\",\"simd\":\"{}\",\"ctx\":{},\"vocab\":{},\"kv_cache_kb\":{:.1},\"default_raw\":{},\"peers_count\":{},\"vault_enabled\":{},\"distill_enabled\":{},\"distill_count\":{},\"auto_shutdown\":{}}}",
@@ -1598,7 +1649,7 @@ fn handle_client(
                 cfg.peers.peers.iter().filter(|p| p.enabled).count(),
                 cfg.vault_dir.is_some(),
                 cfg.distill_path.is_some(),
-                rt.distill_count,
+                distill_count,
                 cfg.auto_shutdown,
             );
             write_response(
@@ -1622,6 +1673,7 @@ fn handle_client(
             );
         }
         ("GET", "/v1/distill") => {
+            let count = rt.refresh_distill_count();
             let enabled = rt.cfg.distill_path.is_some();
             let path_str = rt
                 .cfg
@@ -1638,7 +1690,7 @@ fn handle_client(
             let body = format!(
                 "{{\"enabled\":{},\"count\":{},\"growing\":{},\"status\":\"{}\",\"path\":\"{}\"}}",
                 enabled,
-                rt.distill_count,
+                count,
                 growing,
                 json_escape(&status),
                 json_escape(&path_str),
@@ -1653,7 +1705,7 @@ fn handle_client(
             );
         }
         ("POST", "/v1/distill/grow") => {
-            let Some(ref dpath) = rt.cfg.distill_path else {
+            let Some(dpath) = rt.cfg.distill_path.clone() else {
                 write_json_error(
                     &mut stream,
                     400,
@@ -1663,13 +1715,43 @@ fn handle_client(
                 );
                 return;
             };
-            if rt.distill_count == 0 {
+            let count = rt.refresh_distill_count();
+            if count == 0 {
                 write_json_error(
                     &mut stream,
                     400,
                     "Bad Request",
                     &cors,
                     "아직 수집된 학습 데이터가 없습니다. 먼저 에이전트와 1회 이상 대화해 주세요.",
+                );
+                return;
+            }
+            let target = match parse_grow_target(&req.body) {
+                Ok(t) => t,
+                Err(msg) => {
+                    write_json_error(&mut stream, 400, "Bad Request", &cors, msg);
+                    return;
+                }
+            };
+            let script = std::env::var_os("MINIBRAIN_REPO_DIR")
+                .map(|r| PathBuf::from(r).join("scripts").join("grow_my_models.sh"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    dpath
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                        .map(|r| r.join("scripts").join("grow_my_models.sh"))
+                        .filter(|p| p.is_file())
+                })
+                .unwrap_or_else(|| PathBuf::from("scripts/grow_my_models.sh"));
+            if !script.is_file() {
+                write_json_error(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &cors,
+                    &format!("학습 스크립트를 찾을 수 없습니다: {}", script.display()),
                 );
                 return;
             }
@@ -1690,43 +1772,20 @@ fn handle_client(
                 );
                 return;
             }
-            let target = std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| parse_json(s).ok())
-                .and_then(|v| {
-                    v.as_obj()
-                        .and_then(|o| o.get("target"))
-                        .and_then(JsonVal::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|t| matches!(t.as_str(), "mid" | "mlx" | "both"))
-                .unwrap_or_else(|| "mid".to_string());
-            let script = std::env::var_os("MINIBRAIN_REPO_DIR")
-                .map(|r| PathBuf::from(r).join("scripts").join("grow_my_models.sh"))
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    dpath
-                        .parent()
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
-                        .map(|r| r.join("scripts").join("grow_my_models.sh"))
-                        .filter(|p| p.is_file())
-                })
-                .unwrap_or_else(|| PathBuf::from("scripts/grow_my_models.sh"));
-            let dpath_clone = dpath.clone();
             let vault_clone = rt.cfg.vault_dir.clone();
             let flag = Arc::clone(&rt.distill_growing);
             let st = Arc::clone(&rt.distill_status);
             if let Ok(mut g) = st.lock() {
-                *g = format!("🌱 학습 중 ({target}, {}건)...", rt.distill_count);
+                *g = format!("🌱 학습 중 ({target}, {count}건)...");
             }
+            let target_bg = target.clone();
             std::thread::spawn(move || {
                 let mut cmd = Command::new("bash");
                 cmd.arg(&script)
                     .arg("--target")
-                    .arg(&target)
+                    .arg(&target_bg)
                     .arg("--distill")
-                    .arg(&dpath_clone)
+                    .arg(&dpath)
                     .arg("--mid-steps")
                     .arg("20")
                     .arg("--mlx-iters")
@@ -1736,28 +1795,39 @@ fn handle_client(
                 }
                 let msg = match cmd.output() {
                     Ok(out) if out.status.success() => {
-                        format!("✅ 성장 완료 ({target})")
+                        let restart_hint = match target_bg.as_str() {
+                            "mlx" => "@my-mlx 재시작 후 반영",
+                            "both" => "서버·@my-mlx 재시작 후 반영",
+                            _ => "서버 재시작 후 반영",
+                        };
+                        format!("✅ 성장 완료 ({target_bg}) · {restart_hint}")
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
+                        let stdout = String::from_utf8_lossy(&out.stdout);
                         let brief: String = err
                             .lines()
                             .rev()
                             .find(|l| !l.trim().is_empty())
+                            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
                             .unwrap_or("실패")
                             .chars()
                             .take(120)
                             .collect();
-                        format!("⚠️ 학습 실패: {brief}")
+                        format!("⚠️ 학습 실패 ({target_bg}): {brief}")
                     }
-                    Err(e) => format!("⚠️ 실행 오류: {e}"),
+                    Err(e) => format!("⚠️ 실행 오류 ({target_bg}): {e}"),
                 };
                 if let Ok(mut g) = st.lock() {
                     *g = msg;
                 }
                 flag.store(false, Ordering::SeqCst);
             });
-            let out = r#"{"started":true,"growing":true,"status":"🌱 백그라운드 학습 시작"}"#;
+            let out = format!(
+                "{{\"started\":true,\"growing\":true,\"target\":\"{}\",\"status\":\"🌱 백그라운드 학습 시작 ({})\"}}",
+                json_escape(&target),
+                json_escape(&target),
+            );
             write_response(
                 &mut stream,
                 200,
@@ -1771,10 +1841,11 @@ fn handle_client(
             let cfg = &rt.cfg;
             let base = format!("http://{}:{}", cfg.host, cfg.port);
             let body = format!(
-                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"distill\":\"{}/v1/distill\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
+                "{{\"name\":\"MiniBrain ({})\",\"description\":\"Local zero-dependency Rust GGUF LLM agent (OpenAI-compatible HTTP/SSE + MCP stdio + Multi-Agent Handoff & Parallel Orchestrator).\",\"url\":\"{}\",\"version\":\"0.1.0\",\"capabilities\":{{\"streaming\":true,\"openai_compatible\":true,\"mcp_stdio\":true,\"peer_handoff\":true,\"multi_agent_orchestrator\":true,\"vault_search\":{},\"cost_cascade\":true}},\"endpoints\":{{\"chat_completions\":\"{}/v1/chat/completions\",\"completions\":\"{}/v1/completions\",\"models\":\"{}/v1/models\",\"peers\":\"{}/v1/peers\",\"peers_toggle\":\"{}/v1/peers/toggle\",\"handoff\":\"{}/v1/handoff\",\"orchestrate\":\"{}/v1/orchestrate\",\"vault_search\":\"{}/v1/vault/search\",\"savings\":\"{}/v1/savings\",\"distill\":\"{}/v1/distill\",\"distill_grow\":\"{}/v1/distill/grow\",\"health\":\"{}/health\"}},\"skills\":[{{\"id\":\"chat\",\"name\":\"Local Chat\",\"description\":\"Multi-turn Korean/English chat with incremental KV-cache reuse\"}},{{\"id\":\"complete\",\"name\":\"Text Completion\",\"description\":\"Raw text continuation\"}},{{\"id\":\"handoff\",\"name\":\"Multi-Agent Handoff\",\"description\":\"Delegate subtasks to user-configured local peers with seamless failover\"}},{{\"id\":\"orchestrate\",\"name\":\"Parallel Multi-Agent Orchestrator\",\"description\":\"Decompose complex tasks, fan out in parallel to specialist peers, and synthesize\"}},{{\"id\":\"tokenize\",\"name\":\"Tokenizer\",\"description\":\"Exact GGUF BPE tokenization\"}}]}}",
                 json_escape(&model.cfg.name),
                 json_escape(&base),
                 cfg.vault_dir.is_some(),
+                json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
                 json_escape(&base),
@@ -1956,11 +2027,20 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
   .pill-btn{cursor:pointer;color:var(--fg)}
   .pill-btn:hover{border-color:var(--accent);color:var(--accent)}
   .pill-ok{color:var(--ok);border-color:#238636}
+  .pill-warn{color:#d29922;border-color:#9e6a03}
+  .pill-err{color:#f85149;border-color:#da3633}
   .controls{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted);flex-wrap:wrap}
   .controls input[type=number]{width:56px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
   .btn{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}
   .btn:hover{border-color:var(--accent)}
-  #peersPanel{display:none;position:absolute;top:100%;left:16px;margin-top:6px;min-width:300px;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px 12px;z-index:40}
+  #peersPanel,#distillPanel{display:none;position:absolute;top:100%;left:16px;margin-top:6px;min-width:300px;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px 12px;z-index:40}
+  .dp-meta{font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:6px}
+  .dp-status{font-size:12px;line-height:1.45;padding:6px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);margin:6px 0 8px;word-break:break-word}
+  .dp-status.ok{color:var(--ok);border-color:#238636}
+  .dp-status.err{color:#f85149;border-color:#da3633}
+  .dp-actions{display:flex;gap:6px;flex-wrap:wrap}
+  .dp-actions .btn{flex:1;min-width:92px}
+  .dp-actions .btn:disabled{opacity:.5;cursor:not-allowed}
   .pp-title{font-size:12px;font-weight:700;color:var(--fg);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
   .pp-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 4px;border-top:1px solid #21262d;font-size:12px}
   .pp-row label{display:flex;align-items:center;gap:7px;cursor:pointer;flex:1;min-width:0}
@@ -2040,7 +2120,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
     <span id="savingsBadge" class="pill pill-ok" title="캐시·로컬 우선 캐스케이드로 절감된 누적 비용">💰 절감 대기</span>
-    <button id="distillBadge" class="pill pill-btn" type="button" style="display:none" title="매 대화마다 자동 수집·실시간 기억 공유 중! 클릭하면 1건부터 즉시 내 모델 가중치 학습 실행">📚 학습 0건</button>
+    <button id="distillBadge" class="pill pill-btn" type="button" style="display:none" title="매 대화 자동 수집·실시간 기억 공유 중! 클릭하면 학습 상태 확인 및 모델 키우기">📚 학습 0건</button>
   </div>
   <div class="controls">
     <label title="켜면 일반 메시지도 최적 에이전트로 자동 라우팅(실패 시 로컬 폴백)"><input id="autoRoute" type="checkbox" checked> Auto</label>
@@ -2053,6 +2133,7 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
     <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="MiniBrain 로컬 서버를 완전히 종료합니다">종료</button>
   </div>
   <div id="peersPanel" role="dialog" aria-label="에이전트 연결 관리"></div>
+  <div id="distillPanel" role="dialog" aria-label="모델 자동 학습 관리"></div>
 </header>
 <div class="workspace">
   <aside id="sidebar">
@@ -2074,15 +2155,79 @@ const CHAT_UI_HTML: &str = r#"<!doctype html>
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
 const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),quitBtn=document.getElementById('quitBtn');
-const peersPanel=document.getElementById('peersPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
+const peersPanel=document.getElementById('peersPanel'),distillPanel=document.getElementById('distillPanel'),sidebar=document.getElementById('sidebar'),sessionList=document.getElementById('sessionList');
 const autoEl=document.getElementById('autoRoute'),econEl=document.getElementById('econMode'),thinkEl=document.getElementById('thinkMode'),tempEl=document.getElementById('temp'),maxEl=document.getElementById('maxtok'),rawEl=document.getElementById('raw'),acMenu=document.getElementById('acMenu');
-let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],vaultEnabled=false,autoShutdown=false,shutdownSent=false,distillPoll=null;
+let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[],distillData=null,vaultEnabled=false,autoShutdown=false,shutdownSent=false,distillPoll=null;
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
   {name:'local',desc:'로컬 MiniBrain 직접 대화 (스트리밍)'}
 ];
 acAll=[...builtinTargets];
+const distillTargets=[
+  {id:'mid',label:'🌱 MiniBrain 26M',title:'내장 26M GGUF 학습 (20 steps)'},
+  {id:'mlx',label:'⚡ @my-mlx',title:'로컬 MLX LoRA 학습 (60 iters)'},
+  {id:'both',label:'🚀 둘 다',title:'MiniBrain 26M + @my-mlx 순차 학습'}
+];
+function renderDistillPanel(){
+  if(!distillData||!distillData.enabled)return;
+  const d=distillData,count=d.count||0,st=d.status||'';
+  distillPanel.innerHTML='';
+  const title=document.createElement('div');title.className='pp-title';
+  const tLabel=document.createElement('span');tLabel.textContent='내 모델 학습 (자동 증류)';
+  const tCnt=document.createElement('span');tCnt.className='pill';tCnt.textContent=`${count}건`;
+  title.appendChild(tLabel);title.appendChild(tCnt);distillPanel.appendChild(title);
+  if(d.path){
+    const meta=document.createElement('div');meta.className='dp-meta';meta.textContent=d.path;
+    distillPanel.appendChild(meta);
+  }
+  const box=document.createElement('div');
+  box.className='dp-status'+(st.startsWith('✅')?' ok':st.startsWith('⚠️')?' err':'');
+  box.textContent=st||'에이전트와 대화하면 답변이 자동 수집되고 다음 턴부터 즉시 기억에 공유됩니다.';
+  distillPanel.appendChild(box);
+  const actions=document.createElement('div');actions.className='dp-actions';
+  distillTargets.forEach(t=>{
+    const b=document.createElement('button');b.type='button';b.className='btn';
+    b.textContent=t.label;b.title=t.title;b.disabled=!!d.growing||count===0;
+    b.onclick=()=>startDistillGrow(t.id);
+    actions.appendChild(b);
+  });
+  distillPanel.appendChild(actions);
+  const note=document.createElement('div');note.className='pp-caps';
+  note.style.marginTop='6px';note.style.whiteSpace='normal';
+  note.textContent='완료 후 반영하려면 mid는 서버, mlx는 @my-mlx를 재시작해 주세요.';
+  distillPanel.appendChild(note);
+}
+function applyDistillData(d){
+  distillData=d;
+  if(!d||!d.enabled){
+    distillBadge.style.display='none';
+    distillPanel.style.display='none';
+    if(distillPoll){clearInterval(distillPoll);distillPoll=null;}
+    return;
+  }
+  const count=d.count||0,st=d.status||'';
+  distillBadge.style.display='';
+  if(d.growing){
+    distillBadge.className='pill pill-btn pill-warn';
+    distillBadge.textContent=st||'🌱 학습 중...';
+    if(!distillPoll)distillPoll=setInterval(refreshSavings,3000);
+  }else{
+    if(distillPoll){clearInterval(distillPoll);distillPoll=null;}
+    if(st.startsWith('⚠️')){
+      distillBadge.className='pill pill-btn pill-err';
+      distillBadge.textContent=`📚 학습 ${count}건 · ⚠️ 실패`;
+    }else if(st.startsWith('✅')){
+      distillBadge.className='pill pill-btn pill-ok';
+      distillBadge.textContent=`📚 학습 ${count}건 · ✅`;
+    }else{
+      distillBadge.className='pill pill-btn';
+      distillBadge.textContent=`📚 학습 ${count}건${count>0?' · 🌱 키우기':''}`;
+    }
+  }
+  distillBadge.title=`매 대화 실시간 기억 공유 + 자동 수집 (${d.path})${st?' · '+st:''} — 클릭하여 모델 학습 관리`;
+  renderDistillPanel();
+}
 function refreshSavings(){
   fetch('/v1/savings').then(r=>r.json()).then(s=>{
     if(!s.total_requests){savingsBadge.textContent='💰 Econ 대기';return;}
@@ -2090,29 +2235,36 @@ function refreshSavings(){
     savingsBadge.textContent=`💰 ${s.savings_pct}% 절감 (${mult})`;
     savingsBadge.title=`총 ${s.total_requests}회 · 캐시 ${s.cache_hits} · 로컬무료 ${s.local_free_hits} · 유료 ${s.frontier_calls} · 압축절감 ${s.tokens_saved_compression} tok`;
   }).catch(()=>{});
-  fetch('/v1/distill').then(r=>r.json()).then(d=>{
-    if(d&&d.enabled){
-      distillBadge.style.display='';
-      if(d.growing){
-        distillBadge.textContent=d.status||'🌱 학습 중...';
-        if(!distillPoll)distillPoll=setInterval(refreshSavings,3000);
-      }else{
-        if(distillPoll){clearInterval(distillPoll);distillPoll=null;}
-        const suffix=d.status&&d.status.startsWith('✅')?' · ✅':' · 🌱 키우기';
-        distillBadge.textContent=`📚 학습 ${d.count||0}건${d.count>0?suffix:''}`;
-      }
-      distillBadge.title=`매 대화 실시간 기억 공유 + 자동 수집 (${d.path})${d.status?' · '+d.status:''} — 클릭하면 지금 바로 내 모델 학습`;
-    }
-  }).catch(()=>{});
+  fetch('/v1/distill').then(r=>r.json()).then(applyDistillData).catch(()=>{});
 }
-distillBadge.onclick=async ()=>{
+async function startDistillGrow(target){
+  if(distillData){
+    distillData={...distillData,growing:true,status:`🌱 학습 시작 중 (${target})...`};
+    renderDistillPanel();
+  }
+  distillBadge.className='pill pill-btn pill-warn';
+  distillBadge.textContent=`🌱 학습 시작 중 (${target})...`;
   try{
-    distillBadge.textContent='🌱 학습 시작 중...';
-    const r=await fetch('/v1/distill/grow',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:'mid'})});
+    const r=await fetch('/v1/distill/grow',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target})});
     const j=await r.json();
-    if(j.error){distillBadge.textContent=`⚠️ ${j.error.message}`;setTimeout(refreshSavings,3000);return;}
+    if(!r.ok||j.error){
+      const msg=(j&&j.error&&j.error.message)||`요청 실패 (HTTP ${r.status})`;
+      if(distillData){
+        applyDistillData({...distillData,growing:false,status:`⚠️ ${msg}`});
+      }else{
+        refreshSavings();
+      }
+      return;
+    }
     refreshSavings();
   }catch(_){refreshSavings();}
+}
+distillBadge.onclick=ev=>{
+  ev.stopPropagation();
+  const open=distillPanel.style.display==='block';
+  peersPanel.style.display='none';
+  distillPanel.style.display=open?'none':'block';
+  if(!open){refreshSavings();}
 };
 
 function loadSessions(){
@@ -2492,10 +2644,12 @@ function renderPeersPanel(){
 }
 peersBadge.onclick=ev=>{
   ev.stopPropagation();
+  distillPanel.style.display='none';
   peersPanel.style.display=peersPanel.style.display==='block'?'none':'block';
 };
 document.addEventListener('click',ev=>{
   if(!peersPanel.contains(ev.target)&&ev.target!==peersBadge){peersPanel.style.display='none';}
+  if(!distillPanel.contains(ev.target)&&ev.target!==distillBadge){distillPanel.style.display='none';}
 });
 
 fetch('/health').then(r=>r.json()).then(d=>{
@@ -2512,6 +2666,7 @@ fetch('/health').then(r=>r.json()).then(d=>{
   }
 }).catch(()=>{info.textContent='offline';});
 fetch('/v1/peers').then(r=>r.json()).then(applyPeersData).catch(()=>{});
+refreshSavings();
 loadSessions();
 
 function hideAc(){acMenu.style.display='none';acMatches=[];acIdx=0;}
@@ -2746,5 +2901,46 @@ mod tests {
         assert!(is_loopback_host("::1"));
         assert!(!is_loopback_host("0.0.0.0"));
         assert!(!is_loopback_host("192.168.1.5"));
+    }
+
+    #[test]
+    fn parse_grow_target_validates_and_defaults() {
+        assert_eq!(parse_grow_target(b"").as_deref(), Ok("mid"));
+        assert_eq!(parse_grow_target(b"{}").as_deref(), Ok("mid"));
+        assert_eq!(
+            parse_grow_target(br#"{"target":null}"#).as_deref(),
+            Ok("mid")
+        );
+        assert_eq!(
+            parse_grow_target(br#"{"target":"mid"}"#).as_deref(),
+            Ok("mid")
+        );
+        assert_eq!(
+            parse_grow_target(br#"{"target":"mlx"}"#).as_deref(),
+            Ok("mlx")
+        );
+        assert_eq!(
+            parse_grow_target(br#"{"target":"both"}"#).as_deref(),
+            Ok("both")
+        );
+        assert!(parse_grow_target(br#"{"target":"unknown"}"#).is_err());
+        assert!(parse_grow_target(br#"{"target":123}"#).is_err());
+        assert!(parse_grow_target(b"not-json").is_err());
+        assert!(parse_grow_target(b"[]").is_err());
+    }
+
+    #[test]
+    fn force_local_messages_preserve_non_empty_context() {
+        let plain = build_force_local_messages("  ", "안녕?");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].role, "user");
+        assert_eq!(plain[0].content, "안녕?");
+
+        let with_ctx = build_force_local_messages("[Learned Memory]\n- Q | A", "안녕?");
+        assert_eq!(with_ctx.len(), 2);
+        assert_eq!(with_ctx[0].role, "system");
+        assert!(with_ctx[0].content.contains("Learned Memory"));
+        assert_eq!(with_ctx[1].role, "user");
+        assert_eq!(with_ctx[1].content, "안녕?");
     }
 }

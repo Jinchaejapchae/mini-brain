@@ -155,7 +155,10 @@ if [ "$TARGET" = "mid" ] || [ "$TARGET" = "both" ]; then
       --force
     echo "TRACK_A_GROWN=$MID_GGUF"
   else
-    echo "[Grow Track A] 건너뜀: $MID_CKPT 파일이 없습니다."
+    echo "[Grow Track A] 건너뜀: $MID_CKPT 파일이 없습니다." >&2
+    if [ "$TARGET" = "mid" ]; then
+      exit 3
+    fi
   fi
 fi
 

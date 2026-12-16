@@ -832,6 +832,7 @@ fn http_server_endpoints_and_sse_streaming() {
     );
     assert!(agent_card.contains("\"peer_handoff\":true"), "{agent_card}");
     assert!(agent_card.contains("\"vault_search\":true"), "{agent_card}");
+    assert!(agent_card.contains("\"distill_grow\":"), "{agent_card}");
 
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200 OK"), "{ui}");
@@ -839,6 +840,7 @@ fn http_server_endpoints_and_sse_streaming() {
     assert!(ui.contains("id=\"acMenu\""), "{ui}");
     assert!(ui.contains("id=\"sidebar\""), "{ui}");
     assert!(ui.contains("id=\"peersPanel\""), "{ui}");
+    assert!(ui.contains("id=\"distillPanel\""), "{ui}");
     assert!(ui.contains("katex.min.js"), "{ui}");
     assert!(ui.contains("renderRichHtml"), "{ui}");
     assert!(
@@ -1878,4 +1880,199 @@ fn cli_board_cross_process_claims_and_board_orchestrate() {
 
     let _ = fs::remove_file(&gguf);
     let _ = fs::remove_file(&board);
+}
+
+#[test]
+fn http_server_distill_endpoints_and_local_memory_recall() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{serve_with_listener, ServeConfig};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let send_to = |addr: std::net::SocketAddr, raw_req: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let post_json = |addr: std::net::SocketAddr, path: &str, body: &str| -> String {
+        send_to(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    // 1. Disabled distill mode
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_bg, model_bg, tok_bg) = (Arc::clone(&stop), Arc::clone(&model), Arc::clone(&tok));
+        let handle = thread::spawn(move || {
+            let cfg = ServeConfig {
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                threads: 1,
+                default_raw: false,
+                allow_remote: false,
+                seed: 42,
+                peers: PeerHub::empty(),
+                vault_dir: None,
+                distill_path: None,
+                auto_shutdown: false,
+            };
+            serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+        });
+        let st = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(st.starts_with("HTTP/1.1 200 OK"), "{st}");
+        assert!(st.contains("\"enabled\":false"), "{st}");
+        let grow = post_json(addr, "/v1/distill/grow", "{}");
+        assert!(grow.starts_with("HTTP/1.1 400 Bad Request"), "{grow}");
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    // 2. Enabled distill mode with isolated temporary repo layout
+    let tmp_root =
+        std::env::temp_dir().join(format!("minibrain_distill_srv_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    let distill_file = tmp_root
+        .join("data")
+        .join("distill")
+        .join("collected.jsonl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_bg, model_bg, tok_bg) = (Arc::clone(&stop), Arc::clone(&model), Arc::clone(&tok));
+    let distill_bg = distill_file.clone();
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+            vault_dir: None,
+            distill_path: Some(distill_bg),
+            auto_shutdown: false,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let st0 = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(st0.contains("\"enabled\":true"), "{st0}");
+    assert!(st0.contains("\"count\":0"), "{st0}");
+    let empty_grow = post_json(addr, "/v1/distill/grow", r#"{"target":"mid"}"#);
+    assert!(
+        empty_grow.starts_with("HTTP/1.1 400 Bad Request"),
+        "{empty_grow}"
+    );
+
+    // Write a distill record externally and confirm live count refresh
+    fs::create_dir_all(distill_file.parent().unwrap()).unwrap();
+    let rec = r#"{"messages":[{"role":"user","content":"abc def?"},{"role":"assistant","content":"abc def is a remembered answer from specialist."}],"teacher":"claude","capability":"general","ts":1}"#;
+    fs::write(&distill_file, format!("{rec}\n")).unwrap();
+
+    let st1 = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(st1.contains("\"count\":1"), "{st1}");
+    let health = send_to(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(health.contains("\"distill_count\":1"), "{health}");
+
+    // Invalid target returns 400 without setting growing=true
+    let bad = post_json(addr, "/v1/distill/grow", r#"{"target":"bogus"}"#);
+    assert!(bad.starts_with("HTTP/1.1 400 Bad Request"), "{bad}");
+    let st_after_bad = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(st_after_bad.contains("\"growing\":false"), "{st_after_bad}");
+
+    // force_local_only stream should report recalled teacher memory
+    let ho = post_json(
+        addr,
+        "/v1/handoff",
+        r#"{"task":"abc def?","econ":true,"stream":true,"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(ho.starts_with("HTTP/1.1 200 OK"), "{ho}");
+    assert!(ho.contains("과거 기억 1건을 참고해"), "{ho}");
+    assert!(ho.contains("\"handled_by\":\"local-minibrain\""), "{ho}");
+
+    // Only test grow script execution when no external repo script overrides our isolated temp tree
+    if std::env::var_os("MINIBRAIN_REPO_DIR").is_none()
+        && !Path::new("scripts/grow_my_models.sh").is_file()
+    {
+        let missing = post_json(addr, "/v1/distill/grow", r#"{"target":"mid"}"#);
+        assert!(
+            missing.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{missing}"
+        );
+        let st_missing = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(st_missing.contains("\"growing\":false"), "{st_missing}");
+
+        let stub = tmp_root.join("scripts").join("grow_my_models.sh");
+        fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        fs::write(
+            &stub,
+            "#!/usr/bin/env bash\nif [ \"$2\" = \"mlx\" ]; then echo ok; exit 0; else echo stdout-only-boom; exit 7; fi\n",
+        )
+        .unwrap();
+
+        let wait_idle = || -> String {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let s = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                if s.contains("\"growing\":false") || Instant::now() >= deadline {
+                    return s;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        };
+
+        let ok_grow = post_json(addr, "/v1/distill/grow", r#"{"target":"mlx"}"#);
+        assert!(ok_grow.contains("\"started\":true"), "{ok_grow}");
+        assert!(ok_grow.contains("\"target\":\"mlx\""), "{ok_grow}");
+        let done_ok = wait_idle();
+        assert!(
+            done_ok.contains("✅ 성장 완료 (mlx) · @my-mlx 재시작 후 반영"),
+            "{done_ok}"
+        );
+
+        let fail_grow = post_json(addr, "/v1/distill/grow", r#"{"target":"mid"}"#);
+        assert!(fail_grow.contains("\"started\":true"), "{fail_grow}");
+        let done_fail = wait_idle();
+        assert!(
+            done_fail.contains("⚠️ 학습 실패 (mid): stdout-only-boom"),
+            "{done_fail}"
+        );
+    }
+
+    // External deletion resets count to 0
+    fs::remove_file(&distill_file).unwrap();
+    let st_del = send_to(addr, "GET /v1/distill HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(st_del.contains("\"count\":0"), "{st_del}");
+    let del_grow = post_json(addr, "/v1/distill/grow", r#"{"target":"mid"}"#);
+    assert!(
+        del_grow.starts_with("HTTP/1.1 400 Bad Request"),
+        "{del_grow}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp_root);
 }

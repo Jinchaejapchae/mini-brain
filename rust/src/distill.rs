@@ -6,12 +6,13 @@
 //! - Track A: `python -m minibrain.sft_torch` (self-trained MiniBrain GGUF)
 //! - Track B: `scripts/finetune_mlx_mac.sh` (local Apple MLX LoRA fine-tuning)
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::server::json_escape;
+use crate::server::{json_escape, parse_json, JsonVal};
 
 const DISTILL_SYSTEM_PROMPT: &str =
     "당신은 로컬에서 동작하는 간결하고 정확한 한국어 AI 비서 MiniBrain입니다.";
@@ -98,7 +99,8 @@ pub fn should_distill(handled_by: &str, task: &str, reply: &str) -> bool {
     }
     let t = task.trim();
     let r = reply.trim();
-    if t.is_empty() || r.chars().count() < 8 {
+    let visible = strip_think_blocks(r);
+    if t.is_empty() || visible.chars().count() < 8 {
         return false;
     }
     if contains_secret(t) || contains_secret(r) {
@@ -147,10 +149,6 @@ pub fn append_distill_record(
         .map_err(|e| format!("failed writing distill file {}: {e}", path.display()))?;
     Ok(true)
 }
-
-use std::collections::HashSet;
-
-use crate::server::{parse_json, JsonVal};
 
 /// Count valid non-empty JSONL lines currently stored at `path`.
 pub fn count_distill_records(path: &Path) -> usize {
@@ -396,5 +394,35 @@ mod tests {
         assert!(unrelated.is_empty());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn distill_filter_skips_think_only_and_short_visible_replies() {
+        assert!(!should_distill(
+            "ollama-reason",
+            "리만 가설이란?",
+            "<think>아주 긴 내부 사고 과정이지만 최종 답변이 잘려서 없음</think>"
+        ));
+        assert!(!should_distill(
+            "ollama-reason",
+            "리만 가설이란?",
+            "<think>닫히지 않은 아주 긴 내부 사고 과정"
+        ));
+        assert!(!should_distill(
+            "ollama-reason",
+            "리만 가설이란?",
+            "<think>아주 긴 내부 사고 과정</think>\n짧음"
+        ));
+        assert!(should_distill(
+            "ollama-reason",
+            "리만 가설이란?",
+            "<think>짧은 생각</think>\n리만 제타 함수의 영점에 관한 가설입니다."
+        ));
+        let fake_sk = ["sk", "-", "0123456789abcdef0123"].concat();
+        assert!(!should_distill(
+            "claude",
+            "질문",
+            &format!("<think>{fake_sk}</think>\n충분히 긴 일반 답변 텍스트입니다.")
+        ));
     }
 }
