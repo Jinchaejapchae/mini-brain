@@ -184,7 +184,7 @@ fn char_bigrams(s: &str) -> HashSet<(char, char)> {
     out
 }
 
-fn strip_think_blocks(text: &str) -> String {
+pub(crate) fn strip_think_blocks(text: &str) -> String {
     let mut s = text.to_string();
     loop {
         let lower = s.to_ascii_lowercase();

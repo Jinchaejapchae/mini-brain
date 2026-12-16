@@ -192,7 +192,7 @@ Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일�
 
 | 개선 | 작업판에서 붙는 곳 |
 | --- | --- |
-| **1. LLM 계획** | 로컬 모델이 GBNF 문법 제한으로 `[{title,prompt,capability,deps:[인덱스]}]` JSON을 내면 그대로 `PlanNode`로 바꿔 `run_plan_on_board`에 넣는다. 검증(`validate_plan`: 범위·자기 의존·순환)은 이미 있다. 계획 자체를 `capability="planning"` 작업으로 올려 다른 에이전트가 짜게 할 수도 있다. |
+| **1. LLM 계획** | **구현 완료** (`rust/src/grammar.rs`, `rust/src/planner.rs`). `orchestrate --plan-mode llm`은 로컬 모델을 `PLAN_GBNF` 문법으로 제한해 `[{title,prompt,capability,deps:[인덱스]}]` JSON을 생성하고 `validate_plan` → `run_plan_on_board`로 실행한다. `--plan-mode board [--planner <peer>]`는 `capability="planning"` 작업을 작업판에 올려 피어나 외부 워커가 계획을 짜게 하며, 파싱·검증 실패 시 `--plan-strict`가 없으면 규칙 기반 분해로 폴백한다. |
 | **4. 검토 에이전트** | 작업이 `done`이 되면 `capability="review"`, `deps=[원 작업]`인 검토 작업을 자동으로 추가한다. 검토가 "틀림"이면 원 작업을 다시 올린다. 지금 `requeue`는 `failed`만 받으므로, 이때 `done → pending` 전이와 검토 의견을 프롬프트에 붙이는 필드(`feedback`)를 더한다. 형식 버전을 2로 올리고 v1 파일은 그대로 읽는다. |
 | **5. 성적표 분배** | 각 `complete`/`fail`에 `assignee`·`attempts`·소요 시간이 남는다. 이를 `cost.rs`의 `SavingsLedger` 옆에 에이전트×능력별 성공률·평균 시간·비용으로 쌓고, `claim`의 우선순위(지금은 `preferred_agent` → id)에 "이 능력에서 실적이 좋은 에이전트에게 먼저" 규칙을 더한다. 그전까지는 `preferred_agent`로 수동 지정. |
 | **3. git worktree** | 코드 작업의 `result`에 브랜치 이름을 남기고, 합치기는 "테스트 통과" 검토 작업을 `deps`로 둔다. 작업판 쪽 변경은 필요 없다. |

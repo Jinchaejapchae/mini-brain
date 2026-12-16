@@ -2076,3 +2076,219 @@ fn http_server_distill_endpoints_and_local_memory_recall() {
     handle.join().unwrap();
     let _ = fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn grammar_constrained_generation_and_plan_prefix_on_synthetic_gguf() {
+    use minibrain_rs::chat::{generate_reply_with_grammar, GenerateConfig, InferenceSession};
+    use minibrain_rs::grammar::Grammar;
+    use minibrain_rs::planner::PLAN_GBNF;
+    use minibrain_rs::sampler::SampleConfig;
+    use minibrain_rs::server::{parse_json, JsonVal};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::F16, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = LlamaModel::from_gguf(gf, None).unwrap();
+    let tok = Tokenizer::from_gguf(model.gguf()).unwrap();
+    let prompt_ids = vec![tok.bos_id];
+
+    let g =
+        Grammar::parse(r#"root ::= "{\"ok\":" ("true" | "false") ",\"n\":" [0-9] "}""#).unwrap();
+    for (seed, temp) in [(1_u64, 0.0_f32), (2, 0.8), (3, 1.5)] {
+        let mut session = InferenceSession::new(&model, seed);
+        let cfg = GenerateConfig {
+            max_tokens: 40,
+            sample: SampleConfig {
+                temperature: temp,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            threads: 1,
+            raw_mode: true,
+            ignore_eos: true,
+        };
+        let res = generate_reply_with_grammar(
+            &model,
+            &tok,
+            &mut session,
+            &prompt_ids,
+            &cfg,
+            Some(&g),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(res.finish_reason, "stop", "seed={seed} text={:?}", res.text);
+        assert!(g.matches_full(&res.text), "seed={seed} text={:?}", res.text);
+        let val = parse_json(&res.text).unwrap();
+        let obj = val.as_obj().unwrap();
+        assert!(obj.get("ok").and_then(JsonVal::as_bool).is_some());
+        assert!(obj.get("n").and_then(JsonVal::as_f64).is_some());
+    }
+
+    // Even a random-weight model constrained by PLAN_GBNF must begin with valid plan JSON syntax.
+    let pg = Grammar::parse(PLAN_GBNF).unwrap();
+    let mut session = InferenceSession::new(&model, 9);
+    let cfg = GenerateConfig {
+        max_tokens: 10,
+        sample: SampleConfig {
+            temperature: 0.0,
+            top_k: 40,
+            top_p: 0.95,
+        },
+        threads: 1,
+        raw_mode: true,
+        ignore_eos: true,
+    };
+    let res = generate_reply_with_grammar(
+        &model,
+        &tok,
+        &mut session,
+        &prompt_ids,
+        &cfg,
+        Some(&pg),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        res.text.starts_with("["),
+        "expected PLAN_GBNF prefix starting with '[', got {:?}",
+        res.text
+    );
+    let mut st = pg.start();
+    assert!(
+        st.advance_bytes(res.text.as_bytes()).is_ok(),
+        "PLAN_GBNF rejected generated prefix {:?}",
+        res.text
+    );
+}
+
+#[test]
+fn cli_orchestrate_plan_mode_board_and_fallback() {
+    use minibrain_rs::server::{parse_json, JsonVal};
+
+    let bin = env!("CARGO_BIN_EXE_minibrain-rs");
+    let dir = std::env::temp_dir().join(format!("minibrain_plan_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let gguf = dir.join("tiny.gguf");
+    fs::write(&gguf, build_synthetic_llama_gguf(GgmlType::F16, true)).unwrap();
+
+    let stub = dir.join("planner.sh");
+    fs::write(
+        &stub,
+        "#!/usr/bin/env bash\nprintf '%s\\n' '[{\"title\":\"s1\",\"prompt\":\"first\",\"capability\":\"research\",\"deps\":[]},{\"title\":\"s2\",\"prompt\":\"second\",\"capability\":\"code\",\"deps\":[0]}]'\n",
+    )
+    .unwrap();
+    let peers = dir.join("peers.json");
+    fs::write(
+        &peers,
+        format!(
+            "{{\"peers\":[{{\"name\":\"stub-planner\",\"kind\":\"cli\",\"command\":\"bash\",\"args\":[\"{}\"],\"prompt_mode\":\"stdin\",\"capabilities\":[\"planning\"],\"priority\":90,\"enabled\":true}}]}}",
+            stub.display()
+        ),
+    )
+    .unwrap();
+    let board = dir.join("board.json");
+
+    // 1. --plan-mode board with stub planner peer returning a 2-step DAG.
+    let out = Command::new(bin)
+        .args(["orchestrate", "--model"])
+        .arg(&gguf)
+        .arg("--peers")
+        .arg(&peers)
+        .arg("--board")
+        .arg(&board)
+        .args([
+            "--task",
+            "plan me",
+            "--plan-mode",
+            "board",
+            "--planner",
+            "stub-planner",
+            "--max-tokens",
+            "4",
+            "--temperature",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = parse_json(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let obj = v.as_obj().unwrap();
+    assert_eq!(
+        obj.get("subtask_count").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+    assert_eq!(
+        obj.get("failed").and_then(JsonVal::as_arr).unwrap().len(),
+        0
+    );
+
+    let list = Command::new(bin)
+        .args(["board", "list", "--board"])
+        .arg(&board)
+        .output()
+        .unwrap();
+    let list_s = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_s.contains("TOTAL=3") && list_s.contains("DONE=3"),
+        "{list_s}"
+    );
+
+    // 2. --plan-mode llm --plan-strict fails when synthetic model cannot finish a full plan JSON.
+    let strict = Command::new(bin)
+        .args(["orchestrate", "--model"])
+        .arg(&gguf)
+        .args([
+            "--task",
+            "strict fail",
+            "--plan-mode",
+            "llm",
+            "--plan-strict",
+            "--max-tokens",
+            "4",
+            "--temperature",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!strict.status.success(), "expected strict mode to fail");
+
+    // 3. --plan-mode llm without --plan-strict falls back cleanly to rule-based decomposition.
+    let fb = Command::new(bin)
+        .args(["orchestrate", "--model"])
+        .arg(&gguf)
+        .args([
+            "--task",
+            "[research] a ; [code] b",
+            "--plan-mode",
+            "llm",
+            "--max-tokens",
+            "4",
+            "--temperature",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let fb_v = parse_json(String::from_utf8_lossy(&fb.stdout).trim()).unwrap();
+    assert_eq!(
+        fb_v.as_obj()
+            .unwrap()
+            .get("subtask_count")
+            .and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

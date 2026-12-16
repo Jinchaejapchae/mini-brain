@@ -442,7 +442,7 @@ pub fn subtasks_to_plan(plan: &[SubTask]) -> Vec<PlanNode> {
 
 static GROUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn new_group_id() -> String {
+pub fn new_group_id() -> String {
     format!(
         "orch-{}-{}-{}",
         now_ms(),

@@ -1,8 +1,10 @@
 //! Shared ChatML formatting, stop-sequence streaming filter, and incremental KV-cache
 //! generation engine for `minibrain-rs chat` and `minibrain-rs serve`.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::grammar::Grammar;
 use crate::model::{LlamaModel, RunState};
 use crate::sampler::{sample, Rng, SampleConfig};
 use crate::tokenizer::{Tokenizer, Utf8StreamDecoder};
@@ -218,6 +220,21 @@ pub fn generate_reply<F>(
     session: &mut InferenceSession,
     prompt_ids: &[u32],
     cfg: &GenerateConfig,
+    on_chunk: F,
+) -> Result<GenerateResult, String>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    generate_reply_with_grammar(model, tok, session, prompt_ids, cfg, None, on_chunk)
+}
+
+pub fn generate_reply_with_grammar<F>(
+    model: &LlamaModel,
+    tok: &Tokenizer,
+    session: &mut InferenceSession,
+    prompt_ids: &[u32],
+    cfg: &GenerateConfig,
+    grammar: Option<&Arc<Grammar>>,
     mut on_chunk: F,
 ) -> Result<GenerateResult, String>
 where
@@ -260,23 +277,43 @@ where
     let mut full_text = String::new();
     let mut generated_tokens = 0_usize;
     let mut finish_reason: &'static str = "length";
+    let mut gstate = grammar.map(Grammar::start);
+    let mut masked = if gstate.is_some() {
+        vec![0.0_f32; session.state.logits.len()]
+    } else {
+        Vec::new()
+    };
 
     let t_decode = Instant::now();
     for step in 0..cfg.max_tokens {
-        let next_id = sample(&session.state.logits, &cfg.sample, &mut session.rng);
+        if gstate.as_ref().is_some_and(|gs| gs.is_done()) {
+            finish_reason = "stop";
+            break;
+        }
+        let next_id = if let Some(gs) = gstate.as_ref() {
+            masked.copy_from_slice(&session.state.logits);
+            gs.mask_logits(&mut masked, tok, (!cfg.ignore_eos).then_some(tok.eos_id))?;
+            sample(&masked, &cfg.sample, &mut session.rng)
+        } else {
+            sample(&session.state.logits, &cfg.sample, &mut session.rng)
+        };
         if !cfg.ignore_eos && next_id == tok.eos_id {
             finish_reason = "stop";
             break;
         }
+        let raw_bytes = tok.token_raw_bytes(next_id);
+        if let Some(gs) = gstate.as_mut() {
+            gs.advance_bytes(raw_bytes)?;
+        }
         generated_tokens += 1;
 
-        let piece = decoder.push_bytes(tok.token_raw_bytes(next_id));
+        let piece = decoder.push_bytes(raw_bytes);
         let (emitted, hit_stop) = stop_filter.push(&piece);
         if !emitted.is_empty() {
             full_text.push_str(&emitted);
             on_chunk(&emitted)?;
         }
-        if hit_stop {
+        if hit_stop || gstate.as_ref().is_some_and(|gs| gs.is_done()) {
             finish_reason = "stop";
             break;
         }

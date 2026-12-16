@@ -69,8 +69,12 @@ pub fn sample(logits: &[f32], cfg: &SampleConfig, rng: &mut Rng) -> u32 {
     let mut cands: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
+        .filter(|&(_, &v)| v.is_finite())
         .map(|(i, &v)| (i, v * inv_temp))
         .collect();
+    if cands.is_empty() {
+        return argmax(logits);
+    }
 
     let keep_k = if cfg.top_k > 0 {
         cfg.top_k.min(cands.len())

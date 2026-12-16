@@ -24,9 +24,11 @@ use minibrain_rs::hub::{
 use minibrain_rs::mcp::{run_mcp_io, McpConfig};
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::orchestrator::{
-    format_board_orchestration_json, format_orchestration_json, orchestrate, orchestrate_on_board,
-    BoardOrchestrateConfig, OrchestrateConfig,
+    decompose_task, format_board_orchestration_json, format_orchestration_json, new_group_id,
+    orchestrate, orchestrate_on_board, run_plan_on_board, subtasks_to_plan, BoardOrchestrateConfig,
+    OrchestrateConfig,
 };
+use minibrain_rs::planner::{plan_on_board, plan_with_local_llm, PlanMode};
 use minibrain_rs::quant::simd_backend_name;
 use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
 use minibrain_rs::server::{json_escape, serve, ServeConfig};
@@ -44,7 +46,7 @@ fn print_usage() {
   minibrain-rs peers init [--out minibrain.peers.json]
   minibrain-rs peers list --peers <peers.json>
   minibrain-rs handoff --model <path> [--peers <peers.json>] --task <str> [--peer <name>] [--capability <cap>] [--context <str>] [--json]
-  minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--board <board.json> [--workers N] [--max-attempts N]] [--json]
+  minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--plan-mode rule|llm|board] [--planner <peer>] [--plan-strict] [--board <board.json> [--workers N] [--max-attempts N]] [--json]
   minibrain-rs board add [--board <board.json>] --prompt <str> [--title <str>] [--capability C] [--deps 1,2] [--agent <preferred>] [--group G] [--max-attempts N]
   minibrain-rs board list [--board <board.json>] [--status pending|running|done|failed] [--group G] [--json]
   minibrain-rs board show [--board <board.json>] --id N
@@ -1175,6 +1177,9 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
     let mut board_path: Option<PathBuf> = None;
     let mut workers: usize = 0;
     let mut max_attempts: u32 = BoardOrchestrateConfig::default().max_attempts;
+    let mut plan_mode = PlanMode::Rule;
+    let mut planner_peer: Option<String> = None;
+    let mut plan_strict = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1199,6 +1204,12 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
                 max_subtasks = parse_usize(&v, "--max-subtasks")?.clamp(1, 8);
             }
             "--sequential" => parallel = false,
+            "--plan-mode" => {
+                let v = next_arg(args, &mut i, "--plan-mode")?;
+                plan_mode = PlanMode::parse(&v)?;
+            }
+            "--planner" => planner_peer = Some(next_arg(args, &mut i, "--planner")?),
+            "--plan-strict" => plan_strict = true,
             "--max-tokens" | "-n" => {
                 let v = next_arg(args, &mut i, "--max-tokens")?;
                 max_tokens = parse_usize(&v, "--max-tokens")?;
@@ -1251,6 +1262,97 @@ fn cmd_orchestrate(args: &[String]) -> Result<(), String> {
         raw_mode: false,
         ignore_eos: false,
     };
+
+    if plan_mode != PlanMode::Rule {
+        if task_str.trim().is_empty() {
+            return Err("task must not be empty".to_string());
+        }
+        let board = match &board_path {
+            Some(bp) => TaskBoard::open(bp)?,
+            None => TaskBoard::in_memory(),
+        };
+        let group = new_group_id();
+        let bcfg = BoardOrchestrateConfig {
+            base: ocfg,
+            workers,
+            max_attempts,
+            group: Some(group.clone()),
+            ..BoardOrchestrateConfig::default()
+        };
+        let plan_res = match plan_mode {
+            PlanMode::Llm => plan_with_local_llm(
+                &model,
+                &tok,
+                &mut session,
+                &task_str,
+                &context,
+                &gcfg,
+                max_subtasks,
+            ),
+            PlanMode::Board => plan_on_board(
+                &peers,
+                &board,
+                &group,
+                &task_str,
+                &context,
+                planner_peer.as_deref(),
+                &bcfg,
+                || {
+                    plan_with_local_llm(
+                        &model,
+                        &tok,
+                        &mut session,
+                        &task_str,
+                        &context,
+                        &gcfg,
+                        max_subtasks,
+                    )
+                    .map(|r| r.raw_json)
+                },
+            ),
+            PlanMode::Rule => unreachable!(),
+        };
+        let (nodes, planner_name, plan_tid) = match plan_res {
+            Ok(pr) => (pr.nodes, pr.planner, pr.planning_task_id),
+            Err(e) if plan_strict => return Err(format!("planning failed: {e}")),
+            Err(e) => {
+                eprintln!("[plan] {e}; falling back to rule-based decomposition");
+                let fallback = subtasks_to_plan(&decompose_task(&task_str, max_subtasks));
+                if fallback.is_empty() {
+                    return Err("task must not be empty".to_string());
+                }
+                (fallback, "rule-fallback".to_string(), None)
+            }
+        };
+        let local = |prompt: &str| -> Result<String, String> {
+            let msgs = vec![ChatMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            }];
+            let pids = encode_messages_fit(&tok, &msgs, false, session.state.max_ctx);
+            let r = generate_reply(&model, &tok, &mut session, &pids, &gcfg, |_| Ok(()))?;
+            Ok(r.text)
+        };
+        let run = run_plan_on_board(&peers, &board, &task_str, &nodes, &context, &bcfg, local)?;
+        if json_out {
+            println!("{}", format_board_orchestration_json(&run));
+        } else {
+            let board_label = board_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<memory>".to_string());
+            let tid_suffix = plan_tid.map(|id| format!("#{id}")).unwrap_or_default();
+            eprintln!(
+                "BOARD={board_label} GROUP={} PLANNER={planner_name}{tid_suffix} SUBTASKS={} FAILED={} TOTAL_MS={:.1}",
+                run.group,
+                run.task_ids.len(),
+                run.failed.len(),
+                run.result.total_ms
+            );
+            println!("{}", run.result.final_reply);
+        }
+        return Ok(());
+    }
 
     let local = |prompt: &str| -> Result<String, String> {
         let msgs = vec![ChatMessage {
