@@ -94,11 +94,20 @@ if [[ -n "${VAULT_DIR}" && -d "${VAULT_DIR}" ]]; then
   VAULT_ARGS=(--vault "${VAULT_DIR}")
 fi
 
+BOARD_FILE="${MINIBRAIN_BOARD-${REPO_DIR}/minibrain.board.json}"
+BOARD_ARGS=()
+if [[ -n "${BOARD_FILE}" ]]; then
+  BOARD_ARGS=(--board "${BOARD_FILE}")
+fi
+
 echo "[MiniBrain] Starting hub on ${URL}"
 echo "[MiniBrain] Model: ${MODEL}"
 echo "[MiniBrain] Peers: ${PEERS_JSON}"
 if [[ ${#VAULT_ARGS[@]} -gt 0 ]]; then
   echo "[MiniBrain] Vault: ${VAULT_DIR}"
+fi
+if [[ ${#BOARD_ARGS[@]} -gt 0 ]]; then
+  echo "[MiniBrain] Board: ${BOARD_FILE}"
 fi
 echo "[MiniBrain] Press Ctrl+C to stop."
 
@@ -120,4 +129,4 @@ if [[ "${MINIBRAIN_AUTO_SHUTDOWN:-1}" != "0" ]]; then
   SHUTDOWN_ARGS=(--auto-shutdown)
 fi
 
-exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" "${VAULT_ARGS[@]}" "${DISTILL_ARGS[@]}" "${SHUTDOWN_ARGS[@]}" --host 127.0.0.1 --port "${PORT}"
+exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" "${VAULT_ARGS[@]}" "${BOARD_ARGS[@]}" "${DISTILL_ARGS[@]}" "${SHUTDOWN_ARGS[@]}" --host 127.0.0.1 --port "${PORT}"

@@ -17,7 +17,11 @@ use crate::chat::{
 };
 use crate::hub::{format_handoff_result_json, summarize_history, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
-use crate::orchestrator::{format_orchestration_json, orchestrate, OrchestrateConfig};
+use crate::orchestrator::{
+    format_orchestration_json, format_planned_board_orchestration_json, new_group_id, orchestrate,
+    run_plan_on_board, BoardOrchestrateConfig, OrchestrateConfig,
+};
+use crate::planner::{plan_with_local_llm, resolve_plan, PlanMode};
 use crate::quant::simd_backend_name;
 use crate::sampler::SampleConfig;
 use crate::server::{json_escape, parse_json, JsonVal};
@@ -99,7 +103,15 @@ const CORE_TOOLS_JSON: &str = concat!(
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"task\":{\"type\":\"string\",\"description\":\"Complex or multi-part task (supports newlines, ';', '[cap]', '@peer')\"},",
         "\"context\":{\"type\":\"string\",\"description\":\"Optional extra context (defaults to recent chat history)\"},",
-        "\"max_subtasks\":{\"type\":\"integer\",\"description\":\"Maximum parallel subtasks (1-8, default 4)\"}",
+        "\"max_subtasks\":{\"type\":\"integer\",\"description\":\"Maximum parallel subtasks (1-8, default 4)\"},",
+        "\"plan_mode\":{\"type\":\"string\",\"enum\":[\"rule\",\"llm\",\"board\"],\"description\":\"Planning strategy (default 'rule')\"},",
+        "\"planner\":{\"type\":\"string\",\"description\":\"Optional preferred peer name for 'board' plan mode\"},",
+        "\"plan_strict\":{\"type\":\"boolean\",\"description\":\"Fail instead of falling back to rule decomposition when llm/board planning fails\"},",
+        "\"review\":{\"type\":\"boolean\",\"description\":\"Automatically spawn review tasks for completed subtasks (up to 3 rounds)\"},",
+        "\"use_board\":{\"type\":\"boolean\",\"description\":\"Execute on the configured task board (or an in-memory board if --board is unset)\"},",
+        "\"workers\":{\"type\":\"integer\",\"description\":\"Board worker count (1-16, default auto)\"},",
+        "\"max_attempts\":{\"type\":\"integer\",\"description\":\"Maximum attempts per board task (1-100, default 2)\"},",
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional overall board timeout in milliseconds (0 = no timeout)\"}",
         "},\"required\":[\"task\"]}},",
         "{\"name\":\"minibrain_tokenize\",",
         "\"description\":\"Encode text into MiniBrain GGUF token IDs and count tokens.\",",
@@ -651,12 +663,56 @@ fn handle_tool_call(
             }
         }
         "minibrain_orchestrate" => {
-            let task = args.get("task").and_then(JsonVal::as_str).ok_or_else(|| {
-                (
-                    -32602,
-                    "minibrain_orchestrate requires string 'task'".to_string(),
-                )
-            })?;
+            let task = args
+                .get("task")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "minibrain_orchestrate requires non-empty string 'task'".to_string(),
+                    )
+                })?;
+            let plan_mode = match args.get("plan_mode") {
+                None | Some(JsonVal::Null) => PlanMode::Rule,
+                Some(JsonVal::Str(s)) => PlanMode::parse(s).map_err(|e| (-32602, e))?,
+                Some(_) => {
+                    return Err((
+                        -32602,
+                        "'plan_mode' must be a string ('rule', 'llm', or 'board')".to_string(),
+                    ));
+                }
+            };
+            let planner = arg_str(args, "planner").map(str::to_string);
+            let plan_strict = args
+                .get("plan_strict")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let use_board = args
+                .get("use_board")
+                .or_else(|| args.get("board"))
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let review = args
+                .get("review")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let workers = args
+                .get("workers")
+                .and_then(JsonVal::as_f64)
+                .map(|v| (v.max(1.0) as usize).min(16))
+                .unwrap_or(0);
+            let max_attempts = args
+                .get("max_attempts")
+                .and_then(JsonVal::as_f64)
+                .map(|v| (v.max(1.0) as u32).min(100))
+                .unwrap_or(BoardOrchestrateConfig::default().max_attempts);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(JsonVal::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u64)
+                .unwrap_or(0);
             let context_summary = args
                 .get("context")
                 .and_then(JsonVal::as_str)
@@ -672,37 +728,123 @@ fn handle_tool_call(
                 parallel: true,
                 source_agent: model.cfg.name.clone(),
             };
-            let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
-                let msgs = vec![ChatMessage {
-                    role: "user".to_string(),
-                    content: rendered.to_string(),
-                }];
-                let prompt_ids =
-                    encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
-                let gcfg = GenerateConfig {
-                    max_tokens: 128.min(model.cfg.context_length),
-                    sample: SampleConfig {
-                        temperature: 0.7,
-                        top_k: 40,
-                        top_p: 0.95,
-                    },
-                    threads: cfg.threads,
-                    raw_mode: cfg.default_raw,
-                    ignore_eos: false,
+            let gcfg = GenerateConfig {
+                max_tokens: 128.min(model.cfg.context_length),
+                sample: SampleConfig {
+                    temperature: 0.7,
+                    top_k: 40,
+                    top_p: 0.95,
+                },
+                threads: cfg.threads,
+                raw_mode: cfg.default_raw,
+                ignore_eos: false,
+            };
+
+            if plan_mode == PlanMode::Rule && !use_board && !review {
+                let res = orchestrate(&cfg.peers, task, &context_summary, &ocfg, |rendered| {
+                    let msgs = vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: rendered.to_string(),
+                    }];
+                    let prompt_ids =
+                        encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+                    generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(()))
+                        .map(|r| r.text)
+                });
+                return match res {
+                    Ok(or) => {
+                        history.push(ChatMessage {
+                            role: "user".to_string(),
+                            content: task.to_string(),
+                        });
+                        history.push(ChatMessage {
+                            role: "assistant".to_string(),
+                            content: or.final_reply.clone(),
+                        });
+                        Ok(tool_text_result(&format_orchestration_json(&or), false))
+                    }
+                    Err(e) => Ok(tool_text_result(&e, true)),
                 };
-                generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(())).map(|r| r.text)
-            });
-            match res {
-                Ok(or) => {
+            }
+
+            let board = match cfg.board.as_deref() {
+                Some(bp) => match TaskBoard::open(bp) {
+                    Ok(b) => b,
+                    Err(e) => return Ok(tool_text_result(&e, true)),
+                },
+                None => TaskBoard::in_memory(),
+            };
+            let group = new_group_id();
+            let bcfg = BoardOrchestrateConfig {
+                base: ocfg,
+                workers,
+                max_attempts,
+                timeout_ms,
+                group: Some(group.clone()),
+                auto_review: review,
+                ..BoardOrchestrateConfig::default()
+            };
+            let resolved = match resolve_plan(
+                plan_mode,
+                &cfg.peers,
+                &board,
+                &group,
+                task,
+                &context_summary,
+                planner.as_deref(),
+                plan_strict,
+                &bcfg,
+                || {
+                    plan_with_local_llm(
+                        model,
+                        tok,
+                        session,
+                        task,
+                        &context_summary,
+                        &gcfg,
+                        max_subtasks,
+                    )
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => return Ok(tool_text_result(&e, true)),
+            };
+            let run = run_plan_on_board(
+                &cfg.peers,
+                &board,
+                task,
+                &resolved.nodes,
+                &context_summary,
+                &bcfg,
+                |rendered| {
+                    let msgs = vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: rendered.to_string(),
+                    }];
+                    let prompt_ids =
+                        encode_messages_fit(tok, &msgs, cfg.default_raw, session.state.max_ctx);
+                    generate_reply(model, tok, session, &prompt_ids, &gcfg, |_| Ok(()))
+                        .map(|r| r.text)
+                },
+            );
+            match run {
+                Ok(r) => {
                     history.push(ChatMessage {
                         role: "user".to_string(),
                         content: task.to_string(),
                     });
                     history.push(ChatMessage {
                         role: "assistant".to_string(),
-                        content: or.final_reply.clone(),
+                        content: r.result.final_reply.clone(),
                     });
-                    Ok(tool_text_result(&format_orchestration_json(&or), false))
+                    let out = format_planned_board_orchestration_json(
+                        &r,
+                        plan_mode,
+                        &resolved.planner,
+                        resolved.planning_task_id,
+                        resolved.fallback_reason.as_deref(),
+                    );
+                    Ok(tool_text_result(&out, false))
                 }
                 Err(e) => Ok(tool_text_result(&e, true)),
             }
@@ -809,6 +951,35 @@ mod tests {
                 .and_then(JsonVal::as_arr)
                 .unwrap();
             assert_eq!(tools.len(), expected);
+            let orch = tools
+                .iter()
+                .find(|t| {
+                    t.as_obj()
+                        .and_then(|o| o.get("name"))
+                        .and_then(JsonVal::as_str)
+                        == Some("minibrain_orchestrate")
+                })
+                .and_then(JsonVal::as_obj)
+                .unwrap();
+            let props = orch
+                .get("inputSchema")
+                .and_then(JsonVal::as_obj)
+                .and_then(|s| s.get("properties"))
+                .and_then(JsonVal::as_obj)
+                .unwrap();
+            for key in [
+                "task",
+                "plan_mode",
+                "planner",
+                "plan_strict",
+                "review",
+                "use_board",
+                "workers",
+                "max_attempts",
+                "timeout_ms",
+            ] {
+                assert!(props.contains_key(key), "missing schema key {key}");
+            }
         }
     }
 

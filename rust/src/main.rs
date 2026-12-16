@@ -59,7 +59,7 @@ fn print_usage() {
   minibrain-rs board review [--board <board.json>] --id N --agent <name> (--approve | --reject) [--feedback <str>] [--cost-usd F]
   minibrain-rs board scorecard [--board <board.json>] [--json]
   minibrain-rs board work [--board <board.json>] --agent <name> [--caps ..] [--group G] [--model <path>] [--peers <peers.json>] [--once] [--idle-exit-sec S]
-  minibrain-rs agent-config --model <path> [--port 8787]
+  minibrain-rs agent-config --model <path> [--port 8787] [--board <board.json>]
   minibrain-rs bpe-train --input <path> --vocab-size <N> [--min-freq <M>] [--pretok legacy|gpt2] --out <bpe.json>
   minibrain-rs bpe-encode --tokenizer <bpe.json> (--input <path> | --docs-framed <path>) --out <tokens.bin> [--add-bos] [--add-eos]
 
@@ -1882,6 +1882,7 @@ fn cmd_board(args: &[String]) -> Result<(), String> {
 
 fn cmd_agent_config(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
+    let mut board_path: Option<PathBuf> = None;
     let mut port: u16 = 8787;
 
     let mut i = 0;
@@ -1890,6 +1891,7 @@ fn cmd_agent_config(args: &[String]) -> Result<(), String> {
             "--model" | "-m" => {
                 model_path = Some(PathBuf::from(next_arg(args, &mut i, "--model")?))
             }
+            "--board" => board_path = Some(PathBuf::from(next_arg(args, &mut i, "--board")?)),
             "--port" => {
                 let v = next_arg(args, &mut i, "--port")?;
                 port = v
@@ -1911,9 +1913,26 @@ fn cmd_agent_config(args: &[String]) -> Result<(), String> {
     let exe_str = json_escape(&exe.to_string_lossy());
     let model_str = json_escape(&model_abs.to_string_lossy());
     let base_url = format!("http://127.0.0.1:{port}");
+    let (mcp_board_arg, start_board_arg) = match board_path {
+        Some(bp) => {
+            let bp_abs = fs::canonicalize(&bp).unwrap_or_else(|_| {
+                if bp.is_absolute() {
+                    bp
+                } else {
+                    std::env::current_dir().map(|d| d.join(&bp)).unwrap_or(bp)
+                }
+            });
+            let board_str = json_escape(&bp_abs.to_string_lossy());
+            (
+                format!(", \"--board\", \"{board_str}\""),
+                format!(" --board {board_str}"),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
 
     println!(
-        "{{\n  \"mcpServers\": {{\n    \"minibrain\": {{\n      \"command\": \"{exe_str}\",\n      \"args\": [\"mcp\", \"--model\", \"{model_str}\"]\n    }}\n  }},\n  \"openai_compatible\": {{\n    \"start_command\": \"{exe_str} serve --model {model_str} --port {port}\",\n    \"base_url\": \"{base_url}/v1\",\n    \"api_key\": \"minibrain-local\",\n    \"model\": \"minibrain\"\n  }},\n  \"a2a_agent_card\": \"{base_url}/.well-known/agent.json\"\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"minibrain\": {{\n      \"command\": \"{exe_str}\",\n      \"args\": [\"mcp\", \"--model\", \"{model_str}\"{mcp_board_arg}]\n    }}\n  }},\n  \"openai_compatible\": {{\n    \"start_command\": \"{exe_str} serve --model {model_str}{start_board_arg} --port {port}\",\n    \"base_url\": \"{base_url}/v1\",\n    \"api_key\": \"minibrain-local\",\n    \"model\": \"minibrain\"\n  }},\n  \"a2a_agent_card\": \"{base_url}/.well-known/agent.json\"\n}}"
     );
     Ok(())
 }
