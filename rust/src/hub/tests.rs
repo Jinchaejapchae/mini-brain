@@ -503,10 +503,20 @@ fn planning_and_review_routing_template_and_fallbacks() {
             .map(|p| p.capabilities.clone())
             .unwrap_or_default()
     };
+    let nq_prio = |name: &str| -> i32 {
+        non_qwen_hub
+            .peers
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.priority)
+            .unwrap()
+    };
     assert!(!nq_caps("ollama").iter().any(|c| c == "planning"));
     assert!(!nq_caps("ollama").iter().any(|c| c == "review"));
     assert!(nq_caps("ollama-reason").iter().any(|c| c == "planning"));
     assert!(nq_caps("ollama-reason").iter().any(|c| c == "review"));
+    assert_eq!(nq_prio("ollama"), 60);
+    assert_eq!(nq_prio("ollama-reason"), 65);
 
     let legacy = PeerHub::from_json(
         r#"{"peers":[
@@ -545,16 +555,30 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
     assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
 
-    // Local-only qwen3 + reasoner template routes planning and review to ollama while keeping
-    // deep-reasoning on ollama-reason and code priority unchanged; disabling ollama falls back.
+    // Local-only qwen3 + reasoner template puts ollama (68) ahead of ollama-reason (65) for
+    // planning, review, general, and code while keeping deep-reasoning on ollama-reason;
+    // disabling ollama falls back to ollama-reason.
     let mut local_only = tpl_hub.clone();
     for p in &mut local_only.peers {
         p.enabled = p.name == "ollama" || p.name == "ollama-reason";
     }
     assert_eq!(names(&local_only, "review"), vec!["ollama"]);
     assert_eq!(names(&local_only, "planning"), vec!["ollama"]);
+    assert_eq!(
+        names(&local_only, "general"),
+        vec!["ollama", "ollama-reason"]
+    );
+    assert_eq!(names(&local_only, "code"), vec!["ollama", "ollama-reason"]);
     assert_eq!(names(&local_only, "deep-reasoning"), vec!["ollama-reason"]);
-    assert_eq!(names(&local_only, "code"), vec!["ollama-reason", "ollama"]);
+    assert_eq!(
+        local_only
+            .peers
+            .iter()
+            .find(|p| p.name == "ollama")
+            .unwrap()
+            .priority,
+        68
+    );
     if let Some(o) = local_only.peers.iter_mut().find(|p| p.name == "ollama") {
         o.enabled = false;
     }
