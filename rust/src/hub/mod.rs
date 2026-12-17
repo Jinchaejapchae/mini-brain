@@ -235,9 +235,10 @@ fn command_on_path(cmd: &str) -> bool {
     false
 }
 
-/// Ordered fallback capabilities consulted when no enabled peer directly advertises `cap`
-/// (nor `"all"` / empty capabilities). `general`-only peers are excluded so tiny local models
-/// are not asked to emit plan JSON or perform code reviews.
+/// Ordered fallback capabilities appended after direct `cap` matches (for runtime failover,
+/// or as primary candidates when no enabled peer directly advertises `cap`, `"all"`, or empty
+/// capabilities). `general`-only peers are excluded so tiny local models are not asked to
+/// emit plan JSON or perform code reviews.
 pub fn capability_fallbacks(cap: &str) -> &'static [&'static str] {
     match cap.trim().to_ascii_lowercase().as_str() {
         "planning" | "review" => &["deep-reasoning", "code"],
@@ -482,10 +483,11 @@ impl PeerHub {
     }
 
     /// Order candidate peers for a handoff packet: explicit peer first, then capability-matched
-    /// enabled peers sorted by descending priority. When no enabled peer directly advertises
-    /// `planning` or `review` (nor `"all"` / empty capabilities), falls back to
-    /// [`capability_fallbacks`] (`deep-reasoning` -> `code`) so existing configs keep routing
-    /// to specialist peers instead of falling straight back to the tiny local model.
+    /// enabled peers sorted by descending priority, followed by [`capability_fallbacks`] tiers
+    /// (`deep-reasoning` -> `code` for `planning`/`review`, each tier sorted by priority).
+    /// Keeping fallback peers behind direct matches lets direct specialists run first while still
+    /// failing over to fallback specialists at runtime instead of dropping straight to the tiny
+    /// local model.
     pub fn select_candidates(&self, packet: &HandoffPacket) -> (String, Vec<&PeerConfig>) {
         let cap = packet
             .target_capability
@@ -507,7 +509,6 @@ impl PeerHub {
         let is_direct = |p: &PeerConfig| {
             p.capabilities.is_empty() || p.capabilities.iter().any(|c| c == &cap || c == "all")
         };
-        let any_direct = self.peers.iter().any(|p| p.enabled && is_direct(p));
 
         let mut matched: Vec<&PeerConfig> = self
             .peers
@@ -521,24 +522,22 @@ impl PeerHub {
         });
         out.extend(matched);
 
-        if !any_direct {
-            for &fb in capability_fallbacks(&cap) {
-                let mut fb_matched: Vec<&PeerConfig> = self
-                    .peers
-                    .iter()
-                    .filter(|p| {
-                        p.enabled
-                            && !out.iter().any(|x| x.name == p.name)
-                            && p.capabilities.iter().any(|c| c == fb)
-                    })
-                    .collect();
-                fb_matched.sort_by(|a, b| {
-                    b.priority
-                        .cmp(&a.priority)
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-                out.extend(fb_matched);
-            }
+        for &fb in capability_fallbacks(&cap) {
+            let mut fb_matched: Vec<&PeerConfig> = self
+                .peers
+                .iter()
+                .filter(|p| {
+                    p.enabled
+                        && !out.iter().any(|x| x.name == p.name)
+                        && p.capabilities.iter().any(|c| c == fb)
+                })
+                .collect();
+            fb_matched.sort_by(|a, b| {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            out.extend(fb_matched);
         }
         (cap, out)
     }

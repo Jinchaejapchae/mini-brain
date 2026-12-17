@@ -544,26 +544,38 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&legacy, "review"), vec!["reasoner", "coder"]);
     assert!(names(&legacy, "research").is_empty());
 
+    // Direct specialist comes first even with lower priority; fallback tiers append behind it
+    // for runtime failover while general-only peers remain excluded.
     let dedicated = PeerHub::from_json(
         r#"{"peers":[
+            {"name":"gen","kind":"cli","command":"echo","capabilities":["general"],"priority":99,"enabled":true},
             {"name":"coder","kind":"cli","command":"echo","capabilities":["code"],"priority":90,"enabled":true},
             {"name":"reasoner","kind":"cli","command":"echo","capabilities":["deep-reasoning"],"priority":80,"enabled":true},
             {"name":"planner","kind":"cli","command":"echo","capabilities":["planning"],"priority":10,"enabled":true}
         ]}"#,
     )
     .unwrap();
-    assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
+    assert_eq!(
+        names(&dedicated, "planning"),
+        vec!["planner", "reasoner", "coder"]
+    );
     assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
 
     // Local-only qwen3 + reasoner template puts ollama (68) ahead of ollama-reason (65) for
-    // planning, review, general, and code while keeping deep-reasoning on ollama-reason;
-    // disabling ollama falls back to ollama-reason.
+    // planning, review, general, and code (keeping ollama-reason appended for runtime failover)
+    // while keeping deep-reasoning on ollama-reason; disabling ollama routes straight to it.
     let mut local_only = tpl_hub.clone();
     for p in &mut local_only.peers {
         p.enabled = p.name == "ollama" || p.name == "ollama-reason";
     }
-    assert_eq!(names(&local_only, "review"), vec!["ollama"]);
-    assert_eq!(names(&local_only, "planning"), vec!["ollama"]);
+    assert_eq!(
+        names(&local_only, "review"),
+        vec!["ollama", "ollama-reason"]
+    );
+    assert_eq!(
+        names(&local_only, "planning"),
+        vec!["ollama", "ollama-reason"]
+    );
     assert_eq!(
         names(&local_only, "general"),
         vec!["ollama", "ollama-reason"]
@@ -585,8 +597,56 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&local_only, "review"), vec!["ollama-reason"]);
     assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
 
+    // With my-mlx (priority 72, code) also enabled, fallback tier order puts direct ollama first,
+    // then deep-reasoning ollama-reason, then code-tier my-mlx.
+    let with_mlx_tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
+        true,
+        Some("runs/MiniBrain-Qwen3.5-4B-MLX"),
+    );
+    let mut with_mlx = PeerHub::from_json(&with_mlx_tpl).unwrap();
+    for p in &mut with_mlx.peers {
+        p.enabled = matches!(p.name.as_str(), "ollama" | "ollama-reason" | "my-mlx");
+    }
+    assert_eq!(
+        names(&with_mlx, "review"),
+        vec!["ollama", "ollama-reason", "my-mlx"]
+    );
+    assert_eq!(
+        names(&with_mlx, "planning"),
+        vec!["ollama", "ollama-reason", "my-mlx"]
+    );
+
     let pn = format_handoff_notice("claude", "planning", None);
     assert!(pn.contains("@claude") && pn.contains("계획"));
     let rn = format_handoff_notice("codex", "review", None);
     assert!(rn.contains("@codex") && rn.contains("검토"));
+}
+
+#[cfg(unix)]
+#[test]
+fn review_fails_over_from_broken_direct_peer_to_fallback_specialist() {
+    let hub = PeerHub::from_json(
+        r#"{"peers":[
+            {"name":"broken-reviewer","kind":"cli","command":"__nonexistent_minibrain_rev__","capabilities":["review"],"priority":90,"enabled":true},
+            {"name":"reasoner","kind":"cli","command":"printf","args":["%s","APPROVE"],"prompt_mode":"stdin","capabilities":["deep-reasoning"],"priority":65,"enabled":true}
+        ]}"#,
+    )
+    .unwrap();
+    let pkt = HandoffPacket {
+        task: "check".to_string(),
+        context_summary: String::new(),
+        requested_peer: None,
+        target_capability: Some("review".to_string()),
+        source_agent: "test".to_string(),
+    };
+    let res = hub
+        .dispatch_with_fallback(&pkt, |_| Err("local fallback should not run".to_string()))
+        .unwrap();
+    assert_eq!(res.handled_by, "reasoner");
+    assert_eq!(res.reply, "APPROVE");
+    assert!(res.fallback_used);
+    assert_eq!(res.attempts.len(), 2);
+    assert!(!res.attempts[0].ok);
+    assert!(res.attempts[1].ok);
 }

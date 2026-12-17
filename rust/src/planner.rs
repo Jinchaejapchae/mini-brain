@@ -387,41 +387,104 @@ where
             ));
         }
         if let Some(bt) = board.claim_in_group(&me, group, bcfg.lease_ms)? {
-            let requested_peer = if preferred_planner.is_some() {
+            let mut requested_peer = if preferred_planner.is_some() {
                 preferred_planner.map(str::to_string)
             } else {
                 select_scorecard_peer(hub, board, "planning")?
             };
-            let packet = HandoffPacket {
-                task: bt.prompt.clone(),
-                context_summary: context_summary.to_string(),
-                requested_peer,
-                target_capability: Some("planning".to_string()),
-                source_agent: bcfg.base.source_agent.clone(),
-            };
-            match hub.dispatch_with_fallback(&packet, |_| local_planner()) {
-                Ok(res) => {
-                    let peer_cfg = hub.peers.iter().find(|p| p.name == res.handled_by);
-                    let cost = estimate_agent_cost_usd(peer_cfg, &packet.task, &res.reply);
-                    let opts = CompleteOptions {
-                        executed_by: Some(&res.handled_by),
-                        cost_usd: Some(cost),
-                    };
-                    match parse_plan_json(&res.reply, bcfg.base.max_subtasks) {
-                        Ok(_) => {
-                            handled_by = Some(res.handled_by.clone());
-                            board.complete_with(bt.id, &worker_name, &res.reply, opts)?;
+            let mut attempt_hub = hub.clone();
+            let mut last_invalid: Option<(String, String, f64)> = None;
+            loop {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    let msg = format!(
+                        "planning task #{plan_id} timed out after {} ms",
+                        bcfg.timeout_ms
+                    );
+                    board.fail_with(bt.id, &worker_name, &msg, CompleteOptions::default())?;
+                    return Err(msg);
+                }
+                let packet = HandoffPacket {
+                    task: bt.prompt.clone(),
+                    context_summary: context_summary.to_string(),
+                    requested_peer: requested_peer.clone(),
+                    target_capability: Some("planning".to_string()),
+                    source_agent: bcfg.base.source_agent.clone(),
+                };
+                // Only invoke the tiny local GBNF planner on the initial attempt (when no peer
+                // exists or every peer errored at transport level). Once a peer replies with
+                // invalid plan JSON, retry only remaining capable peers so resolve_plan can fall
+                // back cleanly to rule-based decomposition instead of accepting tiny-model JSON.
+                let dispatch_res = if last_invalid.is_some() {
+                    if attempt_hub.select_candidates(&packet).1.is_empty() {
+                        Err("no remaining planner peers".to_string())
+                    } else {
+                        attempt_hub.dispatch_with_fallback(&packet, |_| {
+                            Err("all remaining planner peers failed".to_string())
+                        })
+                    }
+                } else {
+                    attempt_hub.dispatch_with_fallback(&packet, |_| local_planner())
+                };
+                match dispatch_res {
+                    Ok(res) => {
+                        let peer_cfg = hub.peers.iter().find(|p| p.name == res.handled_by);
+                        let cost = estimate_agent_cost_usd(peer_cfg, &packet.task, &res.reply);
+                        let opts = CompleteOptions {
+                            executed_by: Some(&res.handled_by),
+                            cost_usd: Some(cost),
+                        };
+                        match parse_plan_json(&res.reply, bcfg.base.max_subtasks) {
+                            Ok(_) => {
+                                handled_by = Some(res.handled_by.clone());
+                                board.complete_with(bt.id, &worker_name, &res.reply, opts)?;
+                                break;
+                            }
+                            Err(e) => {
+                                let msg = format!("invalid plan JSON: {e}");
+                                if res.handled_by == "local-minibrain" {
+                                    board.fail_with(bt.id, &worker_name, &msg, opts)?;
+                                    return Err(msg);
+                                }
+                                for p in &mut attempt_hub.peers {
+                                    if p.name.eq_ignore_ascii_case(&res.handled_by)
+                                        || res
+                                            .attempts
+                                            .iter()
+                                            .any(|a| !a.ok && p.name.eq_ignore_ascii_case(&a.peer))
+                                    {
+                                        p.enabled = false;
+                                    }
+                                }
+                                if requested_peer.as_deref().is_some_and(|rp| {
+                                    !attempt_hub
+                                        .peers
+                                        .iter()
+                                        .any(|p| p.enabled && p.name.eq_ignore_ascii_case(rp))
+                                }) {
+                                    requested_peer = None;
+                                }
+                                last_invalid = Some((res.handled_by, msg, cost));
+                                let _ = board.heartbeat(bt.id, &worker_name, bcfg.lease_ms);
+                            }
                         }
-                        Err(e) => {
-                            let msg = format!("invalid plan JSON: {e}");
+                    }
+                    Err(e) => {
+                        if let Some((bad_peer, bad_msg, bad_cost)) = last_invalid {
+                            let opts = CompleteOptions {
+                                executed_by: Some(&bad_peer),
+                                cost_usd: Some(bad_cost),
+                            };
+                            let msg = if e == "no remaining planner peers" {
+                                bad_msg
+                            } else {
+                                format!("{bad_msg} ({e})")
+                            };
                             board.fail_with(bt.id, &worker_name, &msg, opts)?;
                             return Err(msg);
                         }
+                        board.fail_with(bt.id, &worker_name, &e, CompleteOptions::default())?;
+                        return Err(e);
                     }
-                }
-                Err(e) => {
-                    board.fail_with(bt.id, &worker_name, &e, CompleteOptions::default())?;
-                    return Err(e);
                 }
             }
         }
@@ -683,6 +746,58 @@ mod tests {
         assert!(sc
             .get("minibrain-orchestrator-planner", "planning")
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_on_board_fails_over_on_invalid_json_without_calling_local_planner() {
+        let hub = PeerHub::from_json(
+            r#"{"peers":[
+                {"name":"bad-planner","kind":"cli","command":"printf","args":["%s","not valid json"],"prompt_mode":"arg","capabilities":["planning"],"priority":90,"enabled":true},
+                {"name":"reasoner","kind":"cli","command":"printf","args":["%s","[{\"prompt\":\"from-reasoner\",\"capability\":\"code\",\"deps\":[]}]"],"prompt_mode":"arg","capabilities":["deep-reasoning"],"priority":60,"enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let board = TaskBoard::in_memory();
+        let bcfg = BoardOrchestrateConfig::default();
+        let planned = plan_on_board(&hub, &board, "g-fo", "task", "", None, &bcfg, || {
+            Err("local planner should not run after peer reply".to_string())
+        })
+        .unwrap();
+        assert_eq!(planned.planner, "reasoner");
+        assert_eq!(planned.nodes[0].prompt, "from-reasoner");
+        let sc = board.scorecard().unwrap();
+        assert_eq!(sc.get("reasoner", "planning").unwrap().successes, 1);
+
+        // When every candidate returns invalid JSON, fail cleanly without calling local_planner.
+        let all_bad = PeerHub::from_json(
+            r#"{"peers":[
+                {"name":"bad-1","kind":"cli","command":"printf","args":["%s","[{\"prompt\":\"x\",\"capability\":\"testing\",\"deps\":[]}]"],"prompt_mode":"arg","capabilities":["planning"],"priority":90,"enabled":true},
+                {"name":"bad-2","kind":"cli","command":"printf","args":["%s","still broken"],"prompt_mode":"arg","capabilities":["deep-reasoning"],"priority":60,"enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let mut local_called = false;
+        let err = plan_on_board(
+            &all_bad,
+            &board,
+            "g-allbad",
+            "task",
+            "",
+            None,
+            &bcfg,
+            || {
+                local_called = true;
+                Ok(r#"[{"prompt":"tiny","capability":"code","deps":[]}]"#.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(!local_called);
+        assert!(err.contains("invalid plan JSON"), "{err}");
+        let tasks = board.group_tasks("g-allbad").unwrap();
+        assert_eq!(tasks[0].status, TaskStatus::Failed);
+        let sc2 = board.scorecard().unwrap();
+        assert_eq!(sc2.get("bad-2", "planning").unwrap().failures, 1);
     }
 
     #[test]
