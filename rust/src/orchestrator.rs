@@ -507,7 +507,7 @@ pub fn select_scorecard_peer(
         return Ok(None);
     }
     let cap = capability.trim().to_ascii_lowercase();
-    let candidates: Vec<&str> = hub
+    let mut candidates: Vec<&str> = hub
         .peers
         .iter()
         .filter(|p| {
@@ -519,6 +519,18 @@ pub fn select_scorecard_peer(
         })
         .map(|p| p.name.as_str())
         .collect();
+    if candidates.is_empty() {
+        for &fb in crate::hub::capability_fallbacks(&cap) {
+            for p in &hub.peers {
+                if p.enabled
+                    && !candidates.contains(&p.name.as_str())
+                    && p.capabilities.iter().any(|c| c.eq_ignore_ascii_case(fb))
+                {
+                    candidates.push(p.name.as_str());
+                }
+            }
+        }
+    }
     if candidates.is_empty() {
         return Ok(None);
     }

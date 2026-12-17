@@ -225,6 +225,16 @@ fn command_on_path(cmd: &str) -> bool {
     false
 }
 
+/// Ordered fallback capabilities consulted when no enabled peer directly advertises `cap`
+/// (nor `"all"` / empty capabilities). `general`-only peers are excluded so tiny local models
+/// are not asked to emit plan JSON or perform code reviews.
+pub fn capability_fallbacks(cap: &str) -> &'static [&'static str] {
+    match cap.trim().to_ascii_lowercase().as_str() {
+        "planning" | "review" => &["deep-reasoning", "code"],
+        _ => &[],
+    }
+}
+
 impl PeerHub {
     pub fn empty() -> Self {
         Self { peers: Vec::new() }
@@ -420,14 +430,14 @@ impl PeerHub {
             .filter(|m| !m.eq_ignore_ascii_case(&ollama_model))
             .map(|rm| {
                 format!(
-                    ",\n    {{\n      \"name\": \"ollama-reason\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 65,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": {ollama_ok}\n    }}",
+                    ",\n    {{\n      \"name\": \"ollama-reason\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"deep-reasoning\", \"planning\", \"review\", \"code\", \"general\"],\n      \"priority\": 65,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": {ollama_ok}\n    }}",
                     json_escape(&rm)
                 )
             })
             .unwrap_or_default();
 
         format!(
-            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }}{mlx_block},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {ollama_caps},\n      \"priority\": 60,\n      \"max_tokens\": {ollama_max_tok},\n      \"timeout_sec\": {ollama_timeout},\n      \"enabled\": {ollama_ok}\n    }}{reasoner_block}\n  ]\n}}",
+            "{{\n  \"peers\": [\n    {{\n      \"name\": \"claude\",\n      \"kind\": \"cli\",\n      \"command\": \"claude\",\n      \"args\": [\"-p\", \"--output-format\", \"text\"],\n      \"prompt_mode\": \"stdin\",\n      \"capabilities\": [\"code\", \"deep-reasoning\", \"planning\", \"review\", \"writing\"],\n      \"priority\": 90,\n      \"enabled\": {claude_ok}\n    }},\n    {{\n      \"name\": \"antigravity\",\n      \"kind\": \"cli\",\n      \"command\": \"agy\",\n      \"args\": [\"--output-format\", \"text\", \"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"planning\", \"review\", \"code\", \"general\"],\n      \"priority\": 88,\n      \"enabled\": {antigravity_ok}\n    }},\n    {{\n      \"name\": \"codex\",\n      \"kind\": \"cli\",\n      \"command\": \"codex\",\n      \"args\": [\"exec\", \"--skip-git-repo-check\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"code\", \"refactor\", \"review\"],\n      \"priority\": 85,\n      \"enabled\": {codex_ok}\n    }},\n    {{\n      \"name\": \"gemini\",\n      \"kind\": \"cli\",\n      \"command\": \"gemini\",\n      \"args\": [\"-p\"],\n      \"prompt_mode\": \"arg\",\n      \"capabilities\": [\"research\", \"deep-reasoning\", \"planning\", \"review\", \"general\"],\n      \"priority\": 80,\n      \"enabled\": {gemini_ok}\n    }}{mlx_block},\n    {{\n      \"name\": \"ollama\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {ollama_caps},\n      \"priority\": 60,\n      \"max_tokens\": {ollama_max_tok},\n      \"timeout_sec\": {ollama_timeout},\n      \"enabled\": {ollama_ok}\n    }}{reasoner_block}\n  ]\n}}",
             json_escape(&ollama_model)
         )
     }
@@ -453,7 +463,10 @@ impl PeerHub {
     }
 
     /// Order candidate peers for a handoff packet: explicit peer first, then capability-matched
-    /// enabled peers sorted by descending priority.
+    /// enabled peers sorted by descending priority. When no enabled peer directly advertises
+    /// `planning` or `review` (nor `"all"` / empty capabilities), falls back to
+    /// [`capability_fallbacks`] (`deep-reasoning` -> `code`) so existing configs keep routing
+    /// to specialist peers instead of falling straight back to the tiny local model.
     pub fn select_candidates(&self, packet: &HandoffPacket) -> (String, Vec<&PeerConfig>) {
         let cap = packet
             .target_capability
@@ -472,15 +485,15 @@ impl PeerHub {
             }
         }
 
+        let is_direct = |p: &PeerConfig| {
+            p.capabilities.is_empty() || p.capabilities.iter().any(|c| c == &cap || c == "all")
+        };
+        let any_direct = self.peers.iter().any(|p| p.enabled && is_direct(p));
+
         let mut matched: Vec<&PeerConfig> = self
             .peers
             .iter()
-            .filter(|p| {
-                p.enabled
-                    && !out.iter().any(|x| x.name == p.name)
-                    && (p.capabilities.is_empty()
-                        || p.capabilities.iter().any(|c| c == &cap || c == "all"))
-            })
+            .filter(|p| p.enabled && !out.iter().any(|x| x.name == p.name) && is_direct(p))
             .collect();
         matched.sort_by(|a, b| {
             b.priority
@@ -488,6 +501,26 @@ impl PeerHub {
                 .then_with(|| a.name.cmp(&b.name))
         });
         out.extend(matched);
+
+        if !any_direct {
+            for &fb in capability_fallbacks(&cap) {
+                let mut fb_matched: Vec<&PeerConfig> = self
+                    .peers
+                    .iter()
+                    .filter(|p| {
+                        p.enabled
+                            && !out.iter().any(|x| x.name == p.name)
+                            && p.capabilities.iter().any(|c| c == fb)
+                    })
+                    .collect();
+                fb_matched.sort_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                out.extend(fb_matched);
+            }
+        }
         (cap, out)
     }
 
@@ -640,6 +673,12 @@ pub fn format_handoff_notice(
         ),
         "research" => format!(
             "🤝 [MiniBrain] 조사·리서치가 필요한 작업이라 @{peer_name} 에이전트를 당겨서 확인하겠습니다."
+        ),
+        "planning" => format!(
+            "🤝 [MiniBrain] 작업 계획 수립이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 진행하겠습니다."
+        ),
+        "review" => format!(
+            "🤝 [MiniBrain] 결과 검토가 필요한 작업이라 @{peer_name} 에이전트에게 리뷰를 맡기겠습니다."
         ),
         "writing" => format!(
             "🤝 [MiniBrain] 문서·작성 작업이라 @{peer_name} 에이전트를 당겨서 정리하겠습니다."
@@ -1673,5 +1712,77 @@ mod tests {
         assert!(language_instruction_for("你好").contains("Chinese"));
         assert!(language_instruction_for("Hello, how are you?").contains("exact same language"));
         assert!(language_instruction_for("Bonjour").contains("exact same language"));
+    }
+
+    #[test]
+    fn planning_and_review_routing_template_and_fallbacks() {
+        let tpl = PeerHub::discover_template_json_with_local(
+            &["qwen3:8b".to_string(), "deepseek-r1:14b".to_string()],
+            false,
+            None,
+        );
+        let tpl_hub = PeerHub::from_json(&tpl).unwrap();
+        let caps_of = |name: &str| -> Vec<String> {
+            tpl_hub
+                .peers
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.capabilities.clone())
+                .unwrap_or_default()
+        };
+        for name in ["claude", "antigravity", "gemini", "ollama-reason"] {
+            let caps = caps_of(name);
+            assert!(
+                caps.iter().any(|c| c == "planning"),
+                "{name} missing planning: {caps:?}"
+            );
+            assert!(
+                caps.iter().any(|c| c == "review"),
+                "{name} missing review: {caps:?}"
+            );
+        }
+        assert!(caps_of("codex").iter().any(|c| c == "review"));
+
+        let legacy = PeerHub::from_json(
+            r#"{"peers":[
+                {"name":"gen","kind":"cli","command":"echo","capabilities":["general"],"priority":95,"enabled":true},
+                {"name":"coder","kind":"cli","command":"echo","capabilities":["code"],"priority":70,"enabled":true},
+                {"name":"reasoner","kind":"cli","command":"echo","capabilities":["deep-reasoning"],"priority":60,"enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let names = |hub: &PeerHub, cap: &str| -> Vec<String> {
+            let pkt = HandoffPacket {
+                task: "work".to_string(),
+                context_summary: String::new(),
+                requested_peer: None,
+                target_capability: Some(cap.to_string()),
+                source_agent: "test".to_string(),
+            };
+            hub.select_candidates(&pkt)
+                .1
+                .into_iter()
+                .map(|p| p.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&legacy, "planning"), vec!["reasoner", "coder"]);
+        assert_eq!(names(&legacy, "review"), vec!["reasoner", "coder"]);
+        assert!(names(&legacy, "research").is_empty());
+
+        let dedicated = PeerHub::from_json(
+            r#"{"peers":[
+                {"name":"coder","kind":"cli","command":"echo","capabilities":["code"],"priority":90,"enabled":true},
+                {"name":"reasoner","kind":"cli","command":"echo","capabilities":["deep-reasoning"],"priority":80,"enabled":true},
+                {"name":"planner","kind":"cli","command":"echo","capabilities":["planning"],"priority":10,"enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
+        assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
+
+        let pn = format_handoff_notice("claude", "planning", None);
+        assert!(pn.contains("@claude") && pn.contains("계획"));
+        let rn = format_handoff_notice("codex", "review", None);
+        assert!(rn.contains("@codex") && rn.contains("검토"));
     }
 }
