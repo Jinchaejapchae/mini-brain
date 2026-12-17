@@ -1,0 +1,319 @@
+use super::transport::*;
+use super::*;
+use std::io::BufReader;
+use std::time::Duration;
+
+#[test]
+fn infer_capability_and_at_mention() {
+    assert_eq!(infer_capability("Rust 코드 버그 고쳐줘"), "code");
+    assert_eq!(infer_capability("최신 논문 검색해줘"), "research");
+    assert_eq!(infer_capability("아키텍처 설계 분석해줘"), "deep-reasoning");
+    assert_eq!(infer_capability("안녕 반가워"), "general");
+
+    assert_eq!(
+        parse_at_mention("@claude 이 함수 리팩토링해줘"),
+        Some(("claude".to_string(), "이 함수 리팩토링해줘".to_string()))
+    );
+    assert_eq!(parse_at_mention("hello world"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_peer_that_ignores_stdin_still_succeeds() {
+    // The peer prints its answer and exits without reading stdin. With a prompt larger than
+    // a pipe buffer the write always hits a closed pipe; that must not count as a failure.
+    let hub = PeerHub::from_json(
+        r#"{"peers":[{"name":"no-read","kind":"cli","command":"sh","args":["-c","printf '[1]'"],"prompt_mode":"stdin","capabilities":["planning"],"priority":90,"enabled":true}]}"#,
+    )
+    .unwrap();
+    let prompt = "x".repeat(1 << 20);
+    assert_eq!(call_cli_peer(&hub.peers[0], &prompt).unwrap(), "[1]");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_peer_large_output_before_reading_stdin_does_not_deadlock() {
+    // Writes 256 KiB to stdout before consuming stdin: with the prompt written on the calling
+    // thread first, both pipes would fill and the call would hang.
+    let hub = PeerHub::from_json(
+        r#"{"peers":[{"name":"chatty","kind":"cli","command":"sh","args":["-c","head -c 262144 /dev/zero | tr '\\0' a; wc -c >/dev/null"],"prompt_mode":"stdin","capabilities":["general"],"priority":90,"enabled":true}]}"#,
+    )
+    .unwrap();
+    let prompt = "y".repeat(1 << 20);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call_cli_peer(&hub.peers[0], &prompt));
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("call_cli_peer deadlocked on full pipes")
+        .unwrap();
+    assert_eq!(out.len(), 262_144);
+}
+
+#[test]
+fn peer_hub_routing_priority_and_failover_to_local() {
+    let cfg = r#"{
+      "peers": [
+        {"name":"broken-primary","kind":"cli","command":"__nonexistent_minibrain_peer_bin__","capabilities":["code"],"priority":100,"enabled":true},
+        {"name":"disabled-peer","kind":"cli","command":"echo","capabilities":["code"],"priority":200,"enabled":false},
+        {"name":"remote-blocked","kind":"http","url":"http://example.com:8080/v1/chat/completions","capabilities":["code"],"priority":90,"enabled":true}
+      ]
+    }"#;
+    let hub = PeerHub::from_json(cfg).unwrap();
+    let pkt = HandoffPacket {
+        task: "Rust 코드 검토해줘".to_string(),
+        context_summary: "user: 이전 맥락".to_string(),
+        requested_peer: None,
+        target_capability: None,
+        source_agent: "minibrain".to_string(),
+    };
+    let res = hub
+        .dispatch_with_fallback(&pkt, |rendered| {
+            assert!(rendered.contains("이전 맥락"));
+            Ok("local-ok".to_string())
+        })
+        .unwrap();
+    assert_eq!(res.handled_by, "local-minibrain");
+    assert_eq!(res.reply, "local-ok");
+    assert!(res.fallback_used);
+    assert_eq!(res.capability, "code");
+    // broken-primary failed -> remote-blocked refused -> local-minibrain succeeded
+    assert_eq!(res.attempts.len(), 3);
+    assert!(!res.attempts[0].ok);
+    assert!(!res.attempts[1].ok);
+    assert!(res.attempts[2].ok);
+}
+
+#[test]
+fn discover_template_is_valid_peer_hub_json() {
+    let tpl = PeerHub::discover_template_json();
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    assert!(hub.peers.len() >= 5);
+    assert!(hub
+        .peers
+        .iter()
+        .any(|p| p.name == "antigravity" && p.command == "agy"));
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    assert!(ollama.max_tokens >= 1024);
+}
+
+#[test]
+fn ollama_tags_parsing_and_model_selection() {
+    let raw = r#"{"models":[{"name":"qwen2.5:3b"},{"name":"deepseek-r1:8b"},{"name":"qwen3:8b"}]}"#;
+    let tags = parse_ollama_tags_json(raw);
+    assert_eq!(tags, vec!["qwen2.5:3b", "deepseek-r1:8b", "qwen3:8b"]);
+    assert_eq!(select_best_ollama_model(&tags).as_deref(), Some("qwen3:8b"));
+    assert_eq!(
+        select_ollama_reasoner_model(&tags).as_deref(),
+        Some("deepseek-r1:8b")
+    );
+    assert!(is_strong_local_model("qwen3:8b"));
+    assert!(is_strong_local_model("qwen2.5:7b"));
+    assert!(!is_strong_local_model("qwen2.5:3b"));
+
+    let tpl = PeerHub::discover_template_json_with_ollama(&tags, true);
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    assert_eq!(hub.peers.len(), 6);
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    assert_eq!(ollama.model, "qwen3:8b");
+    assert_eq!(ollama.max_tokens, 2048);
+    assert!(ollama.capabilities.iter().any(|c| c == "code"));
+    let reasoner = hub
+        .peers
+        .iter()
+        .find(|p| p.name == "ollama-reason")
+        .unwrap();
+    assert_eq!(reasoner.model, "deepseek-r1:8b");
+    assert_eq!(reasoner.max_tokens, 4096);
+    assert!(reasoner.capabilities.iter().any(|c| c == "deep-reasoning"));
+}
+
+#[test]
+fn extract_http_reply_combines_reasoning_and_content() {
+    let j = parse_json(
+        r#"{"choices":[{"message":{"reasoning":"step 1 -> 2","content":"최종 답은 42입니다."}}]}"#,
+    )
+    .unwrap();
+    let reply = extract_http_reply(&j).unwrap();
+    assert!(reply.contains("<think>\nstep 1 -> 2\n</think>"));
+    assert!(reply.contains("최종 답은 42입니다."));
+
+    let inline =
+        parse_json(r#"{"choices":[{"message":{"content":"<think>내부 추론</think>\n결과"}}]}"#)
+            .unwrap();
+    assert_eq!(
+        extract_http_reply(&inline).unwrap(),
+        "<think>내부 추론</think>\n결과"
+    );
+}
+
+#[test]
+fn parse_openai_models_and_discover_my_mlx_peer() {
+    let raw = r#"{"object":"list","data":[{"id":"runs/MiniBrain-Qwen3.5-4B-MLX"}]}"#;
+    let ids = parse_openai_models_json(raw);
+    assert_eq!(ids, vec!["runs/MiniBrain-Qwen3.5-4B-MLX"]);
+
+    let tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string()],
+        true,
+        ids.first().map(String::as_str),
+    );
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    let mlx = hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    assert_eq!(mlx.model, "runs/MiniBrain-Qwen3.5-4B-MLX");
+    assert_eq!(mlx.url, "http://127.0.0.1:11435/v1/chat/completions");
+    assert!(mlx.enabled);
+    assert!(mlx.priority > ollama.priority);
+    assert!(mlx.capabilities.iter().any(|c| c == "personal"));
+}
+
+#[test]
+fn fast_nothink_body_and_peer_default_think() {
+    let tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
+        true,
+        Some("runs/MiniBrain-Qwen3.5-4B-MLX"),
+    );
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    let mlx = hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+    let reasoner = hub
+        .peers
+        .iter()
+        .find(|p| p.name == "ollama-reason")
+        .unwrap();
+
+    assert!(!peer_default_think(ollama));
+    assert!(!peer_default_think(mlx));
+    assert!(peer_default_think(reasoner));
+
+    let fast_body = build_http_chat_body(ollama, "안녕", true, false);
+    assert!(fast_body.contains("\"stream\":true"));
+    assert!(fast_body.contains("\"reasoning_effort\":\"none\""));
+    assert!(fast_body.contains("\"enable_thinking\":false"));
+    assert!(fast_body.contains("/no_think"));
+
+    let think_body = build_http_chat_body(ollama, "리만 가설", true, true);
+    assert!(!think_body.contains("reasoning_effort"));
+    assert!(!think_body.contains("/no_think"));
+}
+
+#[test]
+fn chunked_sse_streaming_with_reasoning_and_content() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"생각1 \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"생각2\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"최종 \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"답변\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    // Split SSE payload across arbitrary small HTTP chunks (mid-JSON boundaries).
+    let bytes = sse.as_bytes();
+    let mut chunked = Vec::new();
+    for part in bytes.chunks(17) {
+        chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        chunked.extend_from_slice(part);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+
+    let reader = BufReader::new(ChunkedReader::new(std::io::Cursor::new(chunked)));
+    let mut streamed = String::new();
+    let full = read_sse_stream(reader, |d| streamed.push_str(d)).unwrap();
+    assert_eq!(full, "<think>\n생각1 생각2\n</think>\n\n최종 답변");
+    assert_eq!(streamed, full);
+}
+
+#[test]
+fn handoff_notice_covers_delegation_and_failover() {
+    let n1 = format_handoff_notice("claude", "deep-reasoning", None);
+    assert!(n1.contains("@claude") && n1.contains("당겨서"));
+    let n2 = format_handoff_notice("ollama", "general", None);
+    assert!(n2.contains("@ollama") && n2.contains("빠른 응답"));
+    let n3 = format_handoff_notice("ollama-reason", "deep-reasoning", Some("claude"));
+    assert!(n3.contains("@claude") && n3.contains("@ollama-reason") && n3.contains("자동 전환"));
+}
+
+#[test]
+fn language_instruction_matches_prompt_language() {
+    assert!(language_instruction_for("하이").contains("Korean"));
+    assert!(language_instruction_for("ㅋㅋㅋ").contains("Korean"));
+    assert!(language_instruction_for("こんにちは").contains("Japanese"));
+    assert!(language_instruction_for("你好").contains("Chinese"));
+    assert!(language_instruction_for("Hello, how are you?").contains("exact same language"));
+    assert!(language_instruction_for("Bonjour").contains("exact same language"));
+}
+
+#[test]
+fn planning_and_review_routing_template_and_fallbacks() {
+    let tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string(), "deepseek-r1:14b".to_string()],
+        false,
+        None,
+    );
+    let tpl_hub = PeerHub::from_json(&tpl).unwrap();
+    let caps_of = |name: &str| -> Vec<String> {
+        tpl_hub
+            .peers
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.capabilities.clone())
+            .unwrap_or_default()
+    };
+    for name in ["claude", "antigravity", "gemini", "ollama-reason"] {
+        let caps = caps_of(name);
+        assert!(
+            caps.iter().any(|c| c == "planning"),
+            "{name} missing planning: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c == "review"),
+            "{name} missing review: {caps:?}"
+        );
+    }
+    assert!(caps_of("codex").iter().any(|c| c == "review"));
+
+    let legacy = PeerHub::from_json(
+        r#"{"peers":[
+            {"name":"gen","kind":"cli","command":"echo","capabilities":["general"],"priority":95,"enabled":true},
+            {"name":"coder","kind":"cli","command":"echo","capabilities":["code"],"priority":70,"enabled":true},
+            {"name":"reasoner","kind":"cli","command":"echo","capabilities":["deep-reasoning"],"priority":60,"enabled":true}
+        ]}"#,
+    )
+    .unwrap();
+    let names = |hub: &PeerHub, cap: &str| -> Vec<String> {
+        let pkt = HandoffPacket {
+            task: "work".to_string(),
+            context_summary: String::new(),
+            requested_peer: None,
+            target_capability: Some(cap.to_string()),
+            source_agent: "test".to_string(),
+        };
+        hub.select_candidates(&pkt)
+            .1
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&legacy, "planning"), vec!["reasoner", "coder"]);
+    assert_eq!(names(&legacy, "review"), vec!["reasoner", "coder"]);
+    assert!(names(&legacy, "research").is_empty());
+
+    let dedicated = PeerHub::from_json(
+        r#"{"peers":[
+            {"name":"coder","kind":"cli","command":"echo","capabilities":["code"],"priority":90,"enabled":true},
+            {"name":"reasoner","kind":"cli","command":"echo","capabilities":["deep-reasoning"],"priority":80,"enabled":true},
+            {"name":"planner","kind":"cli","command":"echo","capabilities":["planning"],"priority":10,"enabled":true}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
+    assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
+
+    let pn = format_handoff_notice("claude", "planning", None);
+    assert!(pn.contains("@claude") && pn.contains("계획"));
+    let rn = format_handoff_notice("codex", "review", None);
+    assert!(rn.contains("@codex") && rn.contains("검토"));
+}
