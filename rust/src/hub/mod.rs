@@ -417,9 +417,9 @@ impl PeerHub {
         let ollama_model =
             select_best_ollama_model(installed).unwrap_or_else(|| "qwen3:8b".to_string());
         let strong = is_strong_local_model(&ollama_model);
-        let qwen3_review = is_qwen3_model(&ollama_model);
-        let ollama_caps = if qwen3_review {
-            "[\"general\", \"fast-local\", \"writing\", \"code\", \"review\"]"
+        let qwen3_board = is_qwen3_model(&ollama_model);
+        let ollama_caps = if qwen3_board {
+            "[\"general\", \"fast-local\", \"writing\", \"code\", \"planning\", \"review\"]"
         } else if strong {
             "[\"general\", \"fast-local\", \"writing\", \"code\"]"
         } else {
@@ -439,8 +439,8 @@ impl PeerHub {
             })
             .unwrap_or_default();
 
-        let reasoner_caps = if qwen3_review {
-            "[\"deep-reasoning\", \"planning\", \"code\", \"general\"]"
+        let reasoner_caps = if qwen3_board {
+            "[\"deep-reasoning\", \"code\", \"general\"]"
         } else {
             "[\"deep-reasoning\", \"planning\", \"review\", \"code\", \"general\"]"
         };

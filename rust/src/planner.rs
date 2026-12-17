@@ -12,15 +12,20 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::board::{validate_plan, AgentSpec, NewTask, PlanNode, TaskBoard, TaskStatus};
+use crate::board::{
+    validate_plan, AgentSpec, CompleteOptions, NewTask, PlanNode, TaskBoard, TaskStatus,
+};
 use crate::chat::{
     encode_messages_fit, generate_reply_with_grammar, ChatMessage, GenerateConfig, InferenceSession,
 };
+use crate::cost::estimate_agent_cost_usd;
 use crate::distill::strip_think_blocks;
 use crate::grammar::Grammar;
 use crate::hub::{infer_capability, HandoffPacket, PeerHub};
 use crate::model::LlamaModel;
-use crate::orchestrator::{decompose_task, subtasks_to_plan, BoardOrchestrateConfig};
+use crate::orchestrator::{
+    decompose_task, select_scorecard_peer, subtasks_to_plan, BoardOrchestrateConfig,
+};
 use crate::server::{parse_json, JsonVal};
 use crate::tokenizer::Tokenizer;
 
@@ -184,6 +189,17 @@ pub fn extract_json_array(raw: &str) -> Option<String> {
     None
 }
 
+/// Subtask capabilities accepted by both [`PLAN_GBNF`] and [`parse_plan_json`].
+const ALLOWED_PLAN_CAPABILITIES: &[&str] = &[
+    "code",
+    "research",
+    "deep-reasoning",
+    "general",
+    "writing",
+    "refactor",
+    "planning",
+];
+
 /// Parse a JSON array into validated [`PlanNode`]s (bounds, self-dep, and cycle checked).
 pub fn parse_plan_json(raw: &str, max_subtasks: usize) -> Result<Vec<PlanNode>, String> {
     let limit = max_subtasks.clamp(1, 8);
@@ -224,13 +240,29 @@ pub fn parse_plan_json(raw: &str, max_subtasks: usize) -> Result<Vec<PlanNode>, 
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| short_title(&prompt, 48));
-        let capability = obj
-            .get("capability")
-            .and_then(JsonVal::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| infer_capability(&prompt).to_string());
+        let capability = match obj.get("capability") {
+            None | Some(JsonVal::Null) => infer_capability(&prompt).to_string(),
+            Some(JsonVal::Str(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    infer_capability(&prompt).to_string()
+                } else {
+                    let lower = trimmed.to_ascii_lowercase();
+                    if !ALLOWED_PLAN_CAPABILITIES.contains(&lower.as_str()) {
+                        return Err(format!(
+                            "plan task {idx} has unsupported capability {lower:?} (expected one of: {})",
+                            ALLOWED_PLAN_CAPABILITIES.join(", ")
+                        ));
+                    }
+                    lower
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "plan task {idx} 'capability' must be a string or null"
+                ));
+            }
+        };
         let preferred_agent = match obj.get("preferred_agent") {
             None | Some(JsonVal::Null) => None,
             Some(JsonVal::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -355,27 +387,40 @@ where
             ));
         }
         if let Some(bt) = board.claim_in_group(&me, group, bcfg.lease_ms)? {
+            let requested_peer = if preferred_planner.is_some() {
+                preferred_planner.map(str::to_string)
+            } else {
+                select_scorecard_peer(hub, board, "planning")?
+            };
             let packet = HandoffPacket {
                 task: bt.prompt.clone(),
                 context_summary: context_summary.to_string(),
-                requested_peer: preferred_planner.map(str::to_string),
+                requested_peer,
                 target_capability: Some("planning".to_string()),
                 source_agent: bcfg.base.source_agent.clone(),
             };
             match hub.dispatch_with_fallback(&packet, |_| local_planner()) {
-                Ok(res) => match parse_plan_json(&res.reply, bcfg.base.max_subtasks) {
-                    Ok(_) => {
-                        handled_by = Some(res.handled_by);
-                        board.complete(bt.id, &worker_name, &res.reply)?;
+                Ok(res) => {
+                    let peer_cfg = hub.peers.iter().find(|p| p.name == res.handled_by);
+                    let cost = estimate_agent_cost_usd(peer_cfg, &packet.task, &res.reply);
+                    let opts = CompleteOptions {
+                        executed_by: Some(&res.handled_by),
+                        cost_usd: Some(cost),
+                    };
+                    match parse_plan_json(&res.reply, bcfg.base.max_subtasks) {
+                        Ok(_) => {
+                            handled_by = Some(res.handled_by.clone());
+                            board.complete_with(bt.id, &worker_name, &res.reply, opts)?;
+                        }
+                        Err(e) => {
+                            let msg = format!("invalid plan JSON: {e}");
+                            board.fail_with(bt.id, &worker_name, &msg, opts)?;
+                            return Err(msg);
+                        }
                     }
-                    Err(e) => {
-                        let msg = format!("invalid plan JSON: {e}");
-                        board.fail(bt.id, &worker_name, &msg)?;
-                        return Err(msg);
-                    }
-                },
+                }
                 Err(e) => {
-                    board.fail(bt.id, &worker_name, &e)?;
+                    board.fail_with(bt.id, &worker_name, &e, CompleteOptions::default())?;
                     return Err(e);
                 }
             }
@@ -518,6 +563,14 @@ mod tests {
         );
         assert!(parse_plan_json(r#"[{"prompt":"a","deps":[-1]}]"#, 4).is_err());
         assert!(parse_plan_json("no array here", 4).is_err());
+        // Reject unsupported or non-string capability; accept PLAN_GBNF-allowed "planning".
+        assert!(
+            parse_plan_json(r#"[{"prompt":"a","capability":"testing","deps":[]}]"#, 4).is_err()
+        );
+        assert!(parse_plan_json(r#"[{"prompt":"a","capability":123,"deps":[]}]"#, 4).is_err());
+        let nested =
+            parse_plan_json(r#"[{"prompt":"a","capability":"planning","deps":[]}]"#, 4).unwrap();
+        assert_eq!(nested[0].capability, "planning");
     }
 
     #[test]
@@ -567,6 +620,9 @@ mod tests {
         assert!(run.failed.is_empty());
         assert_eq!(run.result.outcomes.len(), 2);
         assert_eq!(run.result.outcomes[1].reply, "C-OUT");
+        let sc = board.scorecard().unwrap();
+        assert_eq!(sc.get("local-minibrain", "planning").unwrap().successes, 1);
+        assert!(sc.get("minibrain-planner", "planning").is_none());
     }
 
     #[test]
@@ -582,6 +638,51 @@ mod tests {
         let tasks = board.group_tasks("g-bad").unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, TaskStatus::Failed);
+        let sc = board.scorecard().unwrap();
+        assert_eq!(sc.get("local-minibrain", "planning").unwrap().failures, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_on_board_prefers_scorecard_winner_and_records_executed_by() {
+        let hub = PeerHub::from_json(
+            r#"{"peers":[
+                {"name":"planner-a","kind":"cli","command":"printf","args":["%s","[{\"prompt\":\"from-a\",\"capability\":\"code\",\"deps\":[]}]"],"prompt_mode":"arg","capabilities":["planning"],"priority":90,"enabled":true},
+                {"name":"planner-b","kind":"cli","command":"printf","args":["%s","[{\"prompt\":\"from-b\",\"capability\":\"code\",\"deps\":[]}]"],"prompt_mode":"arg","capabilities":["planning"],"priority":10,"enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let board = TaskBoard::in_memory();
+        let seed_id = board
+            .add_task(NewTask::new("seed", "seed", "planning"))
+            .unwrap();
+        let _ = board
+            .claim(&AgentSpec::new("w", &["planning"]), 60_000)
+            .unwrap();
+        board
+            .complete_with(
+                seed_id,
+                "w",
+                "ok",
+                CompleteOptions {
+                    executed_by: Some("planner-b"),
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+
+        let bcfg = BoardOrchestrateConfig::default();
+        let planned = plan_on_board(&hub, &board, "g-sc", "task", "", None, &bcfg, || {
+            Err("unexpected fallback".to_string())
+        })
+        .unwrap();
+        assert_eq!(planned.planner, "planner-b");
+        assert_eq!(planned.nodes[0].prompt, "from-b");
+        let sc = board.scorecard().unwrap();
+        assert_eq!(sc.get("planner-b", "planning").unwrap().successes, 2);
+        assert!(sc
+            .get("minibrain-orchestrator-planner", "planning")
+            .is_none());
     }
 
     #[test]

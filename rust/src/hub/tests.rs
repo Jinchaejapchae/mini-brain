@@ -334,6 +334,82 @@ fn review_http_chat_body_uses_tuned_temperature_cap_and_system_prompt() {
 }
 
 #[test]
+fn planning_http_chat_body_uses_tuned_options_and_keeps_qwen3_nothink() {
+    let tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
+        true,
+        None,
+    );
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    let reasoner = hub
+        .peers
+        .iter()
+        .find(|p| p.name == "ollama-reason")
+        .unwrap();
+
+    // qwen3 stays no-think on planning (unlike review) and uses temp=0.2 + JSON planner prompt.
+    assert!(!peer_default_think_for_capability(ollama, "planning"));
+    assert!(!peer_default_think_for_capability(ollama, "PLANNING"));
+    let fast_opts = HttpChatOptions::for_capability("planning", false);
+    let fast_body =
+        build_http_chat_body_with_options(ollama, "작업을 나눠줘", false, false, fast_opts);
+    let parsed_f = parse_json(&fast_body).unwrap();
+    let obj_f = parsed_f.as_obj().unwrap();
+    assert_eq!(
+        obj_f.get("temperature").and_then(JsonVal::as_f64),
+        Some(0.2)
+    );
+    assert_eq!(
+        obj_f.get("max_tokens").and_then(JsonVal::as_f64),
+        Some(2048.0)
+    );
+    assert_eq!(
+        obj_f.get("reasoning_effort").and_then(JsonVal::as_str),
+        Some("none")
+    );
+    assert!(obj_f.get("chat_template_kwargs").is_some());
+    let sys_f = obj_f["messages"].as_arr().unwrap()[0].as_obj().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys_f.contains("concise task planner"));
+    assert!(sys_f.contains("ONLY a valid JSON array"));
+    assert!(!sys_f.contains("Reply clearly in Korean"));
+    assert!(sys_f.ends_with("/no_think"));
+
+    // Smaller peer max_tokens is preserved.
+    let mut small = ollama.clone();
+    small.max_tokens = 512;
+    let small_body = build_http_chat_body_with_options(&small, "plan", false, false, fast_opts);
+    assert!(small_body.contains("\"max_tokens\":512"));
+
+    // Thinking peer uses temp=0.6, 2048 cap (from 4096), reasoning_effort=low, no /no_think.
+    let think_opts = HttpChatOptions::for_capability("PLANNING", true);
+    let think_body =
+        build_http_chat_body_with_options(reasoner, "작업을 나눠줘", false, true, think_opts);
+    let parsed_t = parse_json(&think_body).unwrap();
+    let obj_t = parsed_t.as_obj().unwrap();
+    assert_eq!(
+        obj_t.get("temperature").and_then(JsonVal::as_f64),
+        Some(0.6)
+    );
+    assert_eq!(
+        obj_t.get("max_tokens").and_then(JsonVal::as_f64),
+        Some(2048.0)
+    );
+    assert_eq!(
+        obj_t.get("reasoning_effort").and_then(JsonVal::as_str),
+        Some("low")
+    );
+    assert!(obj_t.get("chat_template_kwargs").is_none());
+    let sys_t = obj_t["messages"].as_arr().unwrap()[0].as_obj().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys_t.contains("concise task planner"));
+    assert!(!sys_t.contains("/no_think"));
+}
+
+#[test]
 fn chunked_sse_streaming_with_reasoning_and_content() {
     let sse = concat!(
         "data: {\"choices\":[{\"delta\":{\"reasoning\":\"생각1 \"}}]}\n\n",
@@ -407,11 +483,12 @@ fn planning_and_review_routing_template_and_fallbacks() {
         );
     }
     assert!(caps_of("codex").iter().any(|c| c == "review"));
+    assert!(caps_of("ollama").iter().any(|c| c == "planning"));
     assert!(caps_of("ollama").iter().any(|c| c == "review"));
-    assert!(caps_of("ollama-reason").iter().any(|c| c == "planning"));
+    assert!(!caps_of("ollama-reason").iter().any(|c| c == "planning"));
     assert!(!caps_of("ollama-reason").iter().any(|c| c == "review"));
 
-    // Non-qwen3 ollama keeps review assigned to ollama-reason.
+    // Non-qwen3 ollama keeps planning and review assigned to ollama-reason.
     let non_qwen_tpl = PeerHub::discover_template_json_with_local(
         &["qwen2.5:7b".to_string(), "deepseek-r1:8b".to_string()],
         true,
@@ -426,7 +503,9 @@ fn planning_and_review_routing_template_and_fallbacks() {
             .map(|p| p.capabilities.clone())
             .unwrap_or_default()
     };
+    assert!(!nq_caps("ollama").iter().any(|c| c == "planning"));
     assert!(!nq_caps("ollama").iter().any(|c| c == "review"));
+    assert!(nq_caps("ollama-reason").iter().any(|c| c == "planning"));
     assert!(nq_caps("ollama-reason").iter().any(|c| c == "review"));
 
     let legacy = PeerHub::from_json(
@@ -466,19 +545,21 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
     assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
 
-    // Local-only qwen3 + reasoner template routes review to ollama while keeping
-    // planning on ollama-reason and code priority unchanged; disabling ollama falls back.
+    // Local-only qwen3 + reasoner template routes planning and review to ollama while keeping
+    // deep-reasoning on ollama-reason and code priority unchanged; disabling ollama falls back.
     let mut local_only = tpl_hub.clone();
     for p in &mut local_only.peers {
         p.enabled = p.name == "ollama" || p.name == "ollama-reason";
     }
     assert_eq!(names(&local_only, "review"), vec!["ollama"]);
-    assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
+    assert_eq!(names(&local_only, "planning"), vec!["ollama"]);
+    assert_eq!(names(&local_only, "deep-reasoning"), vec!["ollama-reason"]);
     assert_eq!(names(&local_only, "code"), vec!["ollama-reason", "ollama"]);
     if let Some(o) = local_only.peers.iter_mut().find(|p| p.name == "ollama") {
         o.enabled = false;
     }
     assert_eq!(names(&local_only, "review"), vec!["ollama-reason"]);
+    assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
 
     let pn = format_handoff_notice("claude", "planning", None);
     assert!(pn.contains("@claude") && pn.contains("계획"));

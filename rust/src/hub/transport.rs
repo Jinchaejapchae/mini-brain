@@ -449,8 +449,12 @@ const REVIEW_THINK_TEMPERATURE: f32 = 0.6;
 const REVIEW_FAST_TEMPERATURE: f32 = 0.1;
 const REVIEW_THINK_MAX_TOKENS: usize = 2048;
 const REVIEW_FAST_MAX_TOKENS: usize = 512;
+const PLAN_THINK_TEMPERATURE: f32 = 0.6;
+const PLAN_FAST_TEMPERATURE: f32 = 0.2;
+const PLAN_MAX_TOKENS: usize = 2048;
 
 const REVIEW_SYSTEM_PROMPT_BASE: &str = "You are a strict, concise reviewer. Keep reasoning very brief and follow the exact output format: begin immediately with the uppercase ASCII word APPROVE or REJECT: (no markdown or preamble).";
+const PLAN_SYSTEM_PROMPT: &str = "You are a concise task planner. Output ONLY a valid JSON array matching the requested schema (no prose, no markdown fences). Keep reasoning very brief.";
 
 fn extract_review_source_text(prompt: &str) -> &str {
     if let Some((_, after)) = prompt.split_once("Original prompt:\n") {
@@ -479,12 +483,19 @@ fn review_system_prompt_for(prompt: &str, model: &str) -> String {
     format!("{REVIEW_SYSTEM_PROMPT_BASE} Write any feedback in the original prompt's language.")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SystemPromptMode {
+    Default,
+    Review,
+    Planning,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HttpChatOptions {
     pub temperature: f32,
     pub max_tokens_cap: Option<usize>,
     pub reasoning_effort: Option<&'static str>,
-    pub review_mode: bool,
+    pub prompt_mode: SystemPromptMode,
 }
 
 impl HttpChatOptions {
@@ -493,12 +504,13 @@ impl HttpChatOptions {
             temperature: DEFAULT_HTTP_TEMPERATURE,
             max_tokens_cap: None,
             reasoning_effort: (!think).then_some("none"),
-            review_mode: false,
+            prompt_mode: SystemPromptMode::Default,
         }
     }
 
     pub(super) fn for_capability(capability: &str, think: bool) -> Self {
-        if capability.trim().eq_ignore_ascii_case("review") {
+        let cap = capability.trim();
+        if cap.eq_ignore_ascii_case("review") {
             Self {
                 temperature: if think {
                     REVIEW_THINK_TEMPERATURE
@@ -511,7 +523,18 @@ impl HttpChatOptions {
                     REVIEW_FAST_MAX_TOKENS
                 }),
                 reasoning_effort: Some(if think { "low" } else { "none" }),
-                review_mode: true,
+                prompt_mode: SystemPromptMode::Review,
+            }
+        } else if cap.eq_ignore_ascii_case("planning") {
+            Self {
+                temperature: if think {
+                    PLAN_THINK_TEMPERATURE
+                } else {
+                    PLAN_FAST_TEMPERATURE
+                },
+                max_tokens_cap: Some(PLAN_MAX_TOKENS),
+                reasoning_effort: Some(if think { "low" } else { "none" }),
+                prompt_mode: SystemPromptMode::Planning,
             }
         } else {
             Self::default_for(think)
@@ -546,10 +569,10 @@ pub(super) fn build_http_chat_body_with_options(
         format!("\"model\":\"{}\",", json_escape(&peer.model))
     };
     let lower_model = peer.model.to_ascii_lowercase();
-    let base_sys = if opts.review_mode {
-        review_system_prompt_for(prompt, &peer.model)
-    } else {
-        language_instruction_for(prompt).to_string()
+    let base_sys = match opts.prompt_mode {
+        SystemPromptMode::Review => review_system_prompt_for(prompt, &peer.model),
+        SystemPromptMode::Planning => PLAN_SYSTEM_PROMPT.to_string(),
+        SystemPromptMode::Default => language_instruction_for(prompt).to_string(),
     };
     let sys_content = if !think && lower_model.contains("qwen3") {
         format!("{base_sys} /no_think")
