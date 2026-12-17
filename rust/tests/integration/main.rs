@@ -6,3 +6,4 @@ mod common;
 mod core;
 mod hub_mcp;
 mod server;
+mod server_security;

@@ -19,3 +19,10 @@ but you should still only load checkpoints you trust or trained yourself.
 
 Out of scope: third-party packages (PyTorch, NumPy, Hugging Face libraries), models and datasets downloaded at run time,
 and the separate private add-on package.
+
+Note on the local server (`minibrain-rs serve`, started by the desktop launcher): it binds to `127.0.0.1` and refuses
+requests whose `Host` header is not the server itself (DNS rebinding) and requests from any web page other than its
+own chat page (foreign `Origin`, `Sec-Fetch-Site: cross-site|same-site`). The chat page receives a random token on
+each launch and sends it with every API call; browser requests without it are refused. CLI clients and agent peers
+that send no `Origin`/`Sec-Fetch-*` headers work as before. Starting the server with `--allow-remote` exposes it to
+your network; only do that on a network you trust.
