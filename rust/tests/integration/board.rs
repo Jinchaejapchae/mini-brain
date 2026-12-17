@@ -1,9 +1,12 @@
 use std::fs;
 use std::process::Command;
 
+#[cfg(unix)]
 use minibrain_rs::gguf::GgufFile;
+#[cfg(unix)]
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::quant::GgmlType;
+#[cfg(unix)]
 use minibrain_rs::tokenizer::Tokenizer;
 
 use crate::common::{build_synthetic_llama_gguf, temp_gguf_path};
