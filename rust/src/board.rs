@@ -794,6 +794,59 @@ impl TaskBoard {
         })
     }
 
+    /// Atomically claim one specific task by id (used by targeted review/UI actions).
+    pub fn claim_by_id(&self, id: u64, agent: &str, lease_ms: u64) -> Result<BoardTask, String> {
+        self.claim_by_id_at(id, agent, lease_ms, now_ms())
+    }
+
+    /// Like [`TaskBoard::claim_by_id`], with an explicit clock. Reaps expired leases first.
+    /// Returns a `lease lost` error if another agent currently holds a live lease on `id`.
+    pub fn claim_by_id_at(
+        &self,
+        id: u64,
+        agent: &str,
+        lease_ms: u64,
+        now: u64,
+    ) -> Result<BoardTask, String> {
+        if agent.trim().is_empty() {
+            return Err("agent name must not be empty".to_string());
+        }
+        self.with_state(true, |st| {
+            st.reap_expired(now);
+            let idx = st
+                .index_of(id)
+                .ok_or_else(|| format!("no task #{id} on the board"))?;
+            let status = st.tasks[idx].status;
+            let assignee = st.tasks[idx].assignee.clone();
+            match status {
+                TaskStatus::Pending => {
+                    if !st.deps_done(&st.tasks[idx]) {
+                        return Err(format!("task #{id} has unfinished dependencies"));
+                    }
+                    let t = &mut st.tasks[idx];
+                    t.status = TaskStatus::Running;
+                    t.assignee = Some(agent.to_string());
+                    t.lease_until_ms = now.saturating_add(lease_ms.max(1));
+                    t.started_ms = now;
+                    t.attempts += 1;
+                    t.updated_ms = now;
+                    Ok(t.clone())
+                }
+                TaskStatus::Running if assignee.as_deref() == Some(agent) => {
+                    let t = &mut st.tasks[idx];
+                    t.lease_until_ms = now.saturating_add(lease_ms.max(1));
+                    t.updated_ms = now;
+                    Ok(t.clone())
+                }
+                TaskStatus::Running => Err(format!(
+                    "lease lost: task #{id} is running (leased to {})",
+                    assignee.as_deref().unwrap_or("nobody")
+                )),
+                other => Err(format!("task #{id} is {}, not pending", other.as_str())),
+            }
+        })
+    }
+
     /// Extend the lease of a task this agent is still running.
     pub fn heartbeat(&self, id: u64, agent: &str, lease_ms: u64) -> Result<u64, String> {
         self.heartbeat_at(id, agent, lease_ms, now_ms())
@@ -2078,5 +2131,50 @@ mod tests {
             (false, Some("bad".to_string()))
         );
         assert_eq!(parse_review_verdict("Looks fine"), (true, None));
+    }
+
+    #[test]
+    fn claim_by_id_enforces_deps_lease_and_expiry() {
+        let board = TaskBoard::in_memory();
+        let a = board
+            .add_task_at(NewTask::new("a", "first", "code"), 1)
+            .unwrap();
+        let b = board
+            .add_task_at(
+                NewTask {
+                    deps: vec![a],
+                    ..NewTask::new("b", "second", "review")
+                },
+                1,
+            )
+            .unwrap();
+        assert!(board
+            .claim_by_id_at(999, "u", 100, 2)
+            .unwrap_err()
+            .contains("no task #"));
+        assert!(board
+            .claim_by_id_at(b, "u", 100, 2)
+            .unwrap_err()
+            .contains("unfinished"));
+
+        let t = board.claim_by_id_at(a, "u1", 100, 10).unwrap();
+        assert_eq!(
+            (t.status, t.attempts, t.lease_until_ms),
+            (TaskStatus::Running, 1, 110)
+        );
+        let refreshed = board.claim_by_id_at(a, "u1", 200, 50).unwrap();
+        assert_eq!((refreshed.attempts, refreshed.lease_until_ms), (1, 250));
+        assert!(board
+            .claim_by_id_at(a, "u2", 100, 60)
+            .unwrap_err()
+            .contains("lease lost"));
+
+        let taken = board.claim_by_id_at(a, "u2", 100, 300).unwrap();
+        assert_eq!((taken.assignee.as_deref(), taken.attempts), (Some("u2"), 2));
+        board.complete_at(a, "u2", "done", 310).unwrap();
+        assert!(board.claim_by_id_at(a, "u2", 100, 320).is_err());
+
+        let tb = board.claim_by_id_at(b, "ui", 100, 320).unwrap();
+        assert_eq!(tb.id, b);
     }
 }
