@@ -395,7 +395,7 @@ fn planning_and_review_routing_template_and_fallbacks() {
             .map(|p| p.capabilities.clone())
             .unwrap_or_default()
     };
-    for name in ["claude", "antigravity", "gemini", "ollama-reason"] {
+    for name in ["claude", "antigravity", "gemini"] {
         let caps = caps_of(name);
         assert!(
             caps.iter().any(|c| c == "planning"),
@@ -407,6 +407,27 @@ fn planning_and_review_routing_template_and_fallbacks() {
         );
     }
     assert!(caps_of("codex").iter().any(|c| c == "review"));
+    assert!(caps_of("ollama").iter().any(|c| c == "review"));
+    assert!(caps_of("ollama-reason").iter().any(|c| c == "planning"));
+    assert!(!caps_of("ollama-reason").iter().any(|c| c == "review"));
+
+    // Non-qwen3 ollama keeps review assigned to ollama-reason.
+    let non_qwen_tpl = PeerHub::discover_template_json_with_local(
+        &["qwen2.5:7b".to_string(), "deepseek-r1:8b".to_string()],
+        true,
+        None,
+    );
+    let non_qwen_hub = PeerHub::from_json(&non_qwen_tpl).unwrap();
+    let nq_caps = |name: &str| -> Vec<String> {
+        non_qwen_hub
+            .peers
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.capabilities.clone())
+            .unwrap_or_default()
+    };
+    assert!(!nq_caps("ollama").iter().any(|c| c == "review"));
+    assert!(nq_caps("ollama-reason").iter().any(|c| c == "review"));
 
     let legacy = PeerHub::from_json(
         r#"{"peers":[
@@ -444,6 +465,20 @@ fn planning_and_review_routing_template_and_fallbacks() {
     .unwrap();
     assert_eq!(names(&dedicated, "planning"), vec!["planner"]);
     assert_eq!(names(&dedicated, "review"), vec!["reasoner", "coder"]);
+
+    // Local-only qwen3 + reasoner template routes review to ollama while keeping
+    // planning on ollama-reason and code priority unchanged; disabling ollama falls back.
+    let mut local_only = tpl_hub.clone();
+    for p in &mut local_only.peers {
+        p.enabled = p.name == "ollama" || p.name == "ollama-reason";
+    }
+    assert_eq!(names(&local_only, "review"), vec!["ollama"]);
+    assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
+    assert_eq!(names(&local_only, "code"), vec!["ollama-reason", "ollama"]);
+    if let Some(o) = local_only.peers.iter_mut().find(|p| p.name == "ollama") {
+        o.enabled = false;
+    }
+    assert_eq!(names(&local_only, "review"), vec!["ollama-reason"]);
 
     let pn = format_handoff_notice("claude", "planning", None);
     assert!(pn.contains("@claude") && pn.contains("계획"));

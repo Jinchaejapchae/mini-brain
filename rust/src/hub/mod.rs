@@ -417,7 +417,10 @@ impl PeerHub {
         let ollama_model =
             select_best_ollama_model(installed).unwrap_or_else(|| "qwen3:8b".to_string());
         let strong = is_strong_local_model(&ollama_model);
-        let ollama_caps = if strong {
+        let qwen3_review = is_qwen3_model(&ollama_model);
+        let ollama_caps = if qwen3_review {
+            "[\"general\", \"fast-local\", \"writing\", \"code\", \"review\"]"
+        } else if strong {
             "[\"general\", \"fast-local\", \"writing\", \"code\"]"
         } else {
             "[\"general\", \"fast-local\"]"
@@ -436,11 +439,16 @@ impl PeerHub {
             })
             .unwrap_or_default();
 
+        let reasoner_caps = if qwen3_review {
+            "[\"deep-reasoning\", \"planning\", \"code\", \"general\"]"
+        } else {
+            "[\"deep-reasoning\", \"planning\", \"review\", \"code\", \"general\"]"
+        };
         let reasoner_block = select_ollama_reasoner_model(installed)
             .filter(|m| !m.eq_ignore_ascii_case(&ollama_model))
             .map(|rm| {
                 format!(
-                    ",\n    {{\n      \"name\": \"ollama-reason\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"deep-reasoning\", \"planning\", \"review\", \"code\", \"general\"],\n      \"priority\": 65,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": {ollama_ok}\n    }}",
+                    ",\n    {{\n      \"name\": \"ollama-reason\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11434/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {reasoner_caps},\n      \"priority\": 65,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": {ollama_ok}\n    }}",
                     json_escape(&rm)
                 )
             })
@@ -713,12 +721,15 @@ pub fn peer_default_think(peer: &PeerConfig) -> bool {
         || peer.capabilities.iter().any(|c| c == "deep-reasoning")
 }
 
+fn is_qwen3_model(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with("qwen3")
+}
+
 /// Thinking policy scoped to a resolved capability: `qwen3` defaults to fast no-think for
 /// everyday tasks, but enables low-effort thinking on `review` so it catches subtle errors.
 fn peer_default_think_for_capability(peer: &PeerConfig, capability: &str) -> bool {
     peer_default_think(peer)
-        || (capability.trim().eq_ignore_ascii_case("review")
-            && peer.model.to_ascii_lowercase().starts_with("qwen3"))
+        || (capability.trim().eq_ignore_ascii_case("review") && is_qwen3_model(&peer.model))
 }
 
 pub fn format_handoff_result_json(res: &HandoffResult) -> String {
