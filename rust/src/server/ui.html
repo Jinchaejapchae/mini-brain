@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="minibrain-token" content="__MINIBRAIN_UI_TOKEN__">
 <title>MiniBrain Rust Local Chat</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(window.rerenderAllMath)window.rerenderAllMath()"></script>
@@ -193,6 +194,16 @@
   </div>
 </div>
 <script>
+// Per-launch token issued by this server; every API call echoes it so other web pages
+// (which cannot read this page) cannot drive the local agent or read the vault.
+const MB_TOKEN=(document.querySelector('meta[name="minibrain-token"]')||{}).content||'';
+const _mbFetch=window.fetch.bind(window);
+window.fetch=(url,opts={})=>{
+  if(typeof url!=='string'||/^[a-z][a-z0-9+.-]*:/i.test(url)||url.startsWith('//'))return _mbFetch(url,opts);
+  const o=Object.assign({},opts);
+  o.headers=Object.assign({},opts.headers||{},{'X-MiniBrain-Token':MB_TOKEN});
+  return _mbFetch(url,o);
+};
 const SESS_KEY='minibrain-sessions-v1';
 const log=document.getElementById('log'),inp=document.getElementById('inp'),send=document.getElementById('send');
 const info=document.getElementById('info'),peersBadge=document.getElementById('peersBadge'),vaultBadge=document.getElementById('vaultBadge'),savingsBadge=document.getElementById('savingsBadge'),distillBadge=document.getElementById('distillBadge'),boardBadge=document.getElementById('boardBadge'),quitBtn=document.getElementById('quitBtn');
@@ -817,7 +828,7 @@ document.getElementById('resetBtn').onclick=()=>{
 function sendCloseBeacon(){
   if(!autoShutdown||shutdownSent)return;
   shutdownSent=true;
-  if(navigator.sendBeacon){navigator.sendBeacon('/v1/shutdown?grace=2500');}
+  if(navigator.sendBeacon){navigator.sendBeacon('/v1/shutdown?grace=2500&token='+encodeURIComponent(MB_TOKEN));}
 }
 window.addEventListener('pagehide',sendCloseBeacon);
 window.addEventListener('beforeunload',sendCloseBeacon);

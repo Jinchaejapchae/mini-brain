@@ -47,7 +47,10 @@ use board::handle_board_request;
 #[cfg(test)]
 use handoff::build_force_local_messages;
 use handoff::{handle_handoff, handle_orchestrate, parse_grow_target};
-use http::{cors_header, read_http_request, write_json_error, write_response};
+use http::{
+    check_request_guard, cors_header, generate_ui_token, read_http_request, write_json_error,
+    write_response,
+};
 pub use json::{json_escape, parse_json, JsonVal};
 use openai::{handle_chat_completions, handle_completions};
 pub use vault::search_vault_markdown;
@@ -68,6 +71,8 @@ struct SharedRuntime {
     distill_growing: Arc<AtomicBool>,
     distill_status: Arc<Mutex<String>>,
     active_requests: AtomicUsize,
+    /// Random per-launch token embedded in the chat page; browser requests must echo it.
+    ui_token: String,
 }
 
 impl SharedRuntime {
@@ -160,7 +165,16 @@ fn handle_client(
             return;
         }
     };
-    let cors = cors_header(req.origin.as_deref());
+    let (bind_host, allow_remote) = {
+        let cfg = rt.cfg.read().unwrap_or_else(|e| e.into_inner());
+        (cfg.host.clone(), cfg.allow_remote)
+    };
+    if let Err(why) = check_request_guard(&req, &bind_host, allow_remote, &rt.ui_token) {
+        // Refused before routing: never runs agents, never touches vault/board/shutdown state.
+        write_json_error(&mut stream, 403, "Forbidden", "", why.message());
+        return;
+    }
+    let cors = cors_header(req.origin.as_deref(), req.host.as_deref());
 
     if req.method == "OPTIONS" {
         write_response(&mut stream, 204, "No Content", "text/plain", &cors, b"");
@@ -205,13 +219,15 @@ fn handle_client(
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
+            let page = render_chat_ui(&rt.ui_token);
+            let headers = format!("{cors}{UI_PAGE_SECURITY_HEADERS}");
             write_response(
                 &mut stream,
                 200,
                 "OK",
                 "text/html; charset=utf-8",
-                &cors,
-                CHAT_UI_HTML.as_bytes(),
+                &headers,
+                page.as_bytes(),
             );
         }
         ("GET", "/health") => {
@@ -585,6 +601,7 @@ pub fn serve_with_listener(
         distill_growing: Arc::new(AtomicBool::new(false)),
         distill_status: Arc::new(Mutex::new(String::new())),
         active_requests: AtomicUsize::new(0),
+        ui_token: generate_ui_token(),
     };
     listener
         .set_nonblocking(true)
@@ -670,6 +687,14 @@ pub fn serve(model: &LlamaModel, tok: &Tokenizer, cfg: &ServeConfig) -> Result<(
 }
 
 const CHAT_UI_HTML: &str = include_str!("ui.html");
+const UI_TOKEN_PLACEHOLDER: &str = "__MINIBRAIN_UI_TOKEN__";
+/// The chat page carries the per-launch token, so it must never be framed by another
+/// site or cached.
+const UI_PAGE_SECURITY_HEADERS: &str = "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n";
+
+fn render_chat_ui(token: &str) -> String {
+    CHAT_UI_HTML.replacen(UI_TOKEN_PLACEHOLDER, token, 1)
+}
 
 #[cfg(test)]
 mod tests {
