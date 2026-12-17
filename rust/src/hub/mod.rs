@@ -241,7 +241,8 @@ fn command_on_path(cmd: &str) -> bool {
 /// emit plan JSON or perform code reviews.
 pub fn capability_fallbacks(cap: &str) -> &'static [&'static str] {
     match cap.trim().to_ascii_lowercase().as_str() {
-        "planning" | "review" => &["deep-reasoning", "code"],
+        "planning" | "review" => &["deep-reasoning", "code", "personal"],
+        "code" => &["personal"],
         _ => &[],
     }
 }
@@ -429,13 +430,18 @@ impl PeerHub {
         let ollama_priority = if qwen3_board { 68 } else { 60 };
         let ollama_max_tok = if strong { 2048 } else { 1024 };
         let ollama_timeout = if strong { 120 } else { 90 };
+        let mlx_caps = if ollama_ok && !installed.is_empty() && strong {
+            "[\"general\", \"fast-local\", \"writing\", \"personal\"]"
+        } else {
+            "[\"general\", \"fast-local\", \"writing\", \"code\", \"personal\"]"
+        };
 
         let mlx_block = mlx_model
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(|m| {
                 format!(
-                    ",\n    {{\n      \"name\": \"my-mlx\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11435/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": [\"general\", \"fast-local\", \"writing\", \"code\", \"personal\"],\n      \"priority\": 72,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": true\n    }}",
+                    ",\n    {{\n      \"name\": \"my-mlx\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11435/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {mlx_caps},\n      \"priority\": 72,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": true\n    }}",
                     json_escape(m)
                 )
             })
@@ -484,7 +490,8 @@ impl PeerHub {
 
     /// Order candidate peers for a handoff packet: explicit peer first, then capability-matched
     /// enabled peers sorted by descending priority, followed by [`capability_fallbacks`] tiers
-    /// (`deep-reasoning` -> `code` for `planning`/`review`, each tier sorted by priority).
+    /// (`deep-reasoning` -> `code` -> `personal` for `planning`/`review`, `personal` for `code`,
+    /// each tier sorted by priority).
     /// Keeping fallback peers behind direct matches lets direct specialists run first while still
     /// failing over to fallback specialists at runtime instead of dropping straight to the tiny
     /// local model.

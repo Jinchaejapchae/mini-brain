@@ -640,8 +640,9 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&local_only, "review"), vec!["ollama-reason"]);
     assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
 
-    // With my-mlx (priority 72, code) also enabled, fallback tier order puts direct ollama first,
-    // then deep-reasoning ollama-reason, then code-tier my-mlx.
+    // With a strong Ollama present, my-mlx (priority 72) omits direct `code` so fast everyday
+    // traffic (`general`/`writing`/`personal`) hits my-mlx first while `code`/`planning`/`review`
+    // route to ollama -> ollama-reason first and still fail over to my-mlx via the `personal` tier.
     let with_mlx_tpl = PeerHub::discover_template_json_with_local(
         &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
         true,
@@ -651,6 +652,18 @@ fn planning_and_review_routing_template_and_fallbacks() {
     for p in &mut with_mlx.peers {
         p.enabled = matches!(p.name.as_str(), "ollama" | "ollama-reason" | "my-mlx");
     }
+    let mlx_peer = with_mlx.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+    assert!(!mlx_peer.capabilities.iter().any(|c| c == "code"));
+    assert_eq!(
+        names(&with_mlx, "general"),
+        vec!["my-mlx", "ollama", "ollama-reason"]
+    );
+    assert_eq!(names(&with_mlx, "writing"), vec!["my-mlx", "ollama"]);
+    assert_eq!(names(&with_mlx, "personal"), vec!["my-mlx"]);
+    assert_eq!(
+        names(&with_mlx, "code"),
+        vec!["ollama", "ollama-reason", "my-mlx"]
+    );
     assert_eq!(
         names(&with_mlx, "review"),
         vec!["ollama", "ollama-reason", "my-mlx"]
@@ -659,6 +672,16 @@ fn planning_and_review_routing_template_and_fallbacks() {
         names(&with_mlx, "planning"),
         vec!["ollama", "ollama-reason", "my-mlx"]
     );
+
+    // Without a strong installed Ollama model, my-mlx retains direct `code`.
+    let weak_tpl = PeerHub::discover_template_json_with_local(
+        &["qwen2.5:3b".to_string()],
+        true,
+        Some("runs/MiniBrain-Qwen3.5-4B-MLX"),
+    );
+    let weak_hub = PeerHub::from_json(&weak_tpl).unwrap();
+    let weak_mlx = weak_hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+    assert!(weak_mlx.capabilities.iter().any(|c| c == "code"));
 
     let pn = format_handoff_notice("claude", "planning", None);
     assert!(pn.contains("@claude") && pn.contains("계획"));
