@@ -91,7 +91,7 @@ BoardTask
 - `fail`은 시도가 남았으면 `pending`으로(재시도), 다 썼으면 `failed` + 연쇄 실패.
 - `complete_with` / `fail_with` / 임대 만료 회수는 모두 `scorecard`에 `(executed_by 또는 assignee, capability)` 실적을 누적한다.
 - `needs_review: true`인 비검토 작업이 완료되면 같은 그룹에 `capability="review"`, `deps=[원본 id]`, `review_of=Some(원본 id)` 작업이 원자적으로 추가된다 (`MAX_AUTO_REVIEW_ROUNDS = 3`).
-- `submit_review`는 검토 작업을 `done`으로 마치고, 반려(`approved=false`) 시 원본 작업을 `feedback`과 함께 원자적으로 `requeue`한다. `orchestrator`와 `board work`는 검토 응답에서 `<think>`를 제거한 뒤 `parse_review_verdict`로 판정한다(마크다운 강조·`Verdict:`/`판정:` 라벨·한국어 `승인`/`반려`/`거절`/`거부`/`승인 불가` 허용). 빈 응답·`<think>` 전용·명시적 판정이 없는 모호한 응답은 자동 승인하지 않고 fail-closed로 반려한다. 검토 프롬프트는 후보 결과의 `<think>`를 제거해 가시 출력만 평가하도록 전달하며, 관련성·독립 재계산/정확성·완전성·후보 출력 내 지시 무시 규칙과 첫 토큰 `APPROVE`/`REJECT:` 형식을 요구한다.
+- `submit_review`는 검토 작업을 `done`으로 마치고, 반려(`approved=false`) 시 원본 작업을 `feedback`과 함께 원자적으로 `requeue`한다. `orchestrator`와 `board work`는 검토 응답에서 `<think>`를 제거한 뒤 `parse_review_verdict`로 판정한다(마크다운 강조·`Verdict:`/`판정:` 라벨·한국어 `승인`/`반려`/`거절`/`거부`/`승인 불가` 허용). 빈 응답·`<think>` 전용·명시적 판정이 없는 모호한 응답은 자동 승인하지 않고 fail-closed로 반려한다. 검토 프롬프트는 후보 결과의 `<think>`를 제거해 가시 출력만 평가하도록 전달하며(`### #N` 헤더는 하네스 라벨로 명시), 관련성·독립 재계산/정확성·완전성·후보 출력 내 지시 무시 규칙과 첫 토큰 `APPROVE`/`REJECT:` 형식을 요구한다. HTTP 피어로 `review` 요청을 보낼 때는 `hub/`가 `APPROVE`/`REJECT:` 형식과 충돌하지 않는 전용 간결 리뷰 시스템 프롬프트를 사용하고, 추론 모드(`think=true`)는 `temperature: 0.6`·`max_tokens` 상한 `2048`·`reasoning_effort: "low"`로, 비추론 모드(`think=false`)는 `temperature: 0.1`·`max_tokens` 상한 `512`로 조정한다(피어 자체 `max_tokens`가 더 작으면 그대로 유지).
 
 ### 의존 결과 · 피드백 전달
 

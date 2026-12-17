@@ -198,6 +198,99 @@ fn fast_nothink_body_and_peer_default_think() {
     let think_body = build_http_chat_body(ollama, "리만 가설", true, true);
     assert!(!think_body.contains("reasoning_effort"));
     assert!(!think_body.contains("/no_think"));
+    assert!(think_body.contains("\"temperature\":0.7"));
+}
+
+#[test]
+fn review_http_chat_body_uses_tuned_temperature_cap_and_system_prompt() {
+    let tpl = PeerHub::discover_template_json_with_local(
+        &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
+        true,
+        None,
+    );
+    let hub = PeerHub::from_json(&tpl).unwrap();
+    let ollama = hub.peers.iter().find(|p| p.name == "ollama").unwrap();
+    let reasoner = hub
+        .peers
+        .iter()
+        .find(|p| p.name == "ollama-reason")
+        .unwrap();
+
+    // Thinking review peer: keeps 0.6 temperature to avoid R1 repetition loops, caps at 2048,
+    // emits reasoning_effort=low, and swaps in the concise reviewer system prompt (no Korean clash).
+    let rev_think_opts = HttpChatOptions::for_capability("review", true);
+    let rev_think_body = build_http_chat_body_with_options(
+        reasoner,
+        "2+2의 결과를 계산하세요.",
+        false,
+        true,
+        rev_think_opts,
+    );
+    let parsed_think = parse_json(&rev_think_body).unwrap();
+    let obj_t = parsed_think.as_obj().unwrap();
+    assert_eq!(
+        obj_t.get("temperature").and_then(JsonVal::as_f64),
+        Some(0.6)
+    );
+    assert_eq!(
+        obj_t.get("max_tokens").and_then(JsonVal::as_f64),
+        Some(2048.0)
+    );
+    assert_eq!(
+        obj_t.get("reasoning_effort").and_then(JsonVal::as_str),
+        Some("low")
+    );
+    assert!(obj_t.get("chat_template_kwargs").is_none());
+    let sys_t = obj_t["messages"].as_arr().unwrap()[0].as_obj().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys_t.contains("APPROVE or REJECT:"));
+    assert!(!sys_t.contains("Reply clearly in Korean"));
+    assert!(!sys_t.contains("/no_think"));
+
+    // Non-thinking review peer (case-insensitive capability): 0.1 temperature, 512 cap, no-think.
+    let rev_fast_opts = HttpChatOptions::for_capability("REVIEW", false);
+    let rev_fast_body = build_http_chat_body_with_options(
+        ollama,
+        "2+2의 결과를 계산하세요.",
+        false,
+        false,
+        rev_fast_opts,
+    );
+    let parsed_fast = parse_json(&rev_fast_body).unwrap();
+    let obj_f = parsed_fast.as_obj().unwrap();
+    assert_eq!(
+        obj_f.get("temperature").and_then(JsonVal::as_f64),
+        Some(0.1)
+    );
+    assert_eq!(
+        obj_f.get("max_tokens").and_then(JsonVal::as_f64),
+        Some(512.0)
+    );
+    assert_eq!(
+        obj_f.get("reasoning_effort").and_then(JsonVal::as_str),
+        Some("none")
+    );
+    let sys_f = obj_f["messages"].as_arr().unwrap()[0].as_obj().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys_f.contains("APPROVE or REJECT:"));
+    assert!(sys_f.ends_with("/no_think"));
+
+    // Smaller peer max_tokens is preserved (never inflated to the review cap).
+    let mut tiny = ollama.clone();
+    tiny.max_tokens = 256;
+    let tiny_body = build_http_chat_body_with_options(&tiny, "check", false, false, rev_fast_opts);
+    assert!(tiny_body.contains("\"max_tokens\":256"));
+
+    // Non-review capability retains default 0.7 temperature and full peer max_tokens.
+    let code_opts = HttpChatOptions::for_capability("code", true);
+    let code_body =
+        build_http_chat_body_with_options(reasoner, "리만 가설", false, true, code_opts);
+    assert!(code_body.contains("\"temperature\":0.7"));
+    assert!(code_body.contains("\"max_tokens\":4096"));
+    assert!(!code_body.contains("reasoning_effort"));
+    assert!(code_body.contains("Reply clearly in Korean"));
 }
 
 #[test]

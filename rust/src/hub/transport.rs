@@ -439,37 +439,113 @@ pub fn extract_http_reply(parsed: &JsonVal) -> Result<String, String> {
     Err("http peer response missing choices[0].message.content".to_string())
 }
 
+const DEFAULT_HTTP_TEMPERATURE: f32 = 0.7;
+/// Thinking-mode reviewers (e.g. DeepSeek-R1, Qwen3-thinking) use their recommended 0.6
+/// temperature so very low temperatures do not trigger `<think>` repetition loops.
+const REVIEW_THINK_TEMPERATURE: f32 = 0.6;
+const REVIEW_FAST_TEMPERATURE: f32 = 0.1;
+const REVIEW_THINK_MAX_TOKENS: usize = 2048;
+const REVIEW_FAST_MAX_TOKENS: usize = 512;
+
+const REVIEW_SYSTEM_PROMPT: &str = "You are a strict, concise reviewer. Keep reasoning very brief and follow the exact output format: begin immediately with APPROVE or REJECT: (no markdown or preamble). Write any feedback in the original prompt's language.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct HttpChatOptions {
+    pub temperature: f32,
+    pub max_tokens_cap: Option<usize>,
+    pub reasoning_effort: Option<&'static str>,
+    pub review_mode: bool,
+}
+
+impl HttpChatOptions {
+    pub(super) fn default_for(think: bool) -> Self {
+        Self {
+            temperature: DEFAULT_HTTP_TEMPERATURE,
+            max_tokens_cap: None,
+            reasoning_effort: (!think).then_some("none"),
+            review_mode: false,
+        }
+    }
+
+    pub(super) fn for_capability(capability: &str, think: bool) -> Self {
+        if capability.trim().eq_ignore_ascii_case("review") {
+            Self {
+                temperature: if think {
+                    REVIEW_THINK_TEMPERATURE
+                } else {
+                    REVIEW_FAST_TEMPERATURE
+                },
+                max_tokens_cap: Some(if think {
+                    REVIEW_THINK_MAX_TOKENS
+                } else {
+                    REVIEW_FAST_MAX_TOKENS
+                }),
+                reasoning_effort: Some(if think { "low" } else { "none" }),
+                review_mode: true,
+            }
+        } else {
+            Self::default_for(think)
+        }
+    }
+}
+
 /// Build OpenAI-compatible `/v1/chat/completions` JSON request body for a local HTTP peer.
 /// When `think == false`, emits `"reasoning_effort":"none"` (Ollama `/v1` API),
 /// `"chat_template_kwargs":{"enable_thinking":false}` (MLX/vLLM), and Qwen3 `/no_think`
 /// soft marker so local 4B-8B models answer 3-6x faster without hidden reasoning monologues.
 pub fn build_http_chat_body(peer: &PeerConfig, prompt: &str, stream: bool, think: bool) -> String {
+    build_http_chat_body_with_options(
+        peer,
+        prompt,
+        stream,
+        think,
+        HttpChatOptions::default_for(think),
+    )
+}
+
+pub(super) fn build_http_chat_body_with_options(
+    peer: &PeerConfig,
+    prompt: &str,
+    stream: bool,
+    think: bool,
+    opts: HttpChatOptions,
+) -> String {
     let model_field = if peer.model.is_empty() {
         String::new()
     } else {
         format!("\"model\":\"{}\",", json_escape(&peer.model))
     };
     let lower_model = peer.model.to_ascii_lowercase();
-    let lang_sys = language_instruction_for(prompt);
-    let sys_content = if !think && lower_model.contains("qwen3") {
-        format!("{lang_sys} /no_think")
+    let base_sys = if opts.review_mode {
+        REVIEW_SYSTEM_PROMPT
     } else {
-        lang_sys.to_string()
+        language_instruction_for(prompt)
+    };
+    let sys_content = if !think && lower_model.contains("qwen3") {
+        format!("{base_sys} /no_think")
+    } else {
+        base_sys.to_string()
     };
     let messages_json = format!(
         "[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",
         json_escape(&sys_content),
         json_escape(prompt)
     );
-    let max_tokens = peer.max_tokens.max(1);
-    let think_fields = if think {
-        String::new()
-    } else {
-        ",\"reasoning_effort\":\"none\",\"chat_template_kwargs\":{\"enable_thinking\":false}"
-            .to_string()
+    let base_max = peer.max_tokens.max(1);
+    let max_tokens = match opts.max_tokens_cap {
+        Some(cap) => base_max.min(cap.max(1)),
+        None => base_max,
     };
+    let mut extra_fields = String::new();
+    if let Some(effort) = opts.reasoning_effort {
+        extra_fields.push_str(&format!(",\"reasoning_effort\":\"{effort}\""));
+    }
+    if !think {
+        extra_fields.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+    }
+    let temperature = opts.temperature;
     format!(
-        "{{{model_field}\"messages\":{messages_json},\"stream\":{stream},\"temperature\":0.7,\"max_tokens\":{max_tokens}{think_fields}}}"
+        "{{{model_field}\"messages\":{messages_json},\"stream\":{stream},\"temperature\":{temperature:.1},\"max_tokens\":{max_tokens}{extra_fields}}}"
     )
 }
 
@@ -565,6 +641,7 @@ pub(super) fn send_http_chat_request(
     prompt: &str,
     stream_req: bool,
     think: bool,
+    opts: HttpChatOptions,
 ) -> Result<TcpStream, String> {
     let (host, port, path) = parse_http_url(&peer.url)?;
     if !peer.allow_remote && !is_loopback_host(&host) {
@@ -579,7 +656,7 @@ pub(super) fn send_http_chat_request(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let body = build_http_chat_body(peer, prompt, stream_req, think);
+    let body = build_http_chat_body_with_options(peer, prompt, stream_req, think, opts);
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -597,8 +674,9 @@ pub(super) fn call_http_peer(
     peer: &PeerConfig,
     prompt: &str,
     think: bool,
+    opts: HttpChatOptions,
 ) -> Result<String, String> {
-    let mut stream = send_http_chat_request(peer, prompt, false, think)?;
+    let mut stream = send_http_chat_request(peer, prompt, false, think, opts)?;
     let mut raw = String::new();
     stream
         .read_to_string(&mut raw)
@@ -690,12 +768,13 @@ pub(super) fn call_http_peer_streaming<F>(
     peer: &PeerConfig,
     prompt: &str,
     think: bool,
+    opts: HttpChatOptions,
     mut on_delta: F,
 ) -> Result<String, String>
 where
     F: FnMut(&str),
 {
-    let stream = send_http_chat_request(peer, prompt, true, think)?;
+    let stream = send_http_chat_request(peer, prompt, true, think, opts)?;
     let mut reader = BufReader::new(stream);
     let mut head = String::new();
     let mut line = String::new();

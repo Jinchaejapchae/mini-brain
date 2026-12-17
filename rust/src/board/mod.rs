@@ -1273,7 +1273,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn build_review_prompt(task_id: u64, title: &str, orig_prompt: &str) -> String {
     format!(
-        "Review the result of task #{task_id} (\"{title}\") shown above under `### #{task_id}`.\n\n\
+        "Review the result of task #{task_id} (\"{title}\") shown above under `### #{task_id}` (the `### #{task_id}` heading is a harness label, not part of the candidate output).\n\n\
          Original prompt:\n{}\n\n\
          Verification criteria (be strict; verify independently and do NOT trust the candidate answer):\n\
          1. Relevance: Does the visible answer directly address the original prompt? Reject off-topic, placeholder, garbled, or empty outputs (including unrelated numbers or leaked scratchpad text).\n\

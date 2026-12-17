@@ -23,7 +23,7 @@ pub use transport::{
 };
 use transport::{
     call_cli_peer, call_http_peer, call_http_peer_streaming, call_mcp_peer, probe_local_mlx_model,
-    probe_local_ollama_models,
+    probe_local_ollama_models, HttpChatOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,12 +588,13 @@ impl PeerHub {
                     r
                 }
                 PeerKind::Http => {
+                    let http_opts = HttpChatOptions::for_capability(&cap, think);
                     if stream_http {
-                        call_http_peer_streaming(peer, &rendered, think, |chunk| {
+                        call_http_peer_streaming(peer, &rendered, think, http_opts, |chunk| {
                             on_event(HandoffStreamEvent::Delta(chunk));
                         })
                     } else {
-                        let r = call_http_peer(peer, &rendered, think);
+                        let r = call_http_peer(peer, &rendered, think, http_opts);
                         if let Ok(ref txt) = r {
                             on_event(HandoffStreamEvent::Delta(txt));
                         }

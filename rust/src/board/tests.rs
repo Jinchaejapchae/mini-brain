@@ -577,6 +577,7 @@ fn review_prompt_strips_candidate_think_and_states_strict_criteria() {
     assert!(rendered.contains("Review the result of task"));
     assert!(rendered.contains("Recompute arithmetic"));
     assert!(rendered.contains("VERY FIRST non-empty token"));
+    assert!(rendered.contains("harness label"));
 
     // Think-only candidate result is labeled explicitly as empty visible output.
     let tid2 = board
