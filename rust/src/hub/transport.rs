@@ -337,6 +337,35 @@ pub fn parse_openai_models_json(raw: &str) -> Vec<String> {
     out
 }
 
+/// Pick the preferred model ID from a local MLX server's `GET /v1/models` list.
+/// Prefers fine-tuned `MiniBrain` models first, then local filesystem paths ahead of
+/// cached hub repo IDs (e.g. `mlx-community/...`), falling back to the first non-empty ID.
+pub fn select_best_mlx_model(ids: &[String]) -> Option<String> {
+    let candidates: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(&found) = candidates
+        .iter()
+        .find(|s| s.to_ascii_lowercase().contains("minibrain"))
+    {
+        return Some(found.to_string());
+    }
+    let is_local_path = |s: &str| {
+        s.starts_with('/')
+            || s.starts_with("./")
+            || s.starts_with("../")
+            || s.starts_with("runs/")
+            || s.contains('\\')
+    };
+    if let Some(&found) = candidates.iter().find(|&&s| is_local_path(s)) {
+        return Some(found.to_string());
+    }
+    candidates.first().map(|s| (*s).to_string())
+}
+
 pub(super) fn probe_loopback_http_get(port: u16, path: &str) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
@@ -370,7 +399,8 @@ pub(super) fn probe_local_ollama_models() -> Vec<String> {
 
 pub(super) fn probe_local_mlx_model() -> Option<String> {
     let body = probe_loopback_http_get(11435, "/v1/models")?;
-    parse_openai_models_json(&body).into_iter().next()
+    let ids = parse_openai_models_json(&body);
+    select_best_mlx_model(&ids)
 }
 
 fn detect_non_latin_language(text: &str) -> Option<&'static str> {

@@ -170,6 +170,49 @@ fn parse_openai_models_and_discover_my_mlx_peer() {
 }
 
 #[test]
+fn select_best_mlx_model_prefers_minibrain_and_local_paths() {
+    let base_and_ft = vec![
+        "mlx-community/Qwen3.5-4B-MLX-4bit".to_string(),
+        "/opt/models/runs/MiniBrain-Qwen3.5-4B-MLX".to_string(),
+    ];
+    assert_eq!(
+        select_best_mlx_model(&base_and_ft).as_deref(),
+        Some("/opt/models/runs/MiniBrain-Qwen3.5-4B-MLX")
+    );
+
+    let local_and_ft = vec![
+        "./runs/custom-mlx".to_string(),
+        "/opt/models/runs/MiniBrain-Qwen3.5-4B-MLX".to_string(),
+    ];
+    assert_eq!(
+        select_best_mlx_model(&local_and_ft).as_deref(),
+        Some("/opt/models/runs/MiniBrain-Qwen3.5-4B-MLX")
+    );
+
+    let base_and_local = vec![
+        "mlx-community/Qwen3.5-4B-MLX-4bit".to_string(),
+        "./runs/custom-mlx".to_string(),
+    ];
+    assert_eq!(
+        select_best_mlx_model(&base_and_local).as_deref(),
+        Some("./runs/custom-mlx")
+    );
+
+    let base_only = vec![
+        "".to_string(),
+        "   ".to_string(),
+        "mlx-community/Qwen3.5-4B-MLX-4bit".to_string(),
+    ];
+    assert_eq!(
+        select_best_mlx_model(&base_only).as_deref(),
+        Some("mlx-community/Qwen3.5-4B-MLX-4bit")
+    );
+
+    assert_eq!(select_best_mlx_model(&[]), None);
+    assert_eq!(select_best_mlx_model(&["  ".to_string()]), None);
+}
+
+#[test]
 fn fast_nothink_body_and_peer_default_think() {
     let tpl = PeerHub::discover_template_json_with_local(
         &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],

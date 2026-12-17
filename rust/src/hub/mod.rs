@@ -19,7 +19,7 @@ mod transport;
 pub use transport::{
     build_http_chat_body, extract_http_reply, extract_sse_delta, is_strong_local_model,
     language_instruction_for, parse_ollama_tags_json, parse_openai_models_json,
-    select_best_ollama_model, select_ollama_reasoner_model,
+    select_best_mlx_model, select_best_ollama_model, select_ollama_reasoner_model,
 };
 use transport::{
     call_cli_peer, call_http_peer, call_http_peer_streaming, call_mcp_peer, probe_local_mlx_model,
