@@ -474,6 +474,10 @@ fn scorecard_prioritizes_stronger_capability_on_claim() {
 fn parse_review_verdict_handles_approve_reject_and_think() {
     assert_eq!(parse_review_verdict("APPROVE"), (true, None));
     assert_eq!(
+        parse_review_verdict("APPROVE: looks good"),
+        (true, Some("looks good".to_string()))
+    );
+    assert_eq!(
         parse_review_verdict("<think>hmm</think>\nREJECT: add null check\nline2"),
         (false, Some("add null check\nline2".to_string()))
     );
@@ -481,7 +485,125 @@ fn parse_review_verdict_handles_approve_reject_and_think() {
         parse_review_verdict("REJECTED - bad"),
         (false, Some("bad".to_string()))
     );
-    assert_eq!(parse_review_verdict("Looks fine"), (true, None));
+    // Markdown wrappers, label prefixes, Korean equivalents, and preambles.
+    assert_eq!(
+        parse_review_verdict("**REJECT:** wrong arithmetic"),
+        (false, Some("wrong arithmetic".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("**REJECT: wrong arithmetic**"),
+        (false, Some("wrong arithmetic".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("Verdict: REJECT - off topic"),
+        (false, Some("off topic".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("판정: 반려: 2+2는 4입니다."),
+        (false, Some("2+2는 4입니다.".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인 불가: 결과가 비어 있음"),
+        (false, Some("결과가 비어 있음".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인 불가합니다: 2+2는 4입니다."),
+        (false, Some("승인 불가합니다: 2+2는 4입니다.".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인 안됨"),
+        (false, Some("승인 안됨".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인 거부합니다"),
+        (false, Some("승인 거부합니다".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인할 수 없습니다."),
+        (false, Some("승인할 수 없습니다.".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("반려합니다"),
+        (false, Some("반려합니다".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("승인: 정확합니다."),
+        (true, Some("정확합니다.".to_string()))
+    );
+    assert_eq!(
+        parse_review_verdict("2+2는 4인데 650MB라고 답했습니다.\nREJECT:"),
+        (false, Some("2+2는 4인데 650MB라고 답했습니다.".to_string()))
+    );
+    // Fail closed on empty, think-only, or ambiguous replies.
+    let (ok_empty, fb_empty) = parse_review_verdict("   ");
+    assert!(!ok_empty && fb_empty.unwrap().contains("empty review response"));
+    let (ok_think, fb_think) = parse_review_verdict("<think>only reasoning</think>");
+    assert!(!ok_think && fb_think.unwrap().contains("empty review response"));
+    let (ok_unclosed, _) = parse_review_verdict("<think>truncated");
+    assert!(!ok_unclosed);
+    let (ok_amb, fb_amb) = parse_review_verdict("Looks fine");
+    assert!(!ok_amb && fb_amb.unwrap().contains("ambiguous review response"));
+}
+
+#[test]
+fn review_prompt_strips_candidate_think_and_states_strict_criteria() {
+    let board = TaskBoard::in_memory();
+    let tid = board
+        .add_task_at(
+            NewTask {
+                needs_review: true,
+                ..NewTask::new("calc", "2+2의 결과를 계산하세요.", "research")
+            },
+            1,
+        )
+        .unwrap();
+    let w = AgentSpec::new("w1", &["research"]);
+    board.claim_at(&w, None, 1000, 2).unwrap().unwrap();
+    let out = board
+        .complete_with_at(
+            tid,
+            "w1",
+            "<think>120의 25%는 36</think>\n<answer>650MB</answer>",
+            CompleteOptions::default(),
+            3,
+        )
+        .unwrap();
+    let rid = out.review_task_id.unwrap();
+    let rtask = board.get(rid).unwrap().unwrap();
+    let rendered = board.prompt_with_dependency_results(&rtask).unwrap();
+    assert!(rendered.contains("Candidate result to review"));
+    assert!(rendered.contains("<answer>650MB</answer>"));
+    assert!(!rendered.contains("120의 25%는 36"));
+    assert!(rendered.contains("Review the result of task"));
+    assert!(rendered.contains("Recompute arithmetic"));
+    assert!(rendered.contains("VERY FIRST non-empty token"));
+
+    // Think-only candidate result is labeled explicitly as empty visible output.
+    let tid2 = board
+        .add_task_at(
+            NewTask {
+                needs_review: true,
+                ..NewTask::new("empty", "say hi", "general")
+            },
+            4,
+        )
+        .unwrap();
+    board
+        .claim_at(&AgentSpec::new("w2", &["general"]), None, 1000, 5)
+        .unwrap()
+        .unwrap();
+    let out2 = board
+        .complete_with_at(
+            tid2,
+            "w2",
+            "<think>silent</think>",
+            CompleteOptions::default(),
+            6,
+        )
+        .unwrap();
+    let rtask2 = board.get(out2.review_task_id.unwrap()).unwrap().unwrap();
+    let rendered2 = board.prompt_with_dependency_results(&rtask2).unwrap();
+    assert!(rendered2.contains("empty visible output"));
 }
 
 #[test]
