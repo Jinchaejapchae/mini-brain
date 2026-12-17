@@ -1,0 +1,421 @@
+//! End-to-end integration tests constructing synthetic Llama GGUF v3 binaries in all
+//! supported tensor types (F32, F16, Q8_0, Q4_0) and testing library + CLI behavior.
+
+use std::path::PathBuf;
+
+use minibrain_rs::model::LlamaModel;
+use minibrain_rs::quant::{f32_to_f16, GgmlType};
+
+fn build_bytes_to_unicode_strings() -> Vec<String> {
+    let mut bs: Vec<u32> = Vec::new();
+    for b in b'!'..=b'~' {
+        bs.push(b as u32);
+    }
+    for b in 0xA1_u32..=0xAC {
+        bs.push(b);
+    }
+    for b in 0xAE_u32..=0xFF {
+        bs.push(b);
+    }
+    let mut cs = bs.clone();
+    let mut extra = 0_u32;
+    for b in 0_u32..256 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + extra);
+            extra += 1;
+        }
+    }
+    let mut out = vec![String::new(); 256];
+    for (&b, &c) in bs.iter().zip(cs.iter()) {
+        out[b as usize] = char::from_u32(c).unwrap().to_string();
+    }
+    out
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+    push_str(buf, k);
+    buf.extend_from_slice(&4_u32.to_le_bytes());
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+    push_str(buf, k);
+    buf.extend_from_slice(&6_u32.to_le_bytes());
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn kv_bool(buf: &mut Vec<u8>, k: &str, v: bool) {
+    push_str(buf, k);
+    buf.extend_from_slice(&7_u32.to_le_bytes());
+    buf.push(if v { 1 } else { 0 });
+}
+
+fn kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+    push_str(buf, k);
+    buf.extend_from_slice(&8_u32.to_le_bytes());
+    push_str(buf, v);
+}
+
+fn kv_str_array(buf: &mut Vec<u8>, k: &str, items: &[String]) {
+    push_str(buf, k);
+    buf.extend_from_slice(&9_u32.to_le_bytes());
+    buf.extend_from_slice(&8_u32.to_le_bytes());
+    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    for s in items {
+        push_str(buf, s);
+    }
+}
+
+fn kv_i32_array(buf: &mut Vec<u8>, k: &str, items: &[i32]) {
+    push_str(buf, k);
+    buf.extend_from_slice(&9_u32.to_le_bytes());
+    buf.extend_from_slice(&5_u32.to_le_bytes());
+    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    for &x in items {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn encode_2d(vals: &[f32], gtype: GgmlType) -> Vec<u8> {
+    match gtype {
+        GgmlType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        GgmlType::F16 => vals
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect(),
+        GgmlType::Q8_0 => {
+            let mut out = Vec::new();
+            for blk in vals.as_chunks::<32>().0 {
+                let amax = blk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                let d = amax / 127.0;
+                out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                for &v in blk {
+                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    out.push(q as u8);
+                }
+            }
+            out
+        }
+        GgmlType::Q4_0 => {
+            let mut out = Vec::new();
+            for blk in vals.as_chunks::<32>().0 {
+                let amax = blk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                let d = amax / 7.0;
+                out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                for j in 0..16 {
+                    let q0 = ((blk[j] * inv).round() as i32 + 8).clamp(0, 15) as u8;
+                    let q1 = ((blk[j + 16] * inv).round() as i32 + 8).clamp(0, 15) as u8;
+                    out.push(q0 | (q1 << 4));
+                }
+            }
+            out
+        }
+    }
+}
+
+fn det_weights(rows: usize, cols: usize, seed: usize) -> Vec<f32> {
+    (0..rows * cols)
+        .map(|i| (((((i + seed * 13) * 37) % 101) as f32) - 50.0) * 0.008)
+        .collect()
+}
+
+pub(crate) fn build_synthetic_llama_gguf(gtype: GgmlType, tied: bool) -> Vec<u8> {
+    let vocab_size = 288_usize;
+    let ctx = 64_usize;
+    let n_embd = 64_usize;
+    let n_layer = 2_usize;
+    let n_head = 4_usize;
+    let n_kv_head = 2_usize;
+    let ffn_hidden = 160_usize;
+    let kv_dim = (n_embd / n_head) * n_kv_head;
+
+    let b2u = build_bytes_to_unicode_strings();
+    let mut tokens = vec![String::new(); vocab_size];
+    let mut ttypes = vec![5_i32; vocab_size];
+    for i in 0..256 {
+        tokens[i] = b2u[i].clone();
+        ttypes[i] = 1;
+    }
+    tokens[256] = "<|endoftext|>".to_string();
+    ttypes[256] = 3;
+    // One merge: b'a' (97) + b'b' (98) -> 257
+    tokens[257] = format!("{}{}", tokens[97], tokens[98]);
+    ttypes[257] = 1;
+    for (idx, tok) in tokens.iter_mut().enumerate().skip(258) {
+        *tok = format!("<|unused_{idx}|>");
+    }
+    let merges = vec![format!("{} {}", tokens[97], tokens[98])];
+
+    let mut kv_buf = Vec::new();
+    kv_str(&mut kv_buf, "general.architecture", "llama");
+    kv_str(&mut kv_buf, "general.name", "synthetic-test");
+    kv_u32(&mut kv_buf, "llama.context_length", ctx as u32);
+    kv_u32(&mut kv_buf, "llama.embedding_length", n_embd as u32);
+    kv_u32(&mut kv_buf, "llama.block_count", n_layer as u32);
+    kv_u32(&mut kv_buf, "llama.feed_forward_length", ffn_hidden as u32);
+    kv_u32(&mut kv_buf, "llama.attention.head_count", n_head as u32);
+    kv_u32(
+        &mut kv_buf,
+        "llama.attention.head_count_kv",
+        n_kv_head as u32,
+    );
+    kv_f32(&mut kv_buf, "llama.attention.layer_norm_rms_epsilon", 1e-6);
+    kv_f32(&mut kv_buf, "llama.rope.freq_base", 10000.0);
+    kv_u32(
+        &mut kv_buf,
+        "llama.rope.dimension_count",
+        (n_embd / n_head) as u32,
+    );
+    kv_u32(&mut kv_buf, "llama.vocab_size", vocab_size as u32);
+    kv_str(&mut kv_buf, "tokenizer.ggml.model", "gpt2");
+    kv_str(&mut kv_buf, "tokenizer.ggml.pre", "gpt-2");
+    kv_str_array(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+    kv_i32_array(&mut kv_buf, "tokenizer.ggml.token_type", &ttypes);
+    kv_str_array(&mut kv_buf, "tokenizer.ggml.merges", &merges);
+    kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 256);
+    kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 256);
+    kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+    kv_bool(&mut kv_buf, "tokenizer.ggml.add_eos_token", false);
+    let n_kv = 21_u64;
+
+    let mut tensors: Vec<(String, Vec<usize>, GgmlType, Vec<u8>)> = Vec::new();
+    let add_1d =
+        |list: &mut Vec<(String, Vec<usize>, GgmlType, Vec<u8>)>, name: String, len: usize| {
+            let ones = vec![1.0_f32; len];
+            let raw = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
+            list.push((name, vec![len], GgmlType::F32, raw));
+        };
+    let add_2d = |list: &mut Vec<(String, Vec<usize>, GgmlType, Vec<u8>)>,
+                  name: String,
+                  rows: usize,
+                  cols: usize,
+                  seed: usize| {
+        let w = det_weights(rows, cols, seed);
+        list.push((name, vec![cols, rows], gtype, encode_2d(&w, gtype)));
+    };
+
+    add_2d(
+        &mut tensors,
+        "token_embd.weight".to_string(),
+        vocab_size,
+        n_embd,
+        1,
+    );
+    add_1d(&mut tensors, "output_norm.weight".to_string(), n_embd);
+    if !tied {
+        add_2d(
+            &mut tensors,
+            "output.weight".to_string(),
+            vocab_size,
+            n_embd,
+            2,
+        );
+    }
+    for i in 0..n_layer {
+        add_1d(&mut tensors, format!("blk.{i}.attn_norm.weight"), n_embd);
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.attn_q.weight"),
+            n_embd,
+            n_embd,
+            10 + i,
+        );
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.attn_k.weight"),
+            kv_dim,
+            n_embd,
+            20 + i,
+        );
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.attn_v.weight"),
+            kv_dim,
+            n_embd,
+            30 + i,
+        );
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.attn_output.weight"),
+            n_embd,
+            n_embd,
+            40 + i,
+        );
+        add_1d(&mut tensors, format!("blk.{i}.ffn_norm.weight"), n_embd);
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.ffn_gate.weight"),
+            ffn_hidden,
+            n_embd,
+            50 + i,
+        );
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.ffn_down.weight"),
+            n_embd,
+            ffn_hidden,
+            60 + i,
+        );
+        add_2d(
+            &mut tensors,
+            format!("blk.{i}.ffn_up.weight"),
+            ffn_hidden,
+            n_embd,
+            70 + i,
+        );
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&n_kv.to_le_bytes());
+    out.extend_from_slice(&kv_buf);
+
+    let mut rel_off = 0_usize;
+    for (name, ne, gt, data) in &tensors {
+        push_str(&mut out, name);
+        out.extend_from_slice(&(ne.len() as u32).to_le_bytes());
+        for &d in ne {
+            out.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&(*gt as u32).to_le_bytes());
+        out.extend_from_slice(&(rel_off as u64).to_le_bytes());
+        rel_off += data.len().div_ceil(32) * 32;
+    }
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    for (_, _, _, data) in &tensors {
+        out.extend_from_slice(data);
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+pub(crate) fn build_q4_dequantized_f32_gguf(src: &LlamaModel) -> Vec<u8> {
+    use minibrain_rs::quant::dequantize_row_slice;
+
+    let gf = src.gguf();
+    let b2u = build_bytes_to_unicode_strings();
+    let vocab_size = src.cfg.vocab_size;
+    let mut tokens = vec![String::new(); vocab_size];
+    let mut ttypes = vec![5_i32; vocab_size];
+    for i in 0..256 {
+        tokens[i] = b2u[i].clone();
+        ttypes[i] = 1;
+    }
+    tokens[256] = "<|endoftext|>".to_string();
+    ttypes[256] = 3;
+    tokens[257] = format!("{}{}", tokens[97], tokens[98]);
+    ttypes[257] = 1;
+    for (idx, tok) in tokens.iter_mut().enumerate().skip(258) {
+        *tok = format!("<|unused_{idx}|>");
+    }
+    let merges = vec![format!("{} {}", tokens[97], tokens[98])];
+
+    let mut kv_buf = Vec::new();
+    kv_str(&mut kv_buf, "general.architecture", "llama");
+    kv_str(&mut kv_buf, "general.name", "synthetic-test");
+    kv_u32(
+        &mut kv_buf,
+        "llama.context_length",
+        src.cfg.context_length as u32,
+    );
+    kv_u32(&mut kv_buf, "llama.embedding_length", src.cfg.n_embd as u32);
+    kv_u32(&mut kv_buf, "llama.block_count", src.cfg.n_layer as u32);
+    kv_u32(
+        &mut kv_buf,
+        "llama.feed_forward_length",
+        src.cfg.ffn_hidden as u32,
+    );
+    kv_u32(
+        &mut kv_buf,
+        "llama.attention.head_count",
+        src.cfg.n_head as u32,
+    );
+    kv_u32(
+        &mut kv_buf,
+        "llama.attention.head_count_kv",
+        src.cfg.n_kv_head as u32,
+    );
+    kv_f32(
+        &mut kv_buf,
+        "llama.attention.layer_norm_rms_epsilon",
+        src.cfg.rms_eps,
+    );
+    kv_f32(&mut kv_buf, "llama.rope.freq_base", src.cfg.rope_theta);
+    kv_u32(
+        &mut kv_buf,
+        "llama.rope.dimension_count",
+        src.cfg.rope_dim as u32,
+    );
+    kv_u32(&mut kv_buf, "llama.vocab_size", vocab_size as u32);
+    kv_str(&mut kv_buf, "tokenizer.ggml.model", "gpt2");
+    kv_str(&mut kv_buf, "tokenizer.ggml.pre", "gpt-2");
+    kv_str_array(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+    kv_i32_array(&mut kv_buf, "tokenizer.ggml.token_type", &ttypes);
+    kv_str_array(&mut kv_buf, "tokenizer.ggml.merges", &merges);
+    kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 256);
+    kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 256);
+    kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+    kv_bool(&mut kv_buf, "tokenizer.ggml.add_eos_token", false);
+    let n_kv = 21_u64;
+
+    let mut tensors: Vec<(String, Vec<usize>, GgmlType, Vec<u8>)> = Vec::new();
+    for name in &gf.tensor_order {
+        let tv = gf.tensor(name).unwrap();
+        let n_elems: usize = tv.ne.iter().product();
+        let mut f32_vals = vec![0.0_f32; n_elems];
+        dequantize_row_slice(tv.gtype, tv.bytes, &mut f32_vals);
+        let raw = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        tensors.push((name.clone(), tv.ne.to_vec(), GgmlType::F32, raw));
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&n_kv.to_le_bytes());
+    out.extend_from_slice(&kv_buf);
+    let mut rel_off = 0_usize;
+    for (name, ne, gt, data) in &tensors {
+        push_str(&mut out, name);
+        out.extend_from_slice(&(ne.len() as u32).to_le_bytes());
+        for &d in ne {
+            out.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&(*gt as u32).to_le_bytes());
+        out.extend_from_slice(&(rel_off as u64).to_le_bytes());
+        rel_off += data.len().div_ceil(32) * 32;
+    }
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    for (_, _, _, data) in &tensors {
+        out.extend_from_slice(data);
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+pub(crate) fn temp_gguf_path(name: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "minibrain_rs_test_{}_{name}.gguf",
+        std::process::id()
+    ));
+    p
+}
