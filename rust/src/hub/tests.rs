@@ -246,6 +246,8 @@ fn review_http_chat_body_uses_tuned_temperature_cap_and_system_prompt() {
         .unwrap();
     assert!(sys_t.contains("APPROVE or REJECT:"));
     assert!(!sys_t.contains("Reply clearly in Korean"));
+    assert!(!sys_t.contains("strictly in Korean"));
+    assert!(sys_t.contains("original prompt's language"));
     assert!(!sys_t.contains("/no_think"));
 
     // Non-thinking review peer (case-insensitive capability): 0.1 temperature, 512 cap, no-think.
@@ -275,7 +277,45 @@ fn review_http_chat_body_uses_tuned_temperature_cap_and_system_prompt() {
         .as_str()
         .unwrap();
     assert!(sys_f.contains("APPROVE or REJECT:"));
+    assert!(sys_f.contains("strictly in Korean"));
     assert!(sys_f.ends_with("/no_think"));
+
+    // Mixed review prompt: English Original prompt with Korean candidate must stay language-neutral.
+    let mixed_prompt = "### #1 task\nOriginal prompt:\nCompute 2+2.\n\nVerification criteria (fail-closed):\n1. Correctness\n\nCandidate output:\n답은 4입니다.";
+    let mixed_body =
+        build_http_chat_body_with_options(ollama, mixed_prompt, false, true, rev_think_opts);
+    let parsed_mixed = parse_json(&mixed_body).unwrap();
+    let sys_m = parsed_mixed.as_obj().unwrap()["messages"].as_arr().unwrap()[0]
+        .as_obj()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(!sys_m.contains("strictly in Korean"));
+    assert!(sys_m.contains("original prompt's language"));
+    assert!(!sys_m.contains("/no_think"));
+
+    // Japanese Original prompt with thinking enabled: strictly in Japanese, no /no_think.
+    let ja_prompt =
+        "### #2 task\nOriginal prompt:\n2+2を計算してください。\n\nVerification criteria:\n1. Correctness";
+    let ja_body = build_http_chat_body_with_options(ollama, ja_prompt, false, true, rev_think_opts);
+    let parsed_ja = parse_json(&ja_body).unwrap();
+    let sys_j = parsed_ja.as_obj().unwrap()["messages"].as_arr().unwrap()[0]
+        .as_obj()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys_j.contains("strictly in Japanese"));
+    assert!(!sys_j.contains("/no_think"));
+
+    // qwen3 auto-enables thinking on review (case-insensitive), staying no-think elsewhere.
+    assert!(peer_default_think_for_capability(ollama, "review"));
+    assert!(peer_default_think_for_capability(ollama, "REVIEW"));
+    assert!(!peer_default_think_for_capability(ollama, "general"));
+    assert!(!peer_default_think_for_capability(ollama, "code"));
+    assert!(peer_default_think_for_capability(reasoner, "general"));
+    let mut mlx = ollama.clone();
+    mlx.model = "mlx-community/Qwen3.5-4B-MLX-4bit".to_string();
+    assert!(!peer_default_think_for_capability(&mlx, "review"));
 
     // Smaller peer max_tokens is preserved (never inflated to the review cap).
     let mut tiny = ollama.clone();

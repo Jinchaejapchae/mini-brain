@@ -373,28 +373,31 @@ pub(super) fn probe_local_mlx_model() -> Option<String> {
     parse_openai_models_json(&body).into_iter().next()
 }
 
+fn detect_non_latin_language(text: &str) -> Option<&'static str> {
+    if text
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c))
+    {
+        return Some("Korean");
+    }
+    if text.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
+        return Some("Japanese");
+    }
+    if text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return Some("Chinese");
+    }
+    None
+}
+
 /// Build a concise system instruction ensuring the peer replies in the exact same language
 /// as the user's message (Korean, Japanese, Chinese, or any other language).
 pub fn language_instruction_for(prompt: &str) -> &'static str {
-    let has_hangul = prompt
-        .chars()
-        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c));
-    if has_hangul {
-        return "Reply clearly in Korean (한국어로 명확하고 자연스럽게 답하세요).";
+    match detect_non_latin_language(prompt) {
+        Some("Korean") => "Reply clearly in Korean (한국어로 명확하고 자연스럽게 답하세요).",
+        Some("Japanese") => "Reply clearly in Japanese (日本語で明確かつ自然に答えてください).",
+        Some("Chinese") => "Reply clearly in Chinese (请用中文清晰自然地回答).",
+        _ => "Reply clearly in the exact same language as the user's message.",
     }
-    let has_kana = prompt
-        .chars()
-        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
-    if has_kana {
-        return "Reply clearly in Japanese (日本語で明確かつ自然に答えてください).";
-    }
-    let has_cjk = prompt
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
-    if has_cjk {
-        return "Reply clearly in Chinese (请用中文清晰自然地回答).";
-    }
-    "Reply clearly in the exact same language as the user's message."
 }
 
 /// Extract assistant text from an OpenAI-compatible HTTP chat/completion JSON payload.
@@ -447,7 +450,34 @@ const REVIEW_FAST_TEMPERATURE: f32 = 0.1;
 const REVIEW_THINK_MAX_TOKENS: usize = 2048;
 const REVIEW_FAST_MAX_TOKENS: usize = 512;
 
-const REVIEW_SYSTEM_PROMPT: &str = "You are a strict, concise reviewer. Keep reasoning very brief and follow the exact output format: begin immediately with APPROVE or REJECT: (no markdown or preamble). Write any feedback in the original prompt's language.";
+const REVIEW_SYSTEM_PROMPT_BASE: &str = "You are a strict, concise reviewer. Keep reasoning very brief and follow the exact output format: begin immediately with the uppercase ASCII word APPROVE or REJECT: (no markdown or preamble).";
+
+fn extract_review_source_text(prompt: &str) -> &str {
+    if let Some((_, after)) = prompt.split_once("Original prompt:\n") {
+        if let Some((orig, _)) = after.split_once("\n\nVerification criteria") {
+            let trimmed = orig.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    prompt
+}
+
+fn review_system_prompt_for(prompt: &str, model: &str) -> String {
+    let lower_model = model.to_ascii_lowercase();
+    // DeepSeek-R1 can loop inside `<think>` when pinned to an explicit non-English language
+    // alongside English APPROVE/REJECT rules, so keep the language-neutral hint for it.
+    if !lower_model.contains("deepseek-r1") {
+        let source = extract_review_source_text(prompt);
+        if let Some(lang) = detect_non_latin_language(source) {
+            return format!(
+                "{REVIEW_SYSTEM_PROMPT_BASE} Write any feedback after the colon strictly in {lang}."
+            );
+        }
+    }
+    format!("{REVIEW_SYSTEM_PROMPT_BASE} Write any feedback in the original prompt's language.")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HttpChatOptions {
@@ -517,14 +547,14 @@ pub(super) fn build_http_chat_body_with_options(
     };
     let lower_model = peer.model.to_ascii_lowercase();
     let base_sys = if opts.review_mode {
-        REVIEW_SYSTEM_PROMPT
+        review_system_prompt_for(prompt, &peer.model)
     } else {
-        language_instruction_for(prompt)
+        language_instruction_for(prompt).to_string()
     };
     let sys_content = if !think && lower_model.contains("qwen3") {
         format!("{base_sys} /no_think")
     } else {
-        base_sys.to_string()
+        base_sys
     };
     let messages_json = format!(
         "[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]",

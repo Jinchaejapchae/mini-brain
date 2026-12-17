@@ -571,7 +571,8 @@ impl PeerHub {
             let notice = format_handoff_notice(&peer.name, &cap, prev_failed);
             on_event(HandoffStreamEvent::Status(&notice));
 
-            let think = think_override.unwrap_or_else(|| peer_default_think(peer));
+            let think =
+                think_override.unwrap_or_else(|| peer_default_think_for_capability(peer, &cap));
             let res = match peer.kind {
                 PeerKind::Cli => {
                     let r = call_cli_peer(peer, &rendered);
@@ -710,6 +711,14 @@ pub fn peer_default_think(peer: &PeerConfig) -> bool {
         || lower_model.contains("deepseek-r1")
         || lower_model.contains("qwq")
         || peer.capabilities.iter().any(|c| c == "deep-reasoning")
+}
+
+/// Thinking policy scoped to a resolved capability: `qwen3` defaults to fast no-think for
+/// everyday tasks, but enables low-effort thinking on `review` so it catches subtle errors.
+fn peer_default_think_for_capability(peer: &PeerConfig, capability: &str) -> bool {
+    peer_default_think(peer)
+        || (capability.trim().eq_ignore_ascii_case("review")
+            && peer.model.to_ascii_lowercase().starts_with("qwen3"))
 }
 
 pub fn format_handoff_result_json(res: &HandoffResult) -> String {
