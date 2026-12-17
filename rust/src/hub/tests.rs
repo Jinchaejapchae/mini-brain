@@ -1,6 +1,7 @@
 use super::transport::*;
 use super::*;
 use std::io::BufReader;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[test]
