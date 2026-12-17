@@ -88,11 +88,52 @@ pub fn contains_secret(text: &str) -> bool {
     false
 }
 
+fn is_student_peer(teacher: &str) -> bool {
+    let t = teacher.trim();
+    t.eq_ignore_ascii_case("local-minibrain") || t.eq_ignore_ascii_case("my-mlx")
+}
+
+fn has_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c))
+}
+
+fn is_kana(c: char) -> bool {
+    ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{FF66}'..='\u{FF9F}').contains(&c)
+}
+
+fn is_cyrillic(c: char) -> bool {
+    ('\u{0400}'..='\u{04FF}').contains(&c)
+}
+
+/// Reject unexpected Japanese kana or Cyrillic leakage in Korean answers unless the prompt itself
+/// included or explicitly asked about those scripts (e.g. a translation request).
+fn has_unexpected_script_leak(task: &str, visible_reply: &str) -> bool {
+    if !has_hangul(task) {
+        return false;
+    }
+    let lower = task.to_ascii_lowercase();
+    let allows_jp = task.chars().any(is_kana)
+        || task.contains("일본어")
+        || task.contains("일어")
+        || task.contains("히라가나")
+        || task.contains("가타카나")
+        || lower.contains("japanese");
+    if !allows_jp && visible_reply.chars().any(is_kana) {
+        return true;
+    }
+    let allows_cyr = task.chars().any(is_cyrillic)
+        || task.contains("러시아어")
+        || task.contains("키릴")
+        || lower.contains("russian");
+    !allows_cyr && visible_reply.chars().any(is_cyrillic)
+}
+
 /// Returns true if a `(handled_by, task, reply)` triple is suitable for knowledge distillation.
 pub fn should_distill(handled_by: &str, task: &str, reply: &str) -> bool {
     let teacher = handled_by.trim();
     if teacher.is_empty()
-        || teacher.eq_ignore_ascii_case("local-minibrain")
+        || is_student_peer(teacher)
         || teacher.to_ascii_lowercase().starts_with("cache(")
     {
         return false;
@@ -104,6 +145,9 @@ pub fn should_distill(handled_by: &str, task: &str, reply: &str) -> bool {
         return false;
     }
     if contains_secret(t) || contains_secret(r) {
+        return false;
+    }
+    if has_unexpected_script_leak(t, &visible) {
         return false;
     }
     true
@@ -246,6 +290,9 @@ pub fn search_distill_memory(path: &Path, query: &str, max_hits: usize) -> Vec<D
             .and_then(JsonVal::as_str)
             .unwrap_or("teacher")
             .to_string();
+        if is_student_peer(&teacher) {
+            continue;
+        }
         let Some(msgs) = obj.get("messages").and_then(JsonVal::as_arr) else {
             continue;
         };
@@ -267,7 +314,7 @@ pub fn search_distill_memory(path: &Path, query: &str, max_hits: usize) -> Vec<D
             continue;
         }
         let clean_a = strip_think_blocks(&a_text);
-        if clean_a.is_empty() {
+        if clean_a.is_empty() || has_unexpected_script_leak(&q_text, &clean_a) {
             continue;
         }
         let cand_q_grams = char_bigrams(&q_text);
@@ -424,5 +471,47 @@ mod tests {
             "질문",
             &format!("<think>{fake_sk}</think>\n충분히 긴 일반 답변 텍스트입니다.")
         ));
+    }
+
+    #[test]
+    fn distill_filter_blocks_student_my_mlx_and_script_leaks() {
+        assert!(!should_distill(
+            "my-mlx",
+            "학습 방법 알려줘",
+            "충분히 긴 학생 모델 응답이지만 교사로 저장하면 안 됩니다."
+        ));
+        assert!(!should_distill(
+            "ollama",
+            "학습 방법 알려줘",
+            "실제 대화나 ロール플레이를 활용해 보세요."
+        ));
+        assert!(!should_distill(
+            "ollama",
+            "검토 결과 알려줘",
+            "계산에 아рифмет적 오류가 있습니다."
+        ));
+        assert!(should_distill(
+            "ollama",
+            "안녕하세요를 일본어로 번역해줘",
+            "일본어로는 こんにちは라고 합니다."
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "minibrain_distill_poison_{}.jsonl",
+            std::process::id()
+        ));
+        let raw = concat!(
+            r#"{"messages":[{"role":"user","content":"학습 방법 알려줘"},{"role":"assistant","content":"널은 조사입니다"}],"teacher":"my-mlx"}"#,
+            "\n",
+            r#"{"messages":[{"role":"user","content":"학습 방법 알려줘"},{"role":"assistant","content":"ロール플레이로 연습하세요"}],"teacher":"ollama"}"#,
+            "\n",
+            r#"{"messages":[{"role":"user","content":"학습 방법 알려줘"},{"role":"assistant","content":"양질의 데이터를 모아 재학습하세요."}],"teacher":"claude"}"#,
+            "\n"
+        );
+        fs::write(&tmp, raw).unwrap();
+        let hits = search_distill_memory(&tmp, "학습 방법 알려줘", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].teacher, "claude");
+        let _ = fs::remove_file(&tmp);
     }
 }

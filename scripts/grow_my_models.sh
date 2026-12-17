@@ -18,6 +18,9 @@ MID_CKPT="$REPO_ROOT/runs/mid_ko_chat.pt"
 MID_GGUF="$REPO_ROOT/runs/mid_ko_chat_q8.gguf"
 MID_STEPS=40
 MLX_ITERS=120
+MIN_SAMPLES=20
+INCLUDE_VAULT_SFT=0
+FORCE=0
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
@@ -30,9 +33,12 @@ while [ $# -gt 0 ]; do
     --mid-gguf) MID_GGUF="${2:-}"; shift 2 ;;
     --mid-steps) MID_STEPS="${2:-}"; shift 2 ;;
     --mlx-iters) MLX_ITERS="${2:-}"; shift 2 ;;
+    --min-samples) MIN_SAMPLES="${2:-}"; shift 2 ;;
+    --include-vault-sft) INCLUDE_VAULT_SFT=1; shift 1 ;;
+    --force) FORCE=1; shift 1 ;;
     --dry-run) DRY_RUN=1; shift 1 ;;
     -h|--help)
-      echo "Usage: $0 [--target mlx|mid|both] [--distill FILE] [--vault DIR] [--mid-steps 40] [--mlx-iters 120] [--dry-run]"
+      echo "Usage: $0 [--target mlx|mid|both] [--distill FILE] [--vault DIR] [--include-vault-sft] [--min-samples 20] [--mid-steps 40] [--mlx-iters 120] [--force] [--dry-run]"
       exit 0
       ;;
     *) echo "[오류] 알 수 없는 옵션: $1" >&2; exit 1 ;;
@@ -77,7 +83,12 @@ if [ -n "$VAULT_DIR" ] && [ -d "$VAULT_DIR" ]; then
   "$PY_BIN" -m minibrain.posttrain_data --mode local-md --source-dir "$VAULT_DIR" --system-prompt compact --out "$VAULT_TMP"
 fi
 
-"$PY_BIN" - "$DISTILL_FILE" "$OUT_DATA_DIR" "$VAULT_TMP" <<'PY'
+VAULT_SFT_DIR=""
+if [ "$INCLUDE_VAULT_SFT" -eq 1 ] && [ -d "$REPO_ROOT/data/my_vault_sft" ]; then
+  VAULT_SFT_DIR="$REPO_ROOT/data/my_vault_sft"
+fi
+
+"$PY_BIN" - "$DISTILL_FILE" "$OUT_DATA_DIR" "$VAULT_TMP" "$VAULT_SFT_DIR" <<'PY'
 import json
 import random
 import sys
@@ -86,11 +97,14 @@ from pathlib import Path
 distill_path = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
 vault_tmp = Path(sys.argv[3]) if sys.argv[3] else None
+vault_sft_dir = Path(sys.argv[4]) if sys.argv[4] else None
 
 records = []
 seen = set()
 
-def load_jsonl(p: Path) -> None:
+STUDENT_PEERS = {"my-mlx", "local-minibrain"}
+
+def load_jsonl(p: Path, filter_students: bool = False) -> None:
     if not p.is_file():
         return
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -101,6 +115,10 @@ def load_jsonl(p: Path) -> None:
             obj = json.loads(line)
         except Exception:
             continue
+        if filter_students:
+            teacher = str(obj.get("teacher") or "").strip().lower()
+            if teacher in STUDENT_PEERS:
+                continue
         msgs = obj.get("messages")
         if not isinstance(msgs, list) or len(msgs) < 2:
             continue
@@ -110,10 +128,13 @@ def load_jsonl(p: Path) -> None:
         seen.add(key)
         records.append({"messages": msgs})
 
-load_jsonl(distill_path)
+load_jsonl(distill_path, filter_students=True)
 if vault_tmp:
     load_jsonl(vault_tmp / "train.jsonl")
     load_jsonl(vault_tmp / "valid.jsonl")
+if vault_sft_dir:
+    load_jsonl(vault_sft_dir / "train.jsonl")
+    load_jsonl(vault_sft_dir / "valid.jsonl")
 
 if not records:
     raise SystemExit("no valid ChatML records found to train on")
@@ -132,6 +153,7 @@ train_recs = records[val_n:] if len(records) > val_n else records
     "\n".join(json.dumps(r, ensure_ascii=False) for r in val_recs) + "\n",
     encoding="utf-8",
 )
+(out_dir / ".total_count").write_text(str(len(records)), encoding="utf-8")
 print(f"GROW_DATASET_READY total={len(records)} train={len(train_recs)} valid={len(val_recs)}")
 PY
 
@@ -162,8 +184,16 @@ if [ "$TARGET" = "mid" ] || [ "$TARGET" = "both" ]; then
   fi
 fi
 
+TOTAL_RECORDS="$(cat "$OUT_DATA_DIR/.total_count" 2>/dev/null || echo 0)"
+rm -f "$OUT_DATA_DIR/.total_count"
+
 if [ "$TARGET" = "mlx" ] || [ "$TARGET" = "both" ]; then
-  echo "[Grow Track B] Fine-tuning local @my-mlx on collected teacher data..."
+  if [ "$FORCE" -ne 1 ] && [ "$TOTAL_RECORDS" -lt "$MIN_SAMPLES" ]; then
+    echo "[Grow Track B] 중단: 학습 데이터가 ${TOTAL_RECORDS}건뿐입니다(최소 ${MIN_SAMPLES}건 필요 — 소량 과적합 방지)." >&2
+    echo "교사 모델(@claude/@ollama) 응답을 더 모으거나 --include-vault-sft (또는 --force)를 사용하세요." >&2
+    exit 4
+  fi
+  echo "[Grow Track B] Fine-tuning local @my-mlx on collected teacher data (${TOTAL_RECORDS} records)..."
   bash "$REPO_ROOT/scripts/finetune_mlx_mac.sh" \
     --data-dir "$OUT_DATA_DIR" \
     --iters "$MLX_ITERS"

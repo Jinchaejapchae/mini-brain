@@ -168,7 +168,8 @@ fn parse_openai_models_and_discover_my_mlx_peer() {
     assert_eq!(mlx.model, "runs/MiniBrain-Qwen3.5-4B-MLX");
     assert_eq!(mlx.url, "http://127.0.0.1:11435/v1/chat/completions");
     assert!(mlx.enabled);
-    assert!(mlx.priority > ollama.priority);
+    assert_eq!(mlx.priority, 66);
+    assert!(ollama.priority > mlx.priority);
     assert!(mlx.capabilities.iter().any(|c| c == "personal"));
 }
 
@@ -493,7 +494,9 @@ fn handoff_notice_covers_delegation_and_failover() {
 
 #[test]
 fn language_instruction_matches_prompt_language() {
-    assert!(language_instruction_for("하이").contains("Korean"));
+    let ko_instr = language_instruction_for("하이");
+    assert!(ko_instr.contains("Korean"));
+    assert!(ko_instr.contains("Japanese") && ko_instr.contains("honestly"));
     assert!(language_instruction_for("ㅋㅋㅋ").contains("Korean"));
     assert!(language_instruction_for("こんにちは").contains("Japanese"));
     assert!(language_instruction_for("你好").contains("Chinese"));
@@ -643,9 +646,9 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert_eq!(names(&local_only, "review"), vec!["ollama-reason"]);
     assert_eq!(names(&local_only, "planning"), vec!["ollama-reason"]);
 
-    // With a strong Ollama present, my-mlx (priority 72) omits direct `code` so fast everyday
-    // traffic (`general`/`writing`/`personal`) hits my-mlx first while `code`/`planning`/`review`
-    // route to ollama -> ollama-reason first and still fail over to my-mlx via the `personal` tier.
+    // With a strong qwen3 Ollama (68) present, my-mlx (66) sits behind ollama for `general` and
+    // `writing` (quality first), stays sole handler for `personal`, and omits direct `code` so
+    // `code`/`planning`/`review` route to ollama -> ollama-reason first and fail over to my-mlx.
     let with_mlx_tpl = PeerHub::discover_template_json_with_local(
         &["qwen3:8b".to_string(), "deepseek-r1:8b".to_string()],
         true,
@@ -659,9 +662,9 @@ fn planning_and_review_routing_template_and_fallbacks() {
     assert!(!mlx_peer.capabilities.iter().any(|c| c == "code"));
     assert_eq!(
         names(&with_mlx, "general"),
-        vec!["my-mlx", "ollama", "ollama-reason"]
+        vec!["ollama", "my-mlx", "ollama-reason"]
     );
-    assert_eq!(names(&with_mlx, "writing"), vec!["my-mlx", "ollama"]);
+    assert_eq!(names(&with_mlx, "writing"), vec!["ollama", "my-mlx"]);
     assert_eq!(names(&with_mlx, "personal"), vec!["my-mlx"]);
     assert_eq!(
         names(&with_mlx, "code"),
@@ -676,7 +679,7 @@ fn planning_and_review_routing_template_and_fallbacks() {
         vec!["ollama", "ollama-reason", "my-mlx"]
     );
 
-    // Without a strong installed Ollama model, my-mlx retains direct `code`.
+    // Without a strong installed Ollama model, my-mlx retains direct `code` and outranks ollama (60).
     let weak_tpl = PeerHub::discover_template_json_with_local(
         &["qwen2.5:3b".to_string()],
         true,
@@ -684,7 +687,9 @@ fn planning_and_review_routing_template_and_fallbacks() {
     );
     let weak_hub = PeerHub::from_json(&weak_tpl).unwrap();
     let weak_mlx = weak_hub.peers.iter().find(|p| p.name == "my-mlx").unwrap();
+    let weak_ollama = weak_hub.peers.iter().find(|p| p.name == "ollama").unwrap();
     assert!(weak_mlx.capabilities.iter().any(|c| c == "code"));
+    assert!(weak_mlx.priority > weak_ollama.priority);
 
     let pn = format_handoff_notice("claude", "planning", None);
     assert!(pn.contains("@claude") && pn.contains("계획"));

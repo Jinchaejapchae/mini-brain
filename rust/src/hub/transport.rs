@@ -424,7 +424,7 @@ fn detect_non_latin_language(text: &str) -> Option<&'static str> {
 /// as the user's message (Korean, Japanese, Chinese, or any other language).
 pub fn language_instruction_for(prompt: &str) -> &'static str {
     match detect_non_latin_language(prompt) {
-        Some("Korean") => "Reply clearly in Korean (한국어로 명확하고 자연스럽게 답하세요).",
+        Some("Korean") => "Reply clearly in Korean only (한국어로만 명확하고 자연스럽게 답하세요). Do not mix in Japanese, Chinese, or Cyrillic characters unless explicitly asked. If you cannot access the internet, YouTube, or external tools, say so honestly instead of guessing.",
         Some("Japanese") => "Reply clearly in Japanese (日本語で明確かつ自然に答えてください).",
         Some("Chinese") => "Reply clearly in Chinese (请用中文清晰自然地回答).",
         _ => "Reply clearly in the exact same language as the user's message.",

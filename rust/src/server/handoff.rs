@@ -292,12 +292,19 @@ pub(super) fn handle_handoff(
         let complexity = classify_complexity(task, target_capability.as_deref());
         if complexity != TaskComplexity::Complex {
             // Prefer $0 local HTTP/Ollama peer if enabled; otherwise handle Simple tasks locally on MiniBrain.
+            let probe_pkt = HandoffPacket {
+                task: task.to_string(),
+                context_summary: String::new(),
+                requested_peer: None,
+                target_capability: target_capability.clone(),
+                source_agent: model.cfg.name.clone(),
+            };
             let local_peer = cfg
                 .peers
-                .peers
-                .iter()
-                .filter(|p| p.enabled && peer_cost_tier(p) == PeerCostTier::LocalFree)
-                .max_by_key(|p| p.priority)
+                .select_candidates(&probe_pkt)
+                .1
+                .into_iter()
+                .find(|p| peer_cost_tier(p) == PeerCostTier::LocalFree)
                 .map(|p| p.name.clone());
             if let Some(lp) = local_peer {
                 routed_peer = Some(lp);

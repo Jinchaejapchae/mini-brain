@@ -465,7 +465,7 @@ impl PeerHub {
             .filter(|m| !m.is_empty())
             .map(|m| {
                 format!(
-                    ",\n    {{\n      \"name\": \"my-mlx\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11435/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {mlx_caps},\n      \"priority\": 72,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": true\n    }}",
+                    ",\n    {{\n      \"name\": \"my-mlx\",\n      \"kind\": \"http\",\n      \"url\": \"http://127.0.0.1:11435/v1/chat/completions\",\n      \"model\": \"{}\",\n      \"capabilities\": {mlx_caps},\n      \"priority\": 66,\n      \"max_tokens\": 4096,\n      \"timeout_sec\": 180,\n      \"enabled\": true\n    }}",
                     json_escape(m)
                 )
             })
