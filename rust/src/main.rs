@@ -31,7 +31,7 @@ pub(crate) fn print_usage() {
   minibrain-rs chat --model <path> [--peers <peers.json>] [--board <board.json>] [--plan-mode rule|llm|board] [--planner <peer>] [--plan-strict] [--review] [--system default|compact|TEXT] [--raw] [sampling options]
   minibrain-rs serve --model <path> [--peers <peers.json>] [--vault <dir>] [--distill <jsonl>] [--board <board.json>] [--auto-shutdown] [--host 127.0.0.1] [--port 8080] [--raw] [--allow-remote]
   minibrain-rs mcp --model <path> [--peers <peers.json>] [--board <board.json>] [--threads T] [--ctx C] [--seed S] [--raw]
-  minibrain-rs peers init [--out minibrain.peers.json]
+  minibrain-rs peers init [--out minibrain.peers.json] [--force]
   minibrain-rs peers list --peers <peers.json>
   minibrain-rs handoff --model <path> [--peers <peers.json>] --task <str> [--peer <name>] [--capability <cap>] [--context <str>] [--json]
   minibrain-rs orchestrate --model <path> [--peers <peers.json>] --task <str> [--context <str>] [--max-subtasks N] [--sequential] [--plan-mode rule|llm|board] [--planner <peer>] [--plan-strict] [--review] [--board <board.json> [--workers N] [--max-attempts N]] [--json]

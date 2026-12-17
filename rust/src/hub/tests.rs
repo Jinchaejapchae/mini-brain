@@ -6,8 +6,11 @@ use std::time::Duration;
 #[test]
 fn infer_capability_and_at_mention() {
     assert_eq!(infer_capability("Rust 코드 버그 고쳐줘"), "code");
+    assert_eq!(infer_capability("Python 함수 작성해줘"), "code");
     assert_eq!(infer_capability("최신 논문 검색해줘"), "research");
     assert_eq!(infer_capability("아키텍처 설계 분석해줘"), "deep-reasoning");
+    assert_eq!(infer_capability("점검 공지 작성해줘"), "writing");
+    assert_eq!(infer_capability("draft a short email"), "writing");
     assert_eq!(infer_capability("안녕 반가워"), "general");
 
     assert_eq!(

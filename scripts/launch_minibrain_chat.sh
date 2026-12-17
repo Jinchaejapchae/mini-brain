@@ -121,6 +121,42 @@ echo "[MiniBrain] Press Ctrl+C to stop."
   done
 ) &
 
+MLX_PORT="${MINIBRAIN_MLX_PORT:-11435}"
+if [[ "${MINIBRAIN_AUTO_MLX:-0}" == "1" ]] \
+  && [[ -d "${REPO_DIR}/runs/MiniBrain-Qwen3.5-4B-MLX" ]] \
+  && ! curl -fsS --connect-timeout 1 "http://127.0.0.1:${MLX_PORT}/v1/models" >/dev/null 2>&1; then
+  MLX_LOG="${TMPDIR:-/tmp}/minibrain-mlx.log"
+  echo "[MiniBrain] Starting MLX peer on port ${MLX_PORT} (log: ${MLX_LOG})"
+  nohup bash "${REPO_DIR}/scripts/serve_mlx_peer.sh" --port "${MLX_PORT}" >"${MLX_LOG}" 2>&1 &
+fi
+
+if [[ "${MINIBRAIN_WARMUP:-1}" != "0" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${PEERS_JSON}" ]]; then
+  KEEP_ALIVE="${MINIBRAIN_OLLAMA_KEEP_ALIVE:-30m}"
+  (
+    eval "$(
+      PEERS_JSON="${PEERS_JSON}" KEEP_ALIVE="${KEEP_ALIVE}" python3 - << 'PY' 2>/dev/null || true
+import json, os, shlex
+with open(os.environ["PEERS_JSON"], encoding="utf-8") as f:
+    peers = json.load(f).get("peers", [])
+by = {p.get("name"): p for p in peers if p.get("enabled")}
+ol = by.get("ollama", {}).get("model", "").strip()
+mx = by.get("my-mlx", {}).get("model", "").strip()
+if ol:
+    print("WARM_OLLAMA=" + shlex.quote(json.dumps({"model": ol, "prompt": "", "keep_alive": os.environ["KEEP_ALIVE"], "stream": False})))
+if mx:
+    print("WARM_MLX=" + shlex.quote(json.dumps({"model": mx, "messages": [{"role": "user", "content": "."}], "max_tokens": 1, "temperature": 0, "stream": False, "chat_template_kwargs": {"enable_thinking": False}})))
+PY
+    )"
+    if [[ -n "${WARM_OLLAMA:-}" ]] && curl -fsS --connect-timeout 1 "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
+      curl -fsS --connect-timeout 1 --max-time 60 -H "Content-Type: application/json" -d "${WARM_OLLAMA}" "http://127.0.0.1:11434/api/generate" >/dev/null 2>&1 &
+    fi
+    if [[ -n "${WARM_MLX:-}" ]] && curl -fsS --connect-timeout 1 "http://127.0.0.1:${MLX_PORT}/v1/models" >/dev/null 2>&1; then
+      curl -fsS --connect-timeout 1 --max-time 60 -H "Content-Type: application/json" -d "${WARM_MLX}" "http://127.0.0.1:${MLX_PORT}/v1/chat/completions" >/dev/null 2>&1 &
+    fi
+    wait
+  ) >/dev/null 2>&1 &
+fi
+
 DISTILL_FILE="${MINIBRAIN_DISTILL:-${REPO_DIR}/data/distill/collected.jsonl}"
 DISTILL_ARGS=(--distill "${DISTILL_FILE}")
 

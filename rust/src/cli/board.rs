@@ -412,21 +412,28 @@ pub(crate) fn cmd_board(args: &[String]) -> Result<(), String> {
                 raw_mode: false,
                 ignore_eos: false,
             };
+            const MIN_IDLE_POLL_MS: u64 = 25;
+            const MAX_IDLE_POLL_MS: u64 = 250;
             let mut processed = 0usize;
             let mut idle_since = Instant::now();
+            let mut idle_poll_ms = MIN_IDLE_POLL_MS;
             loop {
                 let claimed = match group.as_deref() {
                     Some(g) => board.claim_in_group(&me, g, lease_ms)?,
                     None => board.claim(&me, lease_ms)?,
                 };
                 let Some(t) = claimed else {
-                    if once
-                        || (idle_exit_ms > 0
-                            && idle_since.elapsed().as_millis() as u64 >= idle_exit_ms)
-                    {
+                    let elapsed_ms = idle_since.elapsed().as_millis() as u64;
+                    if once || (idle_exit_ms > 0 && elapsed_ms >= idle_exit_ms) {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let sleep_ms = if idle_exit_ms > 0 {
+                        idle_poll_ms.min(idle_exit_ms.saturating_sub(elapsed_ms).max(1))
+                    } else {
+                        idle_poll_ms
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    idle_poll_ms = (idle_poll_ms * 2).min(MAX_IDLE_POLL_MS);
                     continue;
                 };
                 let requested_peer = if t.preferred_agent.is_some() {
@@ -493,6 +500,7 @@ pub(crate) fn cmd_board(args: &[String]) -> Result<(), String> {
                 }
                 processed += 1;
                 idle_since = Instant::now();
+                idle_poll_ms = MIN_IDLE_POLL_MS;
                 if once {
                     break;
                 }

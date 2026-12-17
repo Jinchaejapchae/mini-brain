@@ -369,6 +369,7 @@ pub fn select_best_mlx_model(ids: &[String]) -> Option<String> {
 pub(super) fn probe_loopback_http_get(port: u16, path: &str) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_nodelay(true);
     let io_timeout = Duration::from_millis(350);
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
@@ -735,6 +736,7 @@ pub(super) fn send_http_chat_request(
     let addr = format!("{host}:{port}");
     let mut stream = TcpStream::connect(&addr)
         .map_err(|e| format!("failed connecting to http peer {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let timeout = Duration::from_secs(peer.timeout_sec);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));

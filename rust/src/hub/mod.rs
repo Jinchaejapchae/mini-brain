@@ -199,6 +199,27 @@ pub fn infer_capability(task: &str) -> &'static str {
     {
         return "deep-reasoning";
     }
+    if lower.contains("write")
+        || lower.contains("draft")
+        || lower.contains("email")
+        || lower.contains("essay")
+        || lower.contains("summarize")
+        || lower.contains("summary")
+        || lower.contains("translate")
+        || lower.contains("proofread")
+        || task.contains("작성")
+        || task.contains("초안")
+        || task.contains("요약")
+        || task.contains("번역")
+        || task.contains("교정")
+        || task.contains("이메일")
+        || task.contains("메일")
+        || task.contains("공지")
+        || task.contains("문서화")
+        || task.contains("글쓰기")
+    {
+        return "writing";
+    }
     "general"
 }
 
@@ -389,12 +410,15 @@ impl PeerHub {
     /// (`127.0.0.1:11435/v1/models`).
     pub fn discover_template_json() -> String {
         let ollama_ok = command_on_path("ollama");
-        let installed = if ollama_ok {
-            probe_local_ollama_models()
-        } else {
-            Vec::new()
-        };
-        let mlx_model = probe_local_mlx_model();
+        let (installed, mlx_model) = std::thread::scope(|s| {
+            let ollama_handle = ollama_ok.then(|| s.spawn(probe_local_ollama_models));
+            let mlx_handle = s.spawn(probe_local_mlx_model);
+            let installed = ollama_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let mlx_model = mlx_handle.join().ok().flatten();
+            (installed, mlx_model)
+        });
         Self::discover_template_json_with_local(&installed, ollama_ok, mlx_model.as_deref())
     }
 
