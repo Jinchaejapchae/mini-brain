@@ -2813,7 +2813,15 @@ fn http_server_concurrent_board_callback_and_ui_markup() {
     );
     let ui = send_raw("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(ui.starts_with("HTTP/1.1 200"), "{ui}");
-    for needle in ["boardBadge", "boardPanel", "planMode", "reviewMode"] {
+    for needle in [
+        "boardBadge",
+        "boardPanel",
+        "planMode",
+        "reviewMode",
+        "boardStatusFilter",
+        "boardGroupFilter",
+        "boardAddForm",
+    ] {
         assert!(ui.contains(needle), "Web UI missing {needle}");
     }
 
@@ -2969,5 +2977,194 @@ fn agent_config_board_and_mcp_orchestrate_plan_mode() {
     );
     assert_eq!(po.get("subtask_count").and_then(JsonVal::as_f64), Some(2.0));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_server_returns_503_when_concurrency_cap_exceeded() {
+    use minibrain_rs::hub::PeerHub;
+    use minibrain_rs::server::{parse_json, serve_with_listener, JsonVal, ServeConfig};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let bytes = build_synthetic_llama_gguf(GgmlType::Q4_0, true);
+    let gf = GgufFile::from_bytes(bytes).unwrap();
+    let model = Arc::new(LlamaModel::from_gguf(gf, None).unwrap());
+    let tok = Arc::new(Tokenizer::from_gguf(model.gguf()).unwrap());
+
+    let dir = std::env::temp_dir().join(format!("minibrain_http_cap_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let board_path = dir.join("board.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_bg, model_bg, tok_bg, bp_bg) = (
+        Arc::clone(&stop),
+        Arc::clone(&model),
+        Arc::clone(&tok),
+        board_path.clone(),
+    );
+    let handle = thread::spawn(move || {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            threads: 1,
+            default_raw: false,
+            allow_remote: false,
+            seed: 42,
+            peers: PeerHub::empty(),
+            vault_dir: None,
+            distill_path: None,
+            board_path: Some(bp_bg),
+            auto_shutdown: false,
+        };
+        serve_with_listener(listener, &model_bg, &tok_bg, &cfg, &stop_bg).unwrap();
+    });
+
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::ConnectionReset && !buf.is_empty() =>
+                {
+                    break;
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        String::from_utf8(buf).unwrap()
+    };
+    let post_json = |path: &str, body: &str| -> String {
+        send_raw(&format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    };
+
+    // 1. Verify 503 when 32 idle connections hold all worker slots.
+    let mut idle: Vec<TcpStream> = Vec::with_capacity(32);
+    for _ in 0..32 {
+        idle.push(TcpStream::connect(addr).unwrap());
+    }
+    let mut got_503 = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let r = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        if r.starts_with("HTTP/1.1 503 Service Unavailable") {
+            got_503 = r;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        got_503.starts_with("HTTP/1.1 503 Service Unavailable")
+            && got_503.contains("too many concurrent requests"),
+        "expected 503 under 32 idle sockets, last: {got_503:?}"
+    );
+
+    drop(idle);
+    let mut recovered = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let r = send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        if r.starts_with("HTTP/1.1 200") {
+            recovered = r;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        recovered.starts_with("HTTP/1.1 200"),
+        "expected 200 after releasing idle sockets, last: {recovered:?}"
+    );
+
+    // 2. Verify optional auto_claim on POST /v1/board/tasks/<id>/review.
+    let add_r = post_json(
+        "/v1/board/tasks",
+        r#"{"prompt":"implement feature","capability":"code","needs_review":true}"#,
+    );
+    assert!(add_r.starts_with("HTTP/1.1 200"), "{add_r}");
+    let tid = parse_json(add_r.split_once("\r\n\r\n").unwrap().1)
+        .unwrap()
+        .as_obj()
+        .unwrap()
+        .get("id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+    let cl = post_json(
+        "/v1/board/claim",
+        r#"{"agent":"coder","capabilities":["code"]}"#,
+    );
+    assert!(cl.starts_with("HTTP/1.1 200"), "{cl}");
+    let comp = post_json(
+        &format!("/v1/board/tasks/{tid}/complete"),
+        r#"{"agent":"coder","result":"done"}"#,
+    );
+    assert!(comp.starts_with("HTTP/1.1 200"), "{comp}");
+    let rid = parse_json(comp.split_once("\r\n\r\n").unwrap().1)
+        .unwrap()
+        .as_obj()
+        .unwrap()
+        .get("review_task_id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+
+    // Without auto_claim, reviewing a pending review task still returns 409 (backward-compatible).
+    let no_auto = post_json(
+        &format!("/v1/board/tasks/{rid}/review"),
+        r#"{"agent":"web-ui","approved":true}"#,
+    );
+    assert!(no_auto.starts_with("HTTP/1.1 409"), "{no_auto}");
+
+    // With auto_claim: true, pending review task is claimed and approved atomically.
+    let with_auto = post_json(
+        &format!("/v1/board/tasks/{rid}/review"),
+        r#"{"agent":"web-ui","approved":true,"feedback":"lgtm","auto_claim":true}"#,
+    );
+    assert!(
+        with_auto.starts_with("HTTP/1.1 200") && with_auto.contains("\"approved\":true"),
+        "{with_auto}"
+    );
+
+    // If another agent holds a live lease on a review task, auto_claim returns 409 without stealing it.
+    let add2 = post_json(
+        "/v1/board/tasks",
+        &format!(r#"{{"prompt":"review again","capability":"review","deps":[{tid}]}}"#),
+    );
+    let rid2 = parse_json(add2.split_once("\r\n\r\n").unwrap().1)
+        .unwrap()
+        .as_obj()
+        .unwrap()
+        .get("id")
+        .and_then(JsonVal::as_f64)
+        .unwrap() as u64;
+    let cl2 = post_json(
+        "/v1/board/claim",
+        r#"{"agent":"other","capabilities":["review"]}"#,
+    );
+    assert!(cl2.starts_with("HTTP/1.1 200"), "{cl2}");
+    let steal = post_json(
+        &format!("/v1/board/tasks/{rid2}/review"),
+        r#"{"agent":"web-ui","approved":true,"auto_claim":true}"#,
+    );
+    assert!(steal.starts_with("HTTP/1.1 409"), "{steal}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

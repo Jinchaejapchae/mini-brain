@@ -81,7 +81,7 @@ BoardTask
 3. **우선순위**: `preferred_agent`가 나인 작업 먼저 → 성적표(`scorecard`)의 `(agent, capability)` 점수 내림차순(미기록은 기본 0.5) → id가 작은(오래된) 작업.
 4. 고른 작업을 `running`으로 바꾸고 `assignee`, `lease_until_ms = now + lease`, `started_ms = now`, `attempts += 1`.
 
-에이전트 능력이 비어 있거나 `all`이면 모든 능력을 받는다 (`PeerConfig.capabilities`와 같은 규칙).
+에이전트 능력이 비어 있거나 `all`이면 모든 능력을 받는다 (`PeerConfig.capabilities`와 같은 규칙). 특정 작업 ID를 지정해 임대해야 하는 경우(예: 웹 UI의 `승인`/`반려`)에는 `claim_by_id`를 쓰며, 만료 임대를 먼저 회수한 뒤 다른 에이전트가 살아 있는 임대를 쥐고 있으면 `lease lost` 오류를 돌려준다.
 
 ### complete / fail / heartbeat
 
@@ -212,14 +212,18 @@ minibrain-rs serve --model low-q4.gguf --peers minibrain.peers.json --board $B -
 | `POST /v1/board/tasks/<id>/complete` | 완료 보고 (`executed_by`, `cost_usd`, 반환에 `review_task_id`) |
 | `POST /v1/board/tasks/<id>/fail` | 실패 보고 (`executed_by`, `cost_usd`) |
 | `POST /v1/board/tasks/<id>/requeue` | `failed`/`done` 재대기 (`feedback` 선택) |
-| `POST /v1/board/tasks/<id>/review` | 검토 판정 제출 (`approved`, `feedback`, `cost_usd`) |
+| `POST /v1/board/tasks/<id>/review` | 검토 판정 제출 (`approved`, `feedback`, `cost_usd`, 선택 `auto_claim`: 기본 `false`) |
 | `GET /v1/board/scorecard` | `(agent, capability)` 성적표 조회 |
+
+`POST /v1/board/tasks/<id>/review`에 `auto_claim: true`를 넘기면 `pending`(또는 임대 만료) 상태인 해당 검토 작업을 `claim_by_id`로 먼저 임대한 뒤 판정을 제출한다(다른 에이전트가 유효한 임대를 보유 중이면 `409 Conflict`, 제출 실패 시 새로 잡은 임대만 반납). `auto_claim`을 생략하거나 `false`로 두면 기존처럼 이미 `running`이며 소유자가 일치해야 한다.
 
 `POST /v1/orchestrate`도 `plan_mode` (`"rule"` \| `"llm"` \| `"board"`), `planner`, `plan_strict`, `use_board`(`board`), `workers`, `max_attempts`, `review`, `timeout_ms`를 지원한다. 기본값(`plan_mode: "rule"`, `use_board: false`, `review: false`)은 기존 응답 JSON을 그대로 유지한다.
 
-`serve_with_listener`는 `std::thread::scope`로 요청을 동시 처리한다(동시 요청 상한 32건, 초과 시 `503 Service Unavailable`). 로컬 모델 추론(`InferenceSession`)만 `Mutex`로 직렬화하고 `kv_cache_bytes`는 `AtomicUsize`로 추적하므로, `POST /v1/orchestrate`가 외부 피어를 기다리는 동안에도 `/health`와 `/v1/board/*`가 막히지 않으며 `plan_mode: "board"`나 A2A 피어가 **같은** 서버의 `/v1/board/*`로 안전하게 역호출할 수 있다.
+HTTP 서버는 `rust/src/server/` 아래 4개 파일(`mod.rs`, `json.rs`, `board.rs`, `ui.html`)로 나뉘며 `crate::server::*` 공개 API는 그대로 유지된다. `serve_with_listener`는 `std::thread::scope`로 요청을 동시 처리한다(동시 요청 상한 32건, 초과 시 `503 Service Unavailable`). 로컬 모델 추론(`InferenceSession`)만 `Mutex`로 직렬화하고 `kv_cache_bytes`는 `AtomicUsize`로 추적하므로, `POST /v1/orchestrate`가 외부 피어를 기다리는 동안에도 `/health`와 `/v1/board/*`가 막히지 않으며 `plan_mode: "board"`나 A2A 피어가 **같은** 서버의 `/v1/board/*`로 안전하게 역호출할 수 있다.
 
-`scripts/launch_minibrain_chat.sh`는 기본적으로 `--board minibrain.board.json`을 넘긴다(`MINIBRAIN_BOARD`로 경로 변경, `MINIBRAIN_BOARD=""`로 비활성화). 웹 UI(`GET /`)는 `board_enabled: true`일 때 헤더에 작업판 배지와 팝오버(작업 목록·재시도·성적표 탭, `@team`/`/plan`용 `plan_mode` 선택 및 자동 검토 토글)를 표시한다.
+`peers init` 기본 템플릿은 `claude`, `antigravity`, `gemini`, `ollama-reason`에 `planning`·`review`를, `codex`에 `review`를 포함한다. 기존 설정처럼 활성 피어 중 `planning`이나 `review`(또는 `all`/빈 능력)를 직접 선언한 항목이 없으면 `PeerHub::select_candidates`와 `select_scorecard_peer`가 `capability_fallbacks`(`deep-reasoning` → `code`) 순으로 폴백한다(`general` 전용 피어는 제외).
+
+`scripts/launch_minibrain_chat.sh`와 `scripts/launch_minibrain_chat.bat` 모두 기본적으로 `--board minibrain.board.json`, `--distill data/distill/collected.jsonl`, `--auto-shutdown`을 넘긴다(`MINIBRAIN_BOARD`/`MINIBRAIN_DISTILL`로 경로 변경, `MINIBRAIN_BOARD=""`로 작업판 비활성화, `MINIBRAIN_AUTO_SHUTDOWN=0`으로 자동 종료 비활성화). 웹 UI(`GET /`)는 `board_enabled: true`일 때 헤더에 작업판 배지와 팝오버를 표시하며, 작업 목록의 상태·그룹 필터, `+ 작업` 수동 추가 폼, 클릭해서 여는 작업 상세 드로어(프롬프트·의존·그룹·피드백·결과·오류, 2초 폴링 중 유지), 준비된 검토 작업의 `승인`/`반려` 버튼(`auto_claim` 사용), 인라인 오류 배너, 성적표 탭, `localStorage`(`minibrain-board-opts-v1`)에 저장되는 `planMode`/`reviewMode`를 제공한다.
 
 ### MCP
 
@@ -234,15 +238,16 @@ Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일�
 | 개선 | 상태 및 구현 위치 |
 | --- | --- |
 | **1. LLM 계획** | **구현 완료** (`rust/src/grammar.rs`, `rust/src/planner.rs`). `orchestrate --plan-mode llm`은 로컬 모델을 `PLAN_GBNF` 문법으로 제한해 `[{title,prompt,capability,deps:[인덱스]}]` JSON을 생성하고 `validate_plan` → `run_plan_on_board`로 실행한다. `--plan-mode board [--planner <peer>]`는 `capability="planning"` 작업을 작업판에 올려 피어나 외부 워커가 계획을 짜게 하며, 파싱·검증 실패 시 `--plan-strict`가 없으면 규칙 기반 분해로 폴백한다. |
-| **4. 검토 에이전트** | **구현 완료** (`rust/src/board.rs`, `orchestrator.rs`, `planner.rs`, `main.rs`, `mcp.rs`, `server.rs`). 파일 형식을 v2로 올렸고(v1 호환), `needs_review: true`인 작업이 `done`이 되면 `capability="review"`, `deps=[원본]` 검토 작업을 최대 3회 자동 생성한다. `requeue`는 `done`/`failed` 모두 허용하며 `feedback`을 다음 실행 프롬프트에 첨부한다. `submit_review`와 `parse_review_verdict`로 승인·반려를 처리한다. |
-| **5. 성적표 분배** | **구현 완료** (`rust/src/cost.rs`, `board.rs`, `orchestrator.rs`, `main.rs`, `mcp.rs`, `server.rs`). `AgentScorecard`가 `(agent, capability)`별 성공/실패·총 소요 시간·총 비용을 v2 작업판 안에 영속화하고, 라플라스 스무딩과 지연/비용 패널티(각 최대 0.10)를 적용한 `[0, 1]` 점수로 `claim` 우선순위와 `run_plan_on_board` 피어 선택을 결정한다. |
+| **4. 검토 에이전트** | **구현 완료** (`rust/src/board.rs`, `orchestrator.rs`, `planner.rs`, `main.rs`, `mcp.rs`, `server/`). 파일 형식을 v2로 올렸고(v1 호환), `needs_review: true`인 작업이 `done`이 되면 `capability="review"`, `deps=[원본]` 검토 작업을 최대 3회 자동 생성한다. `requeue`는 `done`/`failed` 모두 허용하며 `feedback`을 다음 실행 프롬프트에 첨부한다. `submit_review`와 `parse_review_verdict`로 승인·반려를 처리한다. |
+| **5. 성적표 분배** | **구현 완료** (`rust/src/cost.rs`, `board.rs`, `orchestrator.rs`, `main.rs`, `mcp.rs`, `server/`). `AgentScorecard`가 `(agent, capability)`별 성공/실패·총 소요 시간·총 비용을 v2 작업판 안에 영속화하고, 라플라스 스무딩과 지연/비용 패널티(각 최대 0.10)를 적용한 `[0, 1]` 점수로 `claim` 우선순위와 `run_plan_on_board` 피어 선택을 결정한다. |
 | **3. git worktree** | 규약 사항: 코드 작업의 `result`에 브랜치 이름을 남기고, 합치기는 "테스트 통과" 검토 작업을 `deps`로 둔다. 작업판 쪽 변경은 필요 없다. |
-| **HTTP & `/v1/orchestrate`** | **구현 완료** (`rust/src/server.rs`, `main.rs`). `serve --board`로 `/v1/board/*` REST API와 `/health`·`agent.json` 메타데이터를 노출하고, `POST /v1/orchestrate`에 `plan_mode`·`review`·`use_board` 등을 공용 `planner::resolve_plan`으로 연결했다. |
+| **HTTP & `/v1/orchestrate`** | **구현 완료** (`rust/src/server/{mod.rs,json.rs,board.rs,ui.html}`, `main.rs`). `serve --board`로 `/v1/board/*` REST API와 `/health`·`agent.json` 메타데이터를 노출하고, `POST /v1/orchestrate`에 `plan_mode`·`review`·`use_board` 등을 공용 `planner::resolve_plan`으로 연결했다. |
 
 ## 8. 테스트
 
 - `cost.rs`: `AgentScorecard` 지표 누적·순위·JSON 왕복.
-- `board.rs`: 의존 순서, 능력 매칭과 선호 에이전트, 임대 만료 후 이어받기와 늦은 보고 거절,
+- `hub.rs`: `peers init` 템플릿의 `planning`/`review` 능력, `deep-reasoning` → `code` 폴백(전용 피어 우선, `general` 제외), 핸드오프 안내문.
+- `board.rs`: 의존 순서, 능력 매칭과 선호 에이전트, `claim_by_id`(의존·임대 충돌·만료), 임대 만료 후 이어받기와 늦은 보고 거절,
   재시도 → 영구 실패 → 연쇄 실패 → `requeue` 복구, 마지막 시도에서 임대 만료, 스레드 8개 동시 claim(중복 0),
   파일 핸들 6개 동시 claim과 재시작 후 유지, 죽은 잠금 정리와 살아 있는 잠금 대기, 깨진 파일 거절,
   v1 파일 로드 및 v2 업그레이드, 자동 검토 생성·반려 피드백·3회 상한, 성적표 기반 claim 우선순위, `parse_review_verdict`.
@@ -250,5 +255,6 @@ Claude Code·Gemini CLI 같은 외부 에이전트가 이 도구로 직접 일�
 - `orchestrator.rs`: 선행 결과 전달, 일시 오류 재시도, 영구 실패 보고, 자동 검토 반려 → 피드백 재시도 → 승인 및 성적표 집계.
 - `mcp.rs`: 도구 목록(6/15개) 및 `minibrain_orchestrate` 확장 스키마, claim·complete·fail·list·requeue·review·scorecard 왕복.
 - `tests/integration.rs`: 프로세스 8개 동시 `board claim`, 남의 임대로 `complete` 거절, `work --once`, `orchestrate --board` / `--plan-mode`,
-  HTTP `/v1/board/*` CRUD·검토·성적표·비활성 `400`·`POST /v1/orchestrate` `plan_mode` 및 폴백,
+  HTTP `/v1/board/*` CRUD·검토(`auto_claim` 포함)·성적표·비활성 `400`·`POST /v1/orchestrate` `plan_mode` 및 폴백,
+  동시 연결 32건 초과 시 `503 Service Unavailable` 및 해제 후 `200` 복구,
   오케스트레이션 중 동시 `/health`·`/v1/board/tasks` 역호출, 웹 UI 작업판 마크업, `agent-config --board` 및 MCP `minibrain_orchestrate` `plan_mode`.

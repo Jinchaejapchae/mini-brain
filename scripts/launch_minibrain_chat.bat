@@ -5,6 +5,11 @@ for %%I in ("%SCRIPT_DIR%..") do set "REPO_DIR=%%~fI"
 set "RUST_BIN=%REPO_DIR%\rust\target\release\minibrain-rs.exe"
 if "%MINIBRAIN_PORT%"=="" (set "PORT=8787") else (set "PORT=%MINIBRAIN_PORT%")
 if "%MINIBRAIN_PEERS%"=="" (set "PEERS_JSON=%REPO_DIR%\minibrain.peers.json") else (set "PEERS_JSON=%MINIBRAIN_PEERS%")
+if not defined MINIBRAIN_BOARD (set "BOARD_FILE=%REPO_DIR%\minibrain.board.json") else (set "BOARD_FILE=%MINIBRAIN_BOARD%")
+if defined BOARD_FILE set "BOARD_FILE=%BOARD_FILE:"=%"
+if not defined MINIBRAIN_DISTILL (set "DISTILL_FILE=%REPO_DIR%\data\distill\collected.jsonl") else (set "DISTILL_FILE=%MINIBRAIN_DISTILL%")
+if defined DISTILL_FILE set "DISTILL_FILE=%DISTILL_FILE:"=%"
+if not defined MINIBRAIN_AUTO_SHUTDOWN (set "AUTO_SHUTDOWN=1") else (set "AUTO_SHUTDOWN=%MINIBRAIN_AUTO_SHUTDOWN%")
 set "MODEL=%~1"
 
 if not exist "%RUST_BIN%" (
@@ -39,5 +44,14 @@ if not exist "%PEERS_JSON%" (
 
 echo [MiniBrain] Opening http://127.0.0.1:%PORT%/ with "%MODEL%"
 echo [MiniBrain] Peers: "%PEERS_JSON%"
+set "BOARD_ARGS="
+if not "%BOARD_FILE%"=="" (
+  echo [MiniBrain] Board: "%BOARD_FILE%"
+  set BOARD_ARGS=--board "%BOARD_FILE%"
+)
+set "DISTILL_ARGS="
+if not "%DISTILL_FILE%"=="" set DISTILL_ARGS=--distill "%DISTILL_FILE%"
+set "SHUTDOWN_ARGS="
+if not "%AUTO_SHUTDOWN%"=="0" set SHUTDOWN_ARGS=--auto-shutdown
 start "" "http://127.0.0.1:%PORT%/"
-"%RUST_BIN%" serve --model "%MODEL%" --peers "%PEERS_JSON%" --host 127.0.0.1 --port %PORT%
+"%RUST_BIN%" serve --model "%MODEL%" --peers "%PEERS_JSON%" %BOARD_ARGS% %DISTILL_ARGS% %SHUTDOWN_ARGS% --host 127.0.0.1 --port %PORT%
