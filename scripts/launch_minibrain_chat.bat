@@ -19,10 +19,22 @@ if not exist "%RUST_BIN%" (
 )
 
 if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\mid_ko_chat_q8.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko_chat_q8.gguf"
+)
+if "%MODEL%"=="" (
   if exist "%REPO_DIR%\runs\mid_ko_chat_q4.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko_chat_q4.gguf"
 )
 if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\mid_ko\minibrain-mid-ko-q8_0.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko\minibrain-mid-ko-q8_0.gguf"
+)
+if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\mid_ko\minibrain-mid-ko-q4_0.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko\minibrain-mid-ko-q4_0.gguf"
+)
+if "%MODEL%"=="" (
   if exist "%REPO_DIR%\runs\low_ko_chat_q4.gguf" set "MODEL=%REPO_DIR%\runs\low_ko_chat_q4.gguf"
+)
+if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\low_ko_sft_q4.gguf" set "MODEL=%REPO_DIR%\runs\low_ko_sft_q4.gguf"
 )
 if "%MODEL%"=="" (
   for /f "delims=" %%F in ('dir /b /o-d "%REPO_DIR%\runs\*.gguf" 2^>nul') do (
@@ -44,6 +56,21 @@ if not exist "%PEERS_JSON%" (
 
 echo [MiniBrain] Opening http://127.0.0.1:%PORT%/ with "%MODEL%"
 echo [MiniBrain] Peers: "%PEERS_JSON%"
+if not defined MINIBRAIN_VAULT (set "VAULT_DIR=") else (set "VAULT_DIR=%MINIBRAIN_VAULT%")
+if defined VAULT_DIR set "VAULT_DIR=%VAULT_DIR:"=%"
+if "%VAULT_DIR%"=="" (
+  if exist "%REPO_DIR%\vault\" set "VAULT_DIR=%REPO_DIR%\vault"
+)
+if "%VAULT_DIR%"=="" (
+  if exist "%USERPROFILE%\vault\" set "VAULT_DIR=%USERPROFILE%\vault"
+)
+set "VAULT_ARGS="
+if not "%VAULT_DIR%"=="" (
+  if exist "%VAULT_DIR%\" (
+    echo [MiniBrain] Vault: "%VAULT_DIR%"
+    set VAULT_ARGS=--vault "%VAULT_DIR%"
+  )
+)
 set "BOARD_ARGS="
 if not "%BOARD_FILE%"=="" (
   echo [MiniBrain] Board: "%BOARD_FILE%"
@@ -54,4 +81,4 @@ if not "%DISTILL_FILE%"=="" set DISTILL_ARGS=--distill "%DISTILL_FILE%"
 set "SHUTDOWN_ARGS="
 if not "%AUTO_SHUTDOWN%"=="0" set SHUTDOWN_ARGS=--auto-shutdown
 start "" "http://127.0.0.1:%PORT%/"
-"%RUST_BIN%" serve --model "%MODEL%" --peers "%PEERS_JSON%" %BOARD_ARGS% %DISTILL_ARGS% %SHUTDOWN_ARGS% --host 127.0.0.1 --port %PORT%
+"%RUST_BIN%" serve --model "%MODEL%" --peers "%PEERS_JSON%" %VAULT_ARGS% %BOARD_ARGS% %DISTILL_ARGS% %SHUTDOWN_ARGS% --host 127.0.0.1 --port %PORT%
