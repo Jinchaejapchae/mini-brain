@@ -26,3 +26,6 @@ own chat page (foreign `Origin`, `Sec-Fetch-Site: cross-site|same-site`). The ch
 each launch and sends it with every API call; browser requests without it are refused. CLI clients and agent peers
 that send no `Origin`/`Sec-Fetch-*` headers work as before. Starting the server with `--allow-remote` exposes it to
 your network; only do that on a network you trust.
+Server fixes only apply once the binary is rebuilt and the server restarted: the launchers rebuild
+`minibrain-rs` whenever the Rust sources are newer than the binary (e.g. after `git pull`), and the macOS/Linux
+launcher also restarts a server that is still running from an older build.

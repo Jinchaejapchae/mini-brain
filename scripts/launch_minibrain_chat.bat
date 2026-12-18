@@ -12,10 +12,23 @@ if defined DISTILL_FILE set "DISTILL_FILE=%DISTILL_FILE:"=%"
 if not defined MINIBRAIN_AUTO_SHUTDOWN (set "AUTO_SHUTDOWN=1") else (set "AUTO_SHUTDOWN=%MINIBRAIN_AUTO_SHUTDOWN%")
 set "MODEL=%~1"
 
-if not exist "%RUST_BIN%" (
-  echo [MiniBrain] Building release Rust runtime...
+rem Build on first run, and rebuild whenever Rust sources changed (e.g. after git pull),
+rem so server fixes take effect. cargo returns immediately when nothing changed.
+where cargo >nul 2>nul
+if errorlevel 1 (
+  if not exist "%RUST_BIN%" (
+    echo [MiniBrain] cargo not found on PATH. Install Rust from https://rustup.rs
+    exit /b 1
+  )
+  echo [MiniBrain] WARNING: cargo not found; using the existing binary without checking for updates.
+) else (
+  echo [MiniBrain] Checking release Rust runtime is up to date...
   cargo build --release --manifest-path "%REPO_DIR%\rust\Cargo.toml"
-  if errorlevel 1 exit /b 1
+  if errorlevel 1 (
+    if not exist "%RUST_BIN%" exit /b 1
+    echo [MiniBrain] WARNING: rebuild failed ^(is an older MiniBrain still running?^). Close it and run this launcher again so the new build is used.
+    exit /b 1
+  )
 )
 
 if "%MODEL%"=="" (
