@@ -32,16 +32,66 @@ open_browser() {
   fi
 }
 
-# If MiniBrain is already running on this port, simply open the browser tab cleanly.
-if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-  echo "[MiniBrain] Server already running at ${URL} — opening browser."
-  open_browser
-  exit 0
+SERVE_STAMP="${REPO_DIR}/rust/target/.minibrain-serve-${PORT}.stamp"
+
+# True when the release binary is missing or any Rust source/manifest is newer than it,
+# e.g. right after `git pull` brought in a server fix.
+rust_bin_is_stale() {
+  [[ ! -x "${RUST_BIN}" ]] && return 0
+  local newer
+  newer="$(find "${REPO_DIR}/rust/src" "${REPO_DIR}/rust/Cargo.toml" "${REPO_DIR}/rust/Cargo.lock" \
+    -newer "${RUST_BIN}" -print 2>/dev/null | head -n 1 || true)"
+  [[ -n "${newer}" ]]
+}
+
+if rust_bin_is_stale; then
+  if [[ ! -x "${RUST_BIN}" ]]; then
+    echo "[MiniBrain] Building release Rust runtime (first run)..."
+    bash "${REPO_DIR}/scripts/build_rust.sh" release
+  else
+    echo "[MiniBrain] Rust sources changed since the last build — rebuilding release runtime..."
+    if ! bash "${REPO_DIR}/scripts/build_rust.sh" release; then
+      echo "[MiniBrain] WARNING: rebuild failed; continuing with the previous binary (fixes in the new code are NOT active)." >&2
+    fi
+  fi
 fi
 
-if [[ ! -x "${RUST_BIN}" ]]; then
-  echo "[MiniBrain] Building release Rust runtime (first run only)..."
-  bash "${REPO_DIR}/scripts/build_rust.sh" release
+server_is_up() {
+  curl -fsS --connect-timeout 1 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1
+}
+
+# A running server must be replaced when the binary was rebuilt after it started
+# (stamp written just before `serve`), or, when no stamp exists, when it predates the
+# per-launch UI token that blocks cross-site agent runs and vault reads.
+running_server_is_outdated() {
+  if [[ -f "${SERVE_STAMP}" ]]; then
+    [[ "${RUST_BIN}" -nt "${SERVE_STAMP}" ]]
+    return
+  fi
+  local page
+  page="$(curl -fsS --connect-timeout 1 --max-time 5 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
+  # Unknown state (page not readable): leave the server alone.
+  [[ -n "${page}" && "${page}" != *'name="minibrain-token"'* ]]
+}
+
+if server_is_up; then
+  if running_server_is_outdated; then
+    echo "[MiniBrain] The running server on port ${PORT} is from an older build — restarting it."
+    curl -fsS --connect-timeout 1 -X POST "http://127.0.0.1:${PORT}/v1/shutdown?grace=0" >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+      server_is_up || break
+      sleep 0.2
+    done
+    if server_is_up; then
+      echo "[MiniBrain] WARNING: could not stop the old server (started without --auto-shutdown?)." >&2
+      echo "[MiniBrain] Stop it yourself (Ctrl+C in its terminal) and run this launcher again so the new build is used." >&2
+      exit 1
+    fi
+  else
+    echo "[MiniBrain] Server already running at ${URL} — opening browser."
+    open_browser
+    exit 0
+  fi
 fi
 
 if [[ -z "${MODEL}" ]]; then
@@ -165,6 +215,8 @@ if [[ "${MINIBRAIN_AUTO_SHUTDOWN:-1}" != "0" ]]; then
   SHUTDOWN_ARGS=(--auto-shutdown)
 fi
 
+mkdir -p "$(dirname "${SERVE_STAMP}")"
+touch "${SERVE_STAMP}"
 exec "${RUST_BIN}" serve --model "${MODEL}" --peers "${PEERS_JSON}" \
   ${VAULT_ARGS[@]+"${VAULT_ARGS[@]}"} \
   ${BOARD_ARGS[@]+"${BOARD_ARGS[@]}"} \
