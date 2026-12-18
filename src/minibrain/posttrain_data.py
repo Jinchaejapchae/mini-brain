@@ -95,6 +95,20 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?:api_key|secret|password|token)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{12,}", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}"),  # Hugging Face
+    re.compile(r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_\-]{20,}"),  # GitLab
+    re.compile(r"eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),  # JWT
+)
+
+# Personal contact details kept out of training data (same rules as rust/src/distill.rs contains_personal_info).
+PERSONAL_INFO_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9\-])"),  # e-mail
+    re.compile(r"(?<![A-Za-z0-9_\-./+])01[016789]([-. ])\d{3,4}\1\d{4}(?![A-Za-z0-9_])"),  # mobile 010-1234-5678
+    re.compile(r"(?<![A-Za-z0-9_\-./+])070([-. ])\d{3,4}\1\d{4}(?![A-Za-z0-9_])"),  # internet phone
+    re.compile(r"(?<![A-Za-z0-9_\-./+])(?:010|011|016|017|018|019|070)\d{7,8}(?![A-Za-z0-9_])"),  # 01012345678
+    re.compile(r"(?<![A-Za-z0-9_\-./+])0[2-6]\d?(?:-|\) ?)\d{3,4}-\d{4}(?![A-Za-z0-9_])"),  # landline 02-123-4567
+    re.compile(r"(?<![A-Za-z0-9_\-./+])0[2-6]\d? \d{3,4} \d{4}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_\-./])\+\d{1,3}(?:[-. ]\d{1,5}){1,5}(?![A-Za-z0-9_])"),  # +82 10-1234-5678
 )
 
 _HANGUL_RE = re.compile(r"[가-힣]")
@@ -110,6 +124,18 @@ _NUM_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 def contains_secret(text: str) -> bool:
     """Return True if text matches any known API key, token, or private key pattern."""
     return any(pat.search(text) is not None for pat in SECRET_PATTERNS)
+
+
+def contains_personal_info(text: str) -> bool:
+    """Return True if text holds an e-mail address or a phone number (Korean or +international)."""
+    for pat in PERSONAL_INFO_PATTERNS:
+        for m in pat.finditer(text):
+            if m.group(0).startswith("+"):
+                digits = sum(ch.isdigit() for ch in m.group(0))
+                if not 8 <= digits <= 15:
+                    continue
+            return True
+    return False
 
 
 def format_chat_prompt(user_prompt: str, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:

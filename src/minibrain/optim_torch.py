@@ -170,8 +170,10 @@ def build_optimizer(
             lr=lr,
             weight_decay=weight_decay,
         )
+    if optim_name == "adafactor":
+        return build_adafactor(decay_params, nodecay_params, lr=lr, weight_decay=weight_decay)
     if optim_name != "adamw":
-        raise ValueError(f"Unknown optimizer {optim_name!r}; choose 'adamw' or 'muon'")
+        raise ValueError(f"Unknown optimizer {optim_name!r}; choose 'adamw', 'muon' or 'adafactor'")
 
     extra: dict[str, Any] = {}
     if can_use_fused_adamw(decay_params + nodecay_params):
@@ -186,6 +188,37 @@ def build_optimizer(
         eps=1e-8,
         **extra,
     )
+
+
+def build_adafactor(
+    decay_params: list[torch.nn.Parameter],
+    nodecay_params: list[torch.nn.Parameter],
+    lr: float,
+    weight_decay: float,
+) -> torch.optim.Optimizer:
+    """Opt-in memory saver (`--optim adafactor`, decided 2026-12-19: compare on mid, the default stays AdamW).
+
+    torch's Adafactor keeps no momentum and a factored second moment (one row + one column vector per matrix), so the
+    optimizer state is ~0 floats per weight instead of AdamW's 2. Its step is normally RELATIVE to each tensor's RMS
+    (alpha = max(eps2, RMS(param)) * min(lr, 1/sqrt(t))); eps2 = 1.0 turns that into an absolute step of `lr` (RMS of our
+    weights is far below 1), so `--lr`, warmup and the cosine schedule mean the same thing as with AdamW and a comparison
+    run can reuse the tier's recipe. Quality over a long run is NOT verified yet.
+    """
+    if not hasattr(torch.optim, "Adafactor"):
+        raise ValueError("--optim adafactor needs torch 2.5 or newer (torch.optim.Adafactor) / torch 2.5 이상이 필요합니다")
+    return torch.optim.Adafactor(
+        [
+            {"params": decay_params, "weight_decay": weight_decay, "base_mult": 1.0},
+            {"params": nodecay_params, "weight_decay": 0.0, "base_mult": 1.0},
+        ],
+        lr=lr,
+        eps=(None, 1.0),
+    )
+
+
+def optimizer_state_floats(optim_name: str) -> int:
+    """Floats kept per weight during training besides the weight itself: the gradient + optimizer state (mem_plan input)."""
+    return {"adamw": 3, "muon": 2, "adafactor": 1}.get(optim_name, 3)
 
 
 def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:

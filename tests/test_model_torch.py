@@ -73,7 +73,7 @@ def test_causal_mask_zero_future_leakage() -> None:
     assert float((l1[:, 5, :] - l2[:, 5, :]).abs().max().item()) > 1e-3
 
 
-@pytest.mark.parametrize("optim_name", ["adamw", "muon"])
+@pytest.mark.parametrize("optim_name", ["adamw", "muon", "adafactor"])
 def test_adamw_and_muon_reduce_loss(optim_name: str) -> None:
     torch.manual_seed(7)
     cfg = ModelConfig(
@@ -108,3 +108,23 @@ def test_adamw_and_muon_reduce_loss(optim_name: str) -> None:
         _, final_loss = model(x, y)
         assert final_loss is not None
         assert float(final_loss.item()) < init_val * 0.7
+
+
+def test_adafactor_state_is_much_smaller_than_adamw() -> None:
+    """--optim adafactor (opt-in, 2026-12-19): no momentum and a factored 2nd moment, so far less optimizer state."""
+    from minibrain.optim_torch import optimizer_state_floats
+
+    def state_floats(optim_name: str) -> int:
+        torch.manual_seed(0)
+        model = ModernGPT(ModelConfig(vocab_size=300, block_size=16, n_layer=2, n_head=4, n_kv_head=2, n_embd=64))
+        opt = build_optimizer(model, optim_name=optim_name, lr=1e-3)
+        x = torch.randint(0, 300, (2, 16))
+        _, loss = model(x, torch.roll(x, -1, 1))
+        loss.backward()
+        opt.step()
+        return sum(t.numel() for st in opt.state.values() for t in st.values() if torch.is_tensor(t) and t.ndim > 0)
+
+    n_params = sum(p.numel() for p in ModernGPT(ModelConfig(vocab_size=300, block_size=16, n_layer=2, n_head=4, n_kv_head=2, n_embd=64)).parameters())
+    assert state_floats("adamw") >= 2 * n_params * 0.99
+    assert state_floats("adafactor") < 0.1 * n_params
+    assert optimizer_state_floats("adafactor") < optimizer_state_floats("muon") < optimizer_state_floats("adamw")

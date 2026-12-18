@@ -79,3 +79,32 @@ def test_chat_sft_end_to_end_with_sft_torch(tmp_path: Path) -> None:
     )
     assert out_pt.is_file()
     assert res["final_val_loss"] < res["init_val_loss"]
+
+
+def test_personal_info_and_new_token_patterns() -> None:
+    """Decided 2026-12-19: e-mail, phone numbers, JWT, hf_ and glpat- tokens never reach training data."""
+    from minibrain.posttrain_data import contains_personal_info
+
+    for text in (
+        "메일은 hong.gildong@mail.example.com 로 주세요",
+        "연락처 010-1234-5678",
+        "연락처 010 1234 5678",
+        "연락처 01012345678",
+        "회사 02-123-4567",
+        "울산 052-123-4567 로 전화",
+        "call +1 415 555 0132",
+        "+82 10-1234-5678",
+    ):
+        assert contains_personal_info(text), text
+    for text in (
+        "@claude 에게 물어봐",
+        "@property 데코레이터와 user@host 표기",
+        "2026-12-18 회의, 버전 0.5.0, 1588-1234",
+        "시드 0123456789 와 3.14159265 와 12,345,678원",
+        "x = 1 + 2, 온도 +25 도",
+    ):
+        assert not contains_personal_info(text), text
+    assert contains_secret("h" + "f_AbCdEfGhIjKlMnOpQrStUvWxYz01234567")
+    assert contains_secret("glp" + "at-abcDEF0123456789xyzQ")
+    assert contains_secret("ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N")
+    assert not contains_secret("self_hf_loader and the hf_hub module")

@@ -7,6 +7,7 @@ can skip a check instead of crashing on an unusual machine (container, Windows, 
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -324,6 +325,24 @@ def accelerator() -> str:
     except Exception:  # noqa: BLE001
         pass
     return "cpu"
+
+
+def is_phone() -> bool:
+    """True on a phone or tablet OS (Android, including Termux, or iOS/iPadOS).
+
+    `MINIBRAIN_PHONE=1` / `0` overrides the guess (for a Linux container on a phone or a desktop that looks like one).
+    """
+    forced = os.environ.get("MINIBRAIN_PHONE", "").strip().lower()
+    if forced in ("1", "true", "yes", "on"):
+        return True
+    if forced in ("0", "false", "no", "off"):
+        return False
+    if sys.platform in ("android", "ios"):  # Python 3.13+ reports these directly
+        return True
+    if os.environ.get("TERMUX_VERSION") or (os.environ.get("ANDROID_ROOT") and os.environ.get("ANDROID_DATA")):
+        return True
+    machine = platform.machine()
+    return machine.startswith(("iPhone", "iPad", "iPod"))
 
 
 @dataclass(frozen=True)

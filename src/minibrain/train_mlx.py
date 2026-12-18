@@ -162,8 +162,8 @@ def main(argv: list[str] | None = None) -> int:
         top_k=args.top_k,
     )
 
-    if args.optim == "muon":
-        print("[안내] MLX 백엔드는 현재 AdamW 옵티마이저로 학습합니다 (Muon 직교화는 train_torch.py 지원).")
+    if args.optim in ("muon", "adafactor"):
+        print(f"[안내] MLX 백엔드는 현재 AdamW 옵티마이저로 학습합니다 ({args.optim}는 train_torch.py 지원).")
 
     optimizer = optim.AdamW(learning_rate=args.lr, weight_decay=0.01)
 

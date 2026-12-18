@@ -179,7 +179,7 @@ _MID = TierProfile(
 _HIGH = TierProfile(
     name="high", rank=2, title="High", audience="Desktop or laptop CPU, no GPU needed: 13+ GB RAM, 4+ cores (a GPU, e.g. Colab, only makes it faster)",
     min_device="12.5 GiB RAM for auto (train ~5 GB RSS; `--tier high` by hand works from ~8 GiB), 4 CPU cores (AMX/AVX512-BF16 recommended: bf16 is ~2x faster); no GPU. A CUDA GPU with 14 GiB+ also counts without the core minimum",
-    # auto gate 12.5 GiB keeps 12 GB phones (~11 GiB visible) on mid; a 12 GB laptop also stays mid in auto (user may relax; manual --tier high always works)
+    # auto gate 12.5 GiB keeps a 12 GB laptop on mid in auto (user may relax; manual --tier high always works); phones stay on low in auto (DeviceInfo.phone)
     min_ram_gb=12.5, min_cpus=4, min_vram_gb=0.0, apple_ok=False, gpu_bypass_vram_gb=14.0, gpu_bypass_ram_gb=7.0, gpu_small_vram_gb=7.5, needs_fast_bf16_cpu=True,
     preset="base", vocab_size=16384, attn="gqa", mlp="swiglu", norm="rms", pos="rope",
     optim="adamw", amp="auto", lr=6e-4, batch_size=4, grad_accum=8, steps=3000, time_budget=0.0,
@@ -203,7 +203,7 @@ def _iter_entry_points() -> Iterable[Any]:
         return []
 
 
-_ATTN, _MLP, _NORM, _POS, _OPTIM, _AMP = ("gqa", "sda", "hybrid"), ("swiglu", "relu", "moe"), ("rms", "layer"), ("rope", "learned"), ("adamw", "muon"), ("auto", "bf16", "fp16", "none")
+_ATTN, _MLP, _NORM, _POS, _OPTIM, _AMP = ("gqa", "sda", "hybrid"), ("swiglu", "relu", "moe"), ("rms", "layer"), ("rope", "learned"), ("adamw", "muon", "adafactor"), ("auto", "bf16", "fp16", "none")
 
 
 def _is_int(v: Any, minimum: int) -> bool:
@@ -403,6 +403,7 @@ class DeviceInfo:
     accelerator: str
     vram_bytes: int | None = None
     machine: str | None = None  # platform.machine(); None = not known (hand-built DeviceInfo): the mps check then trusts the accelerator
+    phone: bool = False  # Android/iOS: `auto` never goes above the low tier (decided 2026-12-19; `--tier mid` by hand still works)
 
 
 APPLE_SILICON_MACHINES = frozenset({"arm64", "aarch64"})
@@ -425,7 +426,7 @@ def probe_device() -> DeviceInfo:
             vram = int(torch.cuda.get_device_properties(0).total_memory)
         except Exception:  # noqa: BLE001
             vram = None
-    return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram, platform.machine())
+    return DeviceInfo(info.total_ram, info.cpus, info.accelerator, vram, platform.machine(), hw.is_phone())
 
 
 def _cpu_fast_bf16() -> bool:
@@ -481,7 +482,8 @@ def unmet(profile: TierProfile, dev: DeviceInfo) -> list[str]:
 def describe_device(dev: DeviceInfo) -> str:
     ram = "unknown" if dev.total_ram is None else f"{dev.total_ram / GIB:.1f} GiB"
     gpu = f", GPU {dev.vram_bytes / GIB:.1f} GiB" if dev.vram_bytes else ""
-    return f"RAM {ram}, {dev.cpus} CPU, accelerator={dev.accelerator}{gpu}"
+    phone = ", phone" if dev.phone else ""
+    return f"RAM {ram}, {dev.cpus} CPU, accelerator={dev.accelerator}{gpu}{phone}"
 
 
 def resolve_tier(name_or_auto: str = "auto", *, dev: DeviceInfo | None = None, verbose: bool = True) -> TierProfile:
@@ -502,7 +504,12 @@ def resolve_tier(name_or_auto: str = "auto", *, dev: DeviceInfo | None = None, v
     ranked = sorted(profiles.values(), key=lambda p: -p.rank)
     skipped: list[str] = []
     chosen = ranked[-1]
+    # A phone's app memory limit (~2 GB) is below mid's training budget even on an 8 GB phone, so `auto` stays on low there.
+    phone_cap = profiles[PROTECTED_TIER].rank if dev.phone and PROTECTED_TIER in profiles else None
     for prof in ranked:
+        if phone_cap is not None and prof.rank > phone_cap:
+            skipped.append(f"{prof.name}: phone (auto stays on {PROTECTED_TIER}; pass --tier {prof.name} to force)")
+            continue
         why = unmet(prof, dev)
         if not why:
             chosen = prof
@@ -622,7 +629,7 @@ def train_ram_bytes(cfg: ModelConfig, n_params: int, batch: int, eval_batch: int
     """
     from . import mem_plan
 
-    states = 3 if optim == "adamw" else 2
+    states = {"adamw": 3, "muon": 2, "adafactor": 1}.get(optim, 3)
     if not gpu:
         return mem_plan.estimate_bytes(cfg, n_params, batch, eval_batch, state_floats_per_param=states) + TORCH_BASELINE_MB * MB
     n_tok = batch * cfg.block_size
