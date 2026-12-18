@@ -93,7 +93,7 @@ def test_data_prep_bpe_sample_bytes_and_code_dataset(tmp_path: Path) -> None:
     assert info["train_tokens"] > 20 and info["val_tokens"] > 5
 
 
-@pytest.mark.parametrize("optim_name", ["adamw", "muon"])
+@pytest.mark.parametrize("optim_name", ["adamw", "muon", "adafactor"])
 def test_train_torch_amp_helper_and_resume_atomic_checkpoints(
     tmp_path: Path, optim_name: str
 ) -> None:

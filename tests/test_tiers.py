@@ -50,6 +50,43 @@ def test_auto_picks_largest_fitting_tier(d, expected, capsys, monkeypatch):
     assert out.startswith(f"TIER={expected} (auto:") and "CPU" in out
 
 
+@pytest.mark.parametrize("ram_gb,cpus", [(7.5, 8), (11.5, 8), (16, 8)])
+def test_auto_on_a_phone_stays_low(ram_gb, cpus, capsys, monkeypatch):
+    """Decided 2026-12-19: a phone's ~2 GB app limit is below mid's training budget, so auto never leaves low there."""
+    monkeypatch.setattr(tiers, "_cpu_fast_bf16", lambda: True)
+    d = tiers.DeviceInfo(int(ram_gb * GIB), cpus, "cpu", None, "aarch64", phone=True)
+    assert tiers.resolve_tier("auto", dev=d).name == "low"
+    out = capsys.readouterr().out
+    assert "phone" in out and "--tier mid to force" in out
+    assert tiers.resolve_tier("mid", dev=d, verbose=False).name == "mid"  # explicit tier still wins
+
+
+@pytest.mark.parametrize(
+    "env,platform_name,machine,expected",
+    [
+        ({"MINIBRAIN_PHONE": "1"}, "linux", "x86_64", True),
+        ({"MINIBRAIN_PHONE": "0", "TERMUX_VERSION": "0.118"}, "linux", "aarch64", False),
+        ({"TERMUX_VERSION": "0.118"}, "linux", "aarch64", True),
+        ({"ANDROID_ROOT": "/system", "ANDROID_DATA": "/data"}, "linux", "aarch64", True),
+        ({}, "android", "aarch64", True),
+        ({}, "ios", "arm64", True),
+        ({}, "darwin", "iPhone15,2", True),
+        ({}, "linux", "aarch64", False),
+        ({}, "darwin", "arm64", False),
+    ],
+)
+def test_is_phone(env, platform_name, machine, expected, monkeypatch):
+    from minibrain import hw
+
+    for k in ("MINIBRAIN_PHONE", "TERMUX_VERSION", "ANDROID_ROOT", "ANDROID_DATA"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(hw.sys, "platform", platform_name)
+    monkeypatch.setattr(hw.platform, "machine", lambda: machine)
+    assert hw.is_phone() is expected
+
+
 @pytest.mark.parametrize(
     "d,fast,expected",
     [

@@ -36,7 +36,7 @@ from .config import ModelConfig, build_config
 from .data import encode_stream, load_corpus, split_docs
 from .data_prep import CacheIncompleteError, load_cached_dataset
 from .model_torch import ModernGPT
-from .optim_torch import build_optimizer, can_use_fused_adamw, set_optimizer_lr
+from .optim_torch import build_optimizer, can_use_fused_adamw, optimizer_state_floats, set_optimizer_lr
 from . import hw, safeio
 from .safeio import CheckpointDiskError, atomic_torch_save, exit_for_disk_error
 
@@ -1037,6 +1037,7 @@ def run_training_torch(
             stage="pretrain",
             skip=skip_memory_check,
             bf16=amp_dtype == torch.bfloat16 and device.type == "cpu",
+            state_floats_per_param=optimizer_state_floats(optim_name),
         )
         if plan.changed:
             print(plan.note, flush=True)

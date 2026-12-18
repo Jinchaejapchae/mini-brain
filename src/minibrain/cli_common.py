@@ -54,7 +54,12 @@ def build_arg_parser(description: str = "MiniBrain training CLI") -> argparse.Ar
     parser.add_argument("--moe-aux-coef", type=float, default=0.01)
     parser.add_argument("--n-kv-head", type=int, default=None)
     parser.add_argument("--vocab-size", type=int, default=512)
-    parser.add_argument("--optim", default="adamw", choices=["adamw", "muon"])
+    parser.add_argument(
+        "--optim",
+        default="adamw",
+        choices=["adamw", "muon", "adafactor"],
+        help="adamw (default), muon, or adafactor (opt-in: no momentum + factored 2nd moment, less RAM; long-run quality not verified)",
+    )
     parser.add_argument("--steps", type=int, default=80)
     parser.add_argument("--time-budget", type=float, default=0.0, help="Fixed wall-clock seconds (>0 overrides --steps)")
     parser.add_argument("--batch-size", type=int, default=8)

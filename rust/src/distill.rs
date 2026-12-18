@@ -34,6 +34,17 @@ pub fn contains_secret(text: &str) -> bool {
     if LITERAL_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
+    // Hugging Face (`hf_` + 30 or more letters/digits) and GitLab (`glpat-` + 20 or more) tokens.
+    if has_prefixed_token(text, "hf_", 30, |c| c.is_ascii_alphanumeric())
+        || has_prefixed_token(text, "glpat-", 20, |c| {
+            c.is_ascii_alphanumeric() || c == '_' || c == '-'
+        })
+    {
+        return true;
+    }
+    if has_jwt(text) {
+        return true;
+    }
     // Check `sk-` followed by >= 16 ASCII token chars (avoids false positives on ordinary prose).
     for (idx, _) in lower.match_indices("sk-") {
         let rest = &text[idx + 3..];
@@ -83,6 +94,174 @@ pub fn contains_secret(text: &str) -> bool {
             if run >= 12 {
                 return true;
             }
+        }
+    }
+    false
+}
+
+/// `prefix` (case-insensitive) at a word start, followed by at least `min_len` chars accepted by `ok`.
+fn has_prefixed_token(text: &str, prefix: &str, min_len: usize, ok: impl Fn(char) -> bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices(prefix) {
+        let word_start = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if !word_start {
+            continue;
+        }
+        let run = text[idx + prefix.len()..]
+            .chars()
+            .take_while(|c| ok(*c))
+            .count();
+        if run >= min_len {
+            return true;
+        }
+    }
+    false
+}
+
+/// A JSON Web Token: three base64url parts joined by dots, the first starting with `eyJ`.
+fn has_jwt(text: &str) -> bool {
+    for (idx, _) in text.match_indices("eyJ") {
+        let tok: String = text[idx..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .collect();
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() >= 3 && parts[..3].iter().all(|p| p.len() >= 8) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Personal contact details that must not end up in training data: e-mail addresses and phone
+/// numbers (Korean mobile/landline numbers and `+`-prefixed international numbers).
+pub fn contains_personal_info(text: &str) -> bool {
+    has_email(text) || has_phone_number(text)
+}
+
+fn has_email(text: &str) -> bool {
+    let b = text.as_bytes();
+    for (at, _) in text.match_indices('@') {
+        let is_local =
+            |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-');
+        let local = b[..at].iter().rev().take_while(|c| is_local(**c)).count();
+        if local == 0 {
+            continue;
+        }
+        let domain: &[u8] = {
+            let rest = &b[at + 1..];
+            let n = rest
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+                .count();
+            &rest[..n]
+        };
+        let domain = std::str::from_utf8(domain)
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.len() >= 2
+            && labels.iter().all(|l| !l.is_empty())
+            && labels
+                .last()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads digit groups joined by single `-`, `.`, ` ` or `)` separators starting at `start`.
+/// Returns the groups and the separators, or None when the run touches another digit or letter.
+fn digit_groups(b: &[u8], start: usize) -> Option<(Vec<&[u8]>, Vec<u8>)> {
+    let mut groups = Vec::new();
+    let mut seps = Vec::new();
+    let mut i = start;
+    loop {
+        let s = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == s {
+            return None;
+        }
+        groups.push(&b[s..i]);
+        if i + 1 < b.len() && matches!(b[i], b'-' | b'.' | b' ' | b')') && b[i + 1].is_ascii_digit()
+        {
+            seps.push(b[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len()
+            && b[i] == b')'
+            && b[i + 1] == b' '
+            && b.get(i + 2).is_some_and(|c| c.is_ascii_digit())
+        {
+            seps.push(b')');
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        return None;
+    }
+    Some((groups, seps))
+}
+
+fn has_phone_number(text: &str) -> bool {
+    let b = text.as_bytes();
+    const MOBILE: &[&[u8]] = &[b"010", b"011", b"016", b"017", b"018", b"019", b"070"];
+    for i in 0..b.len() {
+        let prev = if i == 0 { None } else { Some(b[i - 1]) };
+        let boundary = prev.is_none_or(|c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b'+'))
+        });
+        if b[i] == b'+' && boundary {
+            // International: +<country> then at least one more group, 8 to 15 digits in total.
+            if let Some((groups, _)) = b
+                .get(i + 1)
+                .filter(|c| c.is_ascii_digit())
+                .and_then(|_| digit_groups(b, i + 1))
+            {
+                let digits: usize = groups.iter().map(|g| g.len()).sum();
+                if groups.len() >= 2 && (8..=15).contains(&digits) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if b[i] != b'0' || !boundary {
+            continue;
+        }
+        let Some((groups, seps)) = digit_groups(b, i) else {
+            continue;
+        };
+        let mobile = MOBILE.contains(&groups[0]);
+        if groups.len() == 1 {
+            // 01012345678 written without separators.
+            if MOBILE.iter().any(|p| groups[0].starts_with(p))
+                && (10..=11).contains(&groups[0].len())
+            {
+                return true;
+            }
+            continue;
+        }
+        if groups.len() != 3 || seps[0] != seps[1] && !(seps[0] == b')') {
+            continue;
+        }
+        let (a, m, l) = (groups[0], groups[1], groups[2]);
+        if !(3..=4).contains(&m.len()) || l.len() != 4 {
+            continue;
+        }
+        // Landline area codes: 02, 031-033, 041-044, 051-055, 061-064 (dates like 2026-12-18 never start with 0).
+        let landline = a.len() >= 2 && a.len() <= 3 && a[0] == b'0' && matches!(a[1], b'2'..=b'6');
+        if mobile || (landline && seps[0] != b'.') {
+            return true;
         }
     }
     false
@@ -145,6 +324,9 @@ pub fn should_distill(handled_by: &str, task: &str, reply: &str) -> bool {
         return false;
     }
     if contains_secret(t) || contains_secret(r) {
+        return false;
+    }
+    if contains_personal_info(t) || contains_personal_info(r) {
         return false;
     }
     if has_unexpected_script_leak(t, &visible) {
@@ -378,6 +560,55 @@ mod tests {
         assert!(contains_secret(&fake_hdr));
         assert!(!contains_secret("tokenizer: sentencepiece_unigram_model"));
         assert!(!contains_secret("a bearer of good news arrives"));
+        let fake_hf = ["h", "f_", "AbCdEfGhIjKlMnOpQrStUvWxYz01234567"].concat();
+        assert!(contains_secret(&fake_hf));
+        let fake_gl = ["glp", "at-", "abcDEF0123456789xyzQ"].concat();
+        assert!(contains_secret(&fake_gl));
+        let fake_jwt = [
+            "ey",
+            "JhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".dozjgNryP4J3jVmNHl0w5N",
+        ]
+        .concat();
+        assert!(contains_secret(&format!("cookie {fake_jwt}")));
+        assert!(!contains_secret("self_hf_loader and the hf_hub module"));
+        assert!(!contains_secret("eyJ is how base64 JSON starts"));
+    }
+
+    #[test]
+    fn personal_info_scanner_blocks_contacts_and_allows_normal_text() {
+        assert!(contains_personal_info(
+            "메일은 hong.gildong@mail.example.com 로 주세요"
+        ));
+        assert!(contains_personal_info("연락처 010-1234-5678"));
+        assert!(contains_personal_info("연락처 010 1234 5678"));
+        assert!(contains_personal_info("연락처 01012345678"));
+        assert!(contains_personal_info("회사 02-123-4567"));
+        assert!(contains_personal_info("울산 052-123-4567 로 전화"));
+        assert!(contains_personal_info("call +1 415 555 0132"));
+        assert!(contains_personal_info("+82 10-1234-5678"));
+        assert!(!contains_personal_info("@claude 에게 물어봐"));
+        assert!(!contains_personal_info(
+            "@property 데코레이터와 user@host 표기"
+        ));
+        assert!(!contains_personal_info(
+            "2026-12-18 회의, 버전 0.5.0, 1588-1234"
+        ));
+        assert!(!contains_personal_info(
+            "시드 0123456789 와 3.14159265 와 12,345,678원"
+        ));
+        assert!(!contains_personal_info("x = 1 + 2, 온도 +25 도"));
+        assert!(should_distill(
+            "claude",
+            "설명해줘",
+            "답은 이렇습니다. 자세히 설명하면 길어요."
+        ));
+        assert!(!should_distill(
+            "claude",
+            "내 번호 010-1234-5678 저장해",
+            "네, 저장했습니다. 다음에 알려드릴게요."
+        ));
     }
 
     #[test]

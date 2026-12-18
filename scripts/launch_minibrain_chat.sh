@@ -96,6 +96,7 @@ fi
 
 if [[ -z "${MODEL}" ]]; then
   for preferred in \
+    "${REPO_DIR}/runs/mid_ko_chat_personal_q8.gguf" \
     "${REPO_DIR}/runs/mid_ko_chat_q8.gguf" \
     "${REPO_DIR}/runs/mid_ko_chat_q4.gguf" \
     "${REPO_DIR}/runs/mid_ko/minibrain-mid-ko-q8_0.gguf" \

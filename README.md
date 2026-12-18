@@ -169,6 +169,13 @@ def register():
 
 After `pip install .` of that package, `python -m minibrain.tiers --tier mid` prints `TIER_OVERRIDDEN=mid by pro` and `python -c "from minibrain.tiers import get_resource; print(get_resource('example_skill_pack'))"` prints `{'version': 1}`. Every profile is validated (known preset/attn/mlp/norm/pos/optim/amp, positive sizes); an invalid one skips the whole plugin with a `TIER_PLUGIN_SKIPPED=` line. Note (compatibility change): `low` carries a step-dependent `recipe_by_steps`; an existing plugin that copies it with `replace(low, lr=...)` (or changes `warmup_ratio`/`min_lr_ratio`) is now rejected (`TIER_PLUGIN_SKIPPED=`) and must also pass `recipe_by_steps=()` (otherwise the anchors would silently override the new values).
 
+## Phones, optimizer and training data (decided 2026-12-19)
+
+- **Phones stay on low in `--tier auto`.** On Android (including Termux) or iOS, `auto` picks `low` whatever the RAM, because a phone app gets about 2 GB while mid's training budget is about 2.9 GB. `--tier mid` by hand still works. `MINIBRAIN_PHONE=1` or `0` overrides the phone check.
+- **`--optim adafactor` is opt-in.** It keeps no momentum and a factored second moment, so optimizer state is close to zero instead of AdamW's two floats per weight (an earlier measurement saw about 25% less training RSS). `--lr` and the schedule keep their AdamW meaning. Long-run quality is not verified yet, so the tiers stay on AdamW until a mid comparison run says otherwise.
+- **Distillation data drops secrets and contact details.** `rust/src/distill.rs` (and `posttrain_data.contains_personal_info` / `contains_secret`) skip records with API keys and tokens (now also Hugging Face `hf_`, GitLab `glpat-` and JWTs), e-mail addresses and phone numbers. `scripts/grow_my_models.sh` filters `collected.jsonl` again, so records saved before this change are cleaned too.
+- **The model that is sold is our own model on our own data.** Qwen (Ollama / MLX) is a local helper only. Replies from teacher agents (`@claude`, `@ollama`, ...) may grow a personal copy, never the base checkpoint: `grow_my_models.sh --target mid` reads `runs/mid_ko_chat.pt` and writes `runs/mid_ko_chat_personal.pt` and `runs/mid_ko_chat_personal_q8.gguf` (the launchers try that personal GGUF first). Do not publish or sell the personal files.
+
 ## Third-party data and models
 
 This repository ships no model weights and no third-party datasets. The built-in `starter` corpus is generated from templates written by the project. Scripts can download things at run time, and those have their own licenses:
@@ -193,7 +200,7 @@ Details are in [NOTICE](NOTICE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md
 | `src/minibrain/data_prep.py` | `starter` / `local` / `wiki-ko`(`exintro=1&exlimit=20`) / `wiki-en` 말뭉치 수집 및 `uint32` 바이너리 캐시 |
 | `src/minibrain/config.py` | `micro` · `nano` · `small` · `base` 프리셋 및 `--attn gqa\|sda\|hybrid`, `--mlp swiglu\|relu\|moe` 설정 |
 | `src/minibrain/model_torch.py` | PyTorch `ModernGPT` (`GQA`, Upstage `SolarDeltaAttention`, `Hybrid`, `SwiGLU`, `Top-2 MoE`) |
-| `src/minibrain/optim_torch.py` | `AdamW` + 5-step Newton-Schulz 직교화 `MuonAdamW` |
+| `src/minibrain/optim_torch.py` | `AdamW` + 5-step Newton-Schulz 직교화 `MuonAdamW` + 메모리 절약용 `Adafactor`(`--optim adafactor`, 선택 사항) |
 | `src/minibrain/train_torch.py` | CUDA (`bf16`/`fp16` AMP, `--compile`) · Apple MPS · CPU 학습 + `--save-every`/`--resume` |
 | `src/minibrain/model_mlx.py` | Apple Silicon 네이티브 MLX `MLXModernGPT` 대칭 구현 (`GQA`, `SDA`, `Hybrid`, `MoE`) |
 | `src/minibrain/train_mlx.py` | `torch` 미로딩 순수 Apple MLX 학습 + `--time-budget` + `--grad-accum` + Top-K 샘플링 |
@@ -204,7 +211,6 @@ Details are in [NOTICE](NOTICE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md
 | `colab/finetune_grpo_gguf_colab.py` | Unsloth+TRL `Qwen3.5-4B` SFT+GRPO → `Q4_K_M` `.gguf` 변환기 (`PocketPal AI`/`Qwen AI`) |
 | `scripts/finetune_mlx_mac.sh` | M4 맥북 16GB 로컬 `mlx-lm` LoRA SFT + Fuse 스크립트 |
 | `src/minibrain/ablate.py` | Step 2(`legacy` vs `modern`+`muon`) 및 Step 4(`GQA` vs `SDA` vs `Hybrid` vs `MoE`) A/B 비교 |
-| `scripts/init_experiment.sh` | 실험 브랜치에서 잠긴 채점기(`experiment_loop.py`) 기준선을 1줄로 고정 |
 
 ## 1. 맥북 초기 설치 및 한국어 위키 캐시 생성
 
@@ -264,11 +270,6 @@ bash ~/mini-brain/scripts/finetune_mlx_mac.sh --dry-run
 Google Colab 실전 스케일업·GGUF 내보내기: `colab/MiniBrain_Step5_Colab.ipynb` 파일을 Colab에 업로드해 GPU 런타임에서 실행하세요 (`pretrain_colab.py` + `finetune_grpo_gguf_colab.py` 포함).
 
 ## 4. 자동 탐색 루프 & 단위 테스트
-
-실험 브랜치에서 기준선(`VAL_BPB`) 잠금 (채점기 `experiment_loop.py`는 이 저장소에 포함되어 있지 않으므로 직접 경로를 지정하거나 환경변수 `MINIBRAIN_EXPERIMENT_LOOP`를 설정하세요):
-```zsh
-git -C ~/mini-brain checkout -b exp/tune-sda && bash ~/mini-brain/scripts/init_experiment.sh --experiment-loop /path/to/experiment_loop.py --backend mlx --preset nano --time-budget 30 --data-dir data/starter
-```
 
 단위 테스트 실행:
 ```zsh

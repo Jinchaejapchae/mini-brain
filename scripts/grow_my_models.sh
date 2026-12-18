@@ -3,8 +3,15 @@
 # Feeds collected teacher-agent replies (`data/distill/collected.jsonl`) + optional vault notes
 # into your own local models:
 #   --target mlx  : fine-tune @my-mlx (Apple Silicon MLX LoRA)
-#   --target mid  : fine-tune 100% self-trained MiniBrain 26M (`runs/mid_ko_chat.pt`) + GGUF export
+#   --target mid  : fine-tune 100% self-trained MiniBrain 26M + GGUF export, into a PERSONAL copy
 #   --target both : grow BOTH models in one command
+#
+# Model principle (decided 2026-12-19): the model that is sold is our own model trained only on our own
+# data. Teacher-agent replies (@claude, @ollama/Qwen, ...) may grow a personal, local-only copy, never the
+# base checkpoint. So Track A reads the base `runs/mid_ko_chat.pt` (or the personal copy when it already
+# exists) and always writes `runs/mid_ko_chat_personal.pt` + `runs/mid_ko_chat_personal_q8.gguf`; the base
+# checkpoint is never overwritten. Records holding a secret, an e-mail address or a phone number are dropped
+# again here, so files collected before the filter was widened are cleaned too.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +22,8 @@ DISTILL_FILE="$REPO_ROOT/data/distill/collected.jsonl"
 VAULT_DIR=""
 OUT_DATA_DIR="$REPO_ROOT/data/distill_sft"
 MID_CKPT="$REPO_ROOT/runs/mid_ko_chat.pt"
-MID_GGUF="$REPO_ROOT/runs/mid_ko_chat_q8.gguf"
+MID_OUT="$REPO_ROOT/runs/mid_ko_chat_personal.pt"
+MID_GGUF="$REPO_ROOT/runs/mid_ko_chat_personal_q8.gguf"
 MID_STEPS=40
 MLX_ITERS=120
 MIN_SAMPLES=20
@@ -30,6 +38,7 @@ while [ $# -gt 0 ]; do
     --vault) VAULT_DIR="${2:-}"; shift 2 ;;
     --out-data) OUT_DATA_DIR="${2:-}"; shift 2 ;;
     --mid-ckpt) MID_CKPT="${2:-}"; shift 2 ;;
+    --mid-out) MID_OUT="${2:-}"; shift 2 ;;
     --mid-gguf) MID_GGUF="${2:-}"; shift 2 ;;
     --mid-steps) MID_STEPS="${2:-}"; shift 2 ;;
     --mlx-iters) MLX_ITERS="${2:-}"; shift 2 ;;
@@ -38,7 +47,7 @@ while [ $# -gt 0 ]; do
     --force) FORCE=1; shift 1 ;;
     --dry-run) DRY_RUN=1; shift 1 ;;
     -h|--help)
-      echo "Usage: $0 [--target mlx|mid|both] [--distill FILE] [--vault DIR] [--include-vault-sft] [--min-samples 20] [--mid-steps 40] [--mlx-iters 120] [--force] [--dry-run]"
+      echo "Usage: $0 [--target mlx|mid|both] [--distill FILE] [--vault DIR] [--include-vault-sft] [--mid-ckpt BASE.pt] [--mid-out PERSONAL.pt] [--mid-gguf PERSONAL.gguf] [--min-samples 20] [--mid-steps 40] [--mlx-iters 120] [--force] [--dry-run]"
       exit 0
       ;;
     *) echo "[오류] 알 수 없는 옵션: $1" >&2; exit 1 ;;
@@ -64,6 +73,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "DISTILL_FILE=$DISTILL_FILE"
   echo "OUT_DATA_DIR=$OUT_DATA_DIR"
   echo "MID_CKPT=$MID_CKPT"
+  echo "MID_OUT=$MID_OUT"
   echo "MID_GGUF=$MID_GGUF"
   exit 0
 fi
@@ -88,7 +98,7 @@ if [ "$INCLUDE_VAULT_SFT" -eq 1 ] && [ -d "$REPO_ROOT/data/my_vault_sft" ]; then
   VAULT_SFT_DIR="$REPO_ROOT/data/my_vault_sft"
 fi
 
-"$PY_BIN" - "$DISTILL_FILE" "$OUT_DATA_DIR" "$VAULT_TMP" "$VAULT_SFT_DIR" <<'PY'
+"$PY_BIN" - "$DISTILL_FILE" "$OUT_DATA_DIR" "$VAULT_TMP" "$VAULT_SFT_DIR" "$REPO_ROOT" <<'PY'
 import json
 import random
 import sys
@@ -98,13 +108,17 @@ distill_path = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
 vault_tmp = Path(sys.argv[3]) if sys.argv[3] else None
 vault_sft_dir = Path(sys.argv[4]) if sys.argv[4] else None
+sys.path.insert(0, str(Path(sys.argv[5]) / "src"))
+from minibrain.posttrain_data import contains_personal_info, contains_secret
 
 records = []
 seen = set()
+dropped_private = 0
 
 STUDENT_PEERS = {"my-mlx", "local-minibrain"}
 
 def load_jsonl(p: Path, filter_students: bool = False) -> None:
+    global dropped_private
     if not p.is_file():
         return
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -122,6 +136,11 @@ def load_jsonl(p: Path, filter_students: bool = False) -> None:
         msgs = obj.get("messages")
         if not isinstance(msgs, list) or len(msgs) < 2:
             continue
+        if filter_students:
+            text = "\n".join(str(m.get("content", "")) for m in msgs if isinstance(m, dict))
+            if contains_secret(text) or contains_personal_info(text):
+                dropped_private += 1
+                continue
         key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
         if key in seen:
             continue
@@ -154,7 +173,7 @@ train_recs = records[val_n:] if len(records) > val_n else records
     encoding="utf-8",
 )
 (out_dir / ".total_count").write_text(str(len(records)), encoding="utf-8")
-print(f"GROW_DATASET_READY total={len(records)} train={len(train_recs)} valid={len(val_recs)}")
+print(f"GROW_DATASET_READY total={len(records)} train={len(train_recs)} valid={len(val_recs)} dropped_private={dropped_private}")
 PY
 
 if [ -n "$VAULT_TMP" ] && [ -d "$VAULT_TMP" ]; then
@@ -162,16 +181,24 @@ if [ -n "$VAULT_TMP" ] && [ -d "$VAULT_TMP" ]; then
 fi
 
 if [ "$TARGET" = "mid" ] || [ "$TARGET" = "both" ]; then
-  if [ -f "$MID_CKPT" ]; then
-    echo "[Grow Track A] Fine-tuning self-trained 26M MiniBrain ($MID_CKPT)..."
+  MID_SRC="$MID_CKPT"
+  if [ -f "$MID_OUT" ]; then
+    MID_SRC="$MID_OUT"
+  fi
+  if [ "$(cd "$(dirname "$MID_OUT")" 2>/dev/null && pwd)/$(basename "$MID_OUT")" = "$(cd "$(dirname "$MID_CKPT")" 2>/dev/null && pwd)/$(basename "$MID_CKPT")" ]; then
+    echo "[오류] --mid-out 이 기본 체크포인트($MID_CKPT)와 같습니다. 에이전트 답변으로 학습한 모델은 개인용 파일로만 저장합니다." >&2
+    exit 5
+  fi
+  if [ -f "$MID_SRC" ]; then
+    echo "[Grow Track A] Fine-tuning a personal copy of self-trained 26M MiniBrain ($MID_SRC -> $MID_OUT)..."
     "$PY_BIN" -m minibrain.sft_torch \
-      --load "$MID_CKPT" \
+      --load "$MID_SRC" \
       --sft-data "$OUT_DATA_DIR/train.jsonl" \
       --val-data "$OUT_DATA_DIR/valid.jsonl" \
       --steps "$MID_STEPS" \
-      --save "$MID_CKPT"
+      --save "$MID_OUT"
     "$PY_BIN" -m minibrain.gguf_export \
-      --load "$MID_CKPT" \
+      --load "$MID_OUT" \
       --out "$MID_GGUF" \
       --quant q8_0 \
       --force

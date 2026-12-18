@@ -58,7 +58,7 @@ def _spy_batches(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
     return seen
 
 
-@pytest.mark.parametrize("optim", ["adamw", "muon"])
+@pytest.mark.parametrize("optim", ["adamw", "muon", "adafactor"])
 def test_resume_continues_batches_and_losses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, optim: str) -> None:
     ck = tmp_path / "m.pt"
     seen = _spy_batches(monkeypatch)

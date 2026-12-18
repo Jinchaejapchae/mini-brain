@@ -47,7 +47,7 @@ def _save_state(path: Path, res: dict, **extra) -> None:
 
 
 # 1. weight decay on resume ---------------------------------------------------------------------------------------
-@pytest.mark.parametrize("optim", ["adamw", "muon"])
+@pytest.mark.parametrize("optim", ["adamw", "muon", "adafactor"])
 def test_resume_reapplies_requested_weight_decay(tmp_path: Path, optim: str) -> None:
     ck = tmp_path / "m.pt"
     first = _run(optim_name=optim, weight_decay=0.01, save_path=ck, save_every=3)

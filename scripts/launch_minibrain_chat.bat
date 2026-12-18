@@ -32,6 +32,9 @@ if errorlevel 1 (
 )
 
 if "%MODEL%"=="" (
+  if exist "%REPO_DIR%\runs\mid_ko_chat_personal_q8.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko_chat_personal_q8.gguf"
+)
+if "%MODEL%"=="" (
   if exist "%REPO_DIR%\runs\mid_ko_chat_q8.gguf" set "MODEL=%REPO_DIR%\runs\mid_ko_chat_q8.gguf"
 )
 if "%MODEL%"=="" (
