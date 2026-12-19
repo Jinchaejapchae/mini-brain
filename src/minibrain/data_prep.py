@@ -73,9 +73,14 @@ def _package_version() -> str:
     try:
         from importlib import metadata
 
-        return metadata.version("minibrain")
+        for dist in ("nouslet", "minibrain"):  # current distribution name first, then the pre-rename one
+            try:
+                return metadata.version(dist)
+            except metadata.PackageNotFoundError:
+                continue
     except Exception:  # noqa: BLE001
-        return "0.5"
+        pass
+    return "0.5"
 
 
 _jitter = random.Random()  # private: never touches the global random state
@@ -182,7 +187,7 @@ def fetch_wikipedia_docs(
     seen_lines: set[str] = set()
     collected_articles = 0
     max_requests = max(8, (target_articles // 10) + 6)
-    headers = {"User-Agent": f"MiniBrain-Research/{_package_version()} (https://github.com/Jinchaejapchae/mini-brain)"}
+    headers = {"User-Agent": f"Nouslet-Research/{_package_version()} (https://github.com/Jinchaejapchae/mini-brain)"}
     label = f"wiki-{lang}"
     failures = [0]
 

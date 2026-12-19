@@ -41,7 +41,7 @@ def cosine_lr(
     return max_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
 
 
-def build_arg_parser(description: str = "MiniBrain training CLI") -> argparse.ArgumentParser:
+def build_arg_parser(description: str = "Nouslet training CLI") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--preset", default="micro", choices=["micro", "nano", "small", "base"])
     parser.add_argument("--norm", default="rms", choices=["rms", "layer"])

@@ -231,7 +231,7 @@ pub(super) fn handle_handoff(
                 let status_ev = format!(
                     "data: {{\"status\":\"{}\"}}\n\n",
                     json_escape(&format!(
-                        "⚡ [MiniBrain] 이전 동일 질문 캐시({} · $0 · 0ms)에서 즉시 응답합니다.",
+                        "⚡ [Nouslet] 이전 동일 질문 캐시({} · $0 · 0ms)에서 즉시 응답합니다.",
                         hit.original_peer
                     ))
                 );
@@ -336,11 +336,11 @@ pub(super) fn handle_handoff(
     let res = if force_local_only {
         if recalled_hits.is_empty() {
             emit_event(HandoffStreamEvent::Status(
-                "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.",
+                "⚡ [Nouslet] 간단한 질문이라 내장 로컬 Nouslet($0)이 바로 처리하겠습니다.",
             ));
         } else {
             let notice = format!(
-                "⚡ [MiniBrain] 간단한 질문이라 내장 로컬 MiniBrain($0)이 과거 기억 {}건을 참고해 바로 처리하겠습니다.",
+                "⚡ [Nouslet] 간단한 질문이라 내장 로컬 Nouslet($0)이 과거 기억 {}건을 참고해 바로 처리하겠습니다.",
                 recalled_hits.len()
             );
             emit_event(HandoffStreamEvent::Status(&notice));

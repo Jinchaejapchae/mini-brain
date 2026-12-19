@@ -17,16 +17,16 @@ rem so server fixes take effect. cargo returns immediately when nothing changed.
 where cargo >nul 2>nul
 if errorlevel 1 (
   if not exist "%RUST_BIN%" (
-    echo [MiniBrain] cargo not found on PATH. Install Rust from https://rustup.rs
+    echo [Nouslet] cargo not found on PATH. Install Rust from https://rustup.rs
     exit /b 1
   )
-  echo [MiniBrain] WARNING: cargo not found; using the existing binary without checking for updates.
+  echo [Nouslet] WARNING: cargo not found; using the existing binary without checking for updates.
 ) else (
-  echo [MiniBrain] Checking release Rust runtime is up to date...
+  echo [Nouslet] Checking release Rust runtime is up to date...
   cargo build --release --manifest-path "%REPO_DIR%\rust\Cargo.toml"
   if errorlevel 1 (
     if not exist "%RUST_BIN%" exit /b 1
-    echo [MiniBrain] WARNING: rebuild failed ^(is an older MiniBrain still running?^). Close it and run this launcher again so the new build is used.
+    echo [Nouslet] WARNING: rebuild failed ^(is an older Nouslet still running?^). Close it and run this launcher again so the new build is used.
     exit /b 1
   )
 )
@@ -59,19 +59,19 @@ if "%MODEL%"=="" (
 )
 
 if "%MODEL%"=="" (
-  echo [MiniBrain] No .gguf model found in "%REPO_DIR%\runs\".
+  echo [Nouslet] No .gguf model found in "%REPO_DIR%\runs\".
   echo Pass a model path: launch_minibrain_chat.bat path\to\model.gguf
   pause
   exit /b 1
 )
 
 if not exist "%PEERS_JSON%" (
-  echo [MiniBrain] Detecting local agent peers ^> "%PEERS_JSON%"
+  echo [Nouslet] Detecting local agent peers ^> "%PEERS_JSON%"
   "%RUST_BIN%" peers init --out "%PEERS_JSON%"
 )
 
-echo [MiniBrain] Opening http://127.0.0.1:%PORT%/ with "%MODEL%"
-echo [MiniBrain] Peers: "%PEERS_JSON%"
+echo [Nouslet] Opening http://127.0.0.1:%PORT%/ with "%MODEL%"
+echo [Nouslet] Peers: "%PEERS_JSON%"
 if not defined MINIBRAIN_VAULT (set "VAULT_DIR=") else (set "VAULT_DIR=%MINIBRAIN_VAULT%")
 if defined VAULT_DIR set "VAULT_DIR=%VAULT_DIR:"=%"
 if "%VAULT_DIR%"=="" (
@@ -83,13 +83,13 @@ if "%VAULT_DIR%"=="" (
 set "VAULT_ARGS="
 if not "%VAULT_DIR%"=="" (
   if exist "%VAULT_DIR%\" (
-    echo [MiniBrain] Vault: "%VAULT_DIR%"
+    echo [Nouslet] Vault: "%VAULT_DIR%"
     set VAULT_ARGS=--vault "%VAULT_DIR%"
   )
 )
 set "BOARD_ARGS="
 if not "%BOARD_FILE%"=="" (
-  echo [MiniBrain] Board: "%BOARD_FILE%"
+  echo [Nouslet] Board: "%BOARD_FILE%"
   set BOARD_ARGS=--board "%BOARD_FILE%"
 )
 set "DISTILL_ARGS="

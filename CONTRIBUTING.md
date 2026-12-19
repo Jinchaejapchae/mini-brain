@@ -1,6 +1,6 @@
-# Contributing to MiniBrain
+# Contributing to Nouslet
 
-Thanks for helping. MiniBrain is a small from-scratch LLM that must stay runnable on a CPU-only, low-spec machine
+Thanks for helping. Nouslet is a small from-scratch LLM that must stay runnable on a CPU-only, low-spec machine
 (Linux and macOS; Windows is a goal that CI checks, not yet verified on real hardware). By contributing you agree your work is licensed under Apache-2.0 (see [LICENSE](LICENSE)).
 
 ## Dev setup

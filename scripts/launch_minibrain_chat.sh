@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CWD-independent one-click launcher for MiniBrain Rust Local Chat + Zero-API-Key Peer Hub.
+# CWD-independent one-click launcher for Nouslet Rust Local Chat + Zero-API-Key Peer Hub.
 set -euo pipefail
 
 # Hydrate PATH for macOS Finder double-click launches (which do not source ~/.zshrc).
@@ -46,12 +46,12 @@ rust_bin_is_stale() {
 
 if rust_bin_is_stale; then
   if [[ ! -x "${RUST_BIN}" ]]; then
-    echo "[MiniBrain] Building release Rust runtime (first run)..."
+    echo "[Nouslet] Building release Rust runtime (first run)..."
     bash "${REPO_DIR}/scripts/build_rust.sh" release
   else
-    echo "[MiniBrain] Rust sources changed since the last build — rebuilding release runtime..."
+    echo "[Nouslet] Rust sources changed since the last build — rebuilding release runtime..."
     if ! bash "${REPO_DIR}/scripts/build_rust.sh" release; then
-      echo "[MiniBrain] WARNING: rebuild failed; continuing with the previous binary (fixes in the new code are NOT active)." >&2
+      echo "[Nouslet] WARNING: rebuild failed; continuing with the previous binary (fixes in the new code are NOT active)." >&2
     fi
   fi
 fi
@@ -76,19 +76,19 @@ running_server_is_outdated() {
 
 if server_is_up; then
   if running_server_is_outdated; then
-    echo "[MiniBrain] The running server on port ${PORT} is from an older build — restarting it."
+    echo "[Nouslet] The running server on port ${PORT} is from an older build — restarting it."
     curl -fsS --connect-timeout 1 -X POST "http://127.0.0.1:${PORT}/v1/shutdown?grace=0" >/dev/null 2>&1 || true
     for _ in $(seq 1 50); do
       server_is_up || break
       sleep 0.2
     done
     if server_is_up; then
-      echo "[MiniBrain] WARNING: could not stop the old server (started without --auto-shutdown?)." >&2
-      echo "[MiniBrain] Stop it yourself (Ctrl+C in its terminal) and run this launcher again so the new build is used." >&2
+      echo "[Nouslet] WARNING: could not stop the old server (started without --auto-shutdown?)." >&2
+      echo "[Nouslet] Stop it yourself (Ctrl+C in its terminal) and run this launcher again so the new build is used." >&2
       exit 1
     fi
   else
-    echo "[MiniBrain] Server already running at ${URL} — opening browser."
+    echo "[Nouslet] Server already running at ${URL} — opening browser."
     open_browser
     exit 0
   fi
@@ -117,7 +117,7 @@ if [[ -z "${MODEL}" ]]; then
 fi
 
 if [[ -z "${MODEL}" || ! -f "${MODEL}" ]]; then
-  echo "[MiniBrain] No .gguf model found in ${REPO_DIR}/runs/."
+  echo "[Nouslet] No .gguf model found in ${REPO_DIR}/runs/."
   echo "Create one with:"
   echo "  python -m minibrain.data_prep --dataset starter --out data/starter_gpt2 --vocab-size 1024 --pretok gpt2"
   echo "  python -m minibrain.train_torch --tier low --data-dir data/starter_gpt2 --steps 100 --save runs/low_gpt2.pt"
@@ -127,7 +127,7 @@ if [[ -z "${MODEL}" || ! -f "${MODEL}" ]]; then
 fi
 
 if [[ ! -f "${PEERS_JSON}" ]]; then
-  echo "[MiniBrain] Detecting local agent peers -> ${PEERS_JSON}"
+  echo "[Nouslet] Detecting local agent peers -> ${PEERS_JSON}"
   "${RUST_BIN}" peers init --out "${PEERS_JSON}" >/dev/null
 fi
 
@@ -151,16 +151,16 @@ if [[ -n "${BOARD_FILE}" ]]; then
   BOARD_ARGS=(--board "${BOARD_FILE}")
 fi
 
-echo "[MiniBrain] Starting hub on ${URL}"
-echo "[MiniBrain] Model: ${MODEL}"
-echo "[MiniBrain] Peers: ${PEERS_JSON}"
+echo "[Nouslet] Starting hub on ${URL}"
+echo "[Nouslet] Model: ${MODEL}"
+echo "[Nouslet] Peers: ${PEERS_JSON}"
 if [[ ${#VAULT_ARGS[@]} -gt 0 ]]; then
-  echo "[MiniBrain] Vault: ${VAULT_DIR}"
+  echo "[Nouslet] Vault: ${VAULT_DIR}"
 fi
 if [[ ${#BOARD_ARGS[@]} -gt 0 ]]; then
-  echo "[MiniBrain] Board: ${BOARD_FILE}"
+  echo "[Nouslet] Board: ${BOARD_FILE}"
 fi
-echo "[MiniBrain] Press Ctrl+C to stop."
+echo "[Nouslet] Press Ctrl+C to stop."
 
 (
   for _ in $(seq 1 40); do
@@ -177,7 +177,7 @@ if [[ "${MINIBRAIN_AUTO_MLX:-0}" == "1" ]] \
   && [[ -d "${REPO_DIR}/runs/MiniBrain-Qwen3.5-4B-MLX" ]] \
   && ! curl -fsS --connect-timeout 1 "http://127.0.0.1:${MLX_PORT}/v1/models" >/dev/null 2>&1; then
   MLX_LOG="${TMPDIR:-/tmp}/minibrain-mlx.log"
-  echo "[MiniBrain] Starting MLX peer on port ${MLX_PORT} (log: ${MLX_LOG})"
+  echo "[Nouslet] Starting MLX peer on port ${MLX_PORT} (log: ${MLX_LOG})"
   nohup bash "${REPO_DIR}/scripts/serve_mlx_peer.sh" --port "${MLX_PORT}" >"${MLX_LOG}" 2>&1 &
 fi
 

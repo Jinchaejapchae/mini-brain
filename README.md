@@ -1,6 +1,6 @@
-# MiniBrain: hardware tiers, quick start
+# Nouslet: hardware tiers, quick start
 
-MiniBrain is a small LLM built from scratch (own tokenizer, own transformer, SFT and GRPO). One codebase, three fixed model sizes:
+Nouslet (formerly MiniBrain) is a small LLM built from scratch (own tokenizer, own transformer, SFT and GRPO). One codebase, three fixed model sizes:
 
 | Tier | For | Hardware | Model (Q4 file) | What you get |
 |---|---|---|---|---|
@@ -169,6 +169,10 @@ def register():
 
 After `pip install .` of that package, `python -m minibrain.tiers --tier mid` prints `TIER_OVERRIDDEN=mid by pro` and `python -c "from minibrain.tiers import get_resource; print(get_resource('example_skill_pack'))"` prints `{'version': 1}`. Every profile is validated (known preset/attn/mlp/norm/pos/optim/amp, positive sizes); an invalid one skips the whole plugin with a `TIER_PLUGIN_SKIPPED=` line. Note (compatibility change): `low` carries a step-dependent `recipe_by_steps`; an existing plugin that copies it with `replace(low, lr=...)` (or changes `warmup_ratio`/`min_lr_ratio`) is now rejected (`TIER_PLUGIN_SKIPPED=`) and must also pass `recipe_by_steps=()` (otherwise the anchors would silently override the new values).
 
+## Name (decided 2026-12-19)
+
+The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *-let*: a small mind). Only user-facing text changed: banners, the Web UI, MCP tool descriptions, the A2A Agent Card name and the pip distribution name (`nouslet`). The Python package (`import minibrain`), the Rust crate and binary (`minibrain-rs`), script and notebook file names, `MINIBRAIN_*` environment variables, the `X-MiniBrain-Token` header and the `minibrain` model id stay as they are, so existing checkpoints, launchers and peer configs keep working. The training data's built-in assistant name is unchanged too: changing it means retraining the chat models.
+
 ## Phones, optimizer and training data (decided 2026-12-19)
 
 - **Phones stay on low in `--tier auto`.** On Android (including Termux) or iOS, `auto` picks `low` whatever the RAM, because a phone app gets about 2 GB while mid's training budget is about 2.9 GB. `--tier mid` by hand still works. `MINIBRAIN_PHONE=1` or `0` overrides the phone check.
@@ -187,7 +191,7 @@ Details are in [NOTICE](NOTICE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md
 
 ---
 
-# MiniBrain — 바닥부터 만드는 현대식 미니 LLM (`PyTorch` + `Apple MLX`)
+# Nouslet (구 MiniBrain) — 바닥부터 만드는 현대식 미니 LLM (`PyTorch` + `Apple MLX`)
 
 바닥부터 **Byte-Level BPE 토크나이저**, 현대 트랜스포머 블록(`RMSNorm`, `RoPE`, `SwiGLU`, `GQA`, `Muon`), **바이너리 토큰 캐시(`data_prep`)**, **고정 시간 예산 학습(`--time-budget`)**, 그리고 Upstage 논문 **Solar Delta Attention (`SDA`)** · **Hybrid `SDA+GQA`** · **Top-2 MoE**를 직접 구현해 `VAL_BPB`로 실험하는 저장소입니다.
 

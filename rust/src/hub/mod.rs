@@ -705,37 +705,37 @@ pub fn format_handoff_notice(
     if let Some(prev) = failed_peer {
         if peer_name == "local-minibrain" {
             return format!(
-                "🔄 [MiniBrain] @{prev} 연결이 어려워 내장 로컬 MiniBrain으로 자동 전환해 이어서 처리하겠습니다."
+                "🔄 [Nouslet] @{prev} 연결이 어려워 내장 로컬 Nouslet으로 자동 전환해 이어서 처리하겠습니다."
             );
         }
         return format!(
-            "🔄 [MiniBrain] @{prev} 연결이 어려워 @{peer_name} 에이전트로 자동 전환해 이어서 처리하겠습니다."
+            "🔄 [Nouslet] @{prev} 연결이 어려워 @{peer_name} 에이전트로 자동 전환해 이어서 처리하겠습니다."
         );
     }
     if peer_name == "local-minibrain" {
-        return "⚡ [MiniBrain] 내장 로컬 MiniBrain($0)이 바로 처리하겠습니다.".to_string();
+        return "⚡ [Nouslet] 내장 로컬 Nouslet($0)이 바로 처리하겠습니다.".to_string();
     }
     match capability {
         "deep-reasoning" => format!(
-            "🤝 [MiniBrain] 깊은 추론·분석이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
+            "🤝 [Nouslet] 깊은 추론·분석이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
         ),
         "code" | "refactor" => format!(
-            "🤝 [MiniBrain] 코드·개발 작업으로 판단되어 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
+            "🤝 [Nouslet] 코드·개발 작업으로 판단되어 @{peer_name} 에이전트를 당겨서 처리하겠습니다."
         ),
         "research" => format!(
-            "🤝 [MiniBrain] 조사·리서치가 필요한 작업이라 @{peer_name} 에이전트를 당겨서 확인하겠습니다."
+            "🤝 [Nouslet] 조사·리서치가 필요한 작업이라 @{peer_name} 에이전트를 당겨서 확인하겠습니다."
         ),
         "planning" => format!(
-            "🤝 [MiniBrain] 작업 계획 수립이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 진행하겠습니다."
+            "🤝 [Nouslet] 작업 계획 수립이 필요한 작업이라 @{peer_name} 에이전트를 당겨서 진행하겠습니다."
         ),
         "review" => format!(
-            "🤝 [MiniBrain] 결과 검토가 필요한 작업이라 @{peer_name} 에이전트에게 리뷰를 맡기겠습니다."
+            "🤝 [Nouslet] 결과 검토가 필요한 작업이라 @{peer_name} 에이전트에게 리뷰를 맡기겠습니다."
         ),
         "writing" => format!(
-            "🤝 [MiniBrain] 문서·작성 작업이라 @{peer_name} 에이전트를 당겨서 정리하겠습니다."
+            "🤝 [Nouslet] 문서·작성 작업이라 @{peer_name} 에이전트를 당겨서 정리하겠습니다."
         ),
         _ => format!(
-            "⚡ [MiniBrain] 빠른 응답을 위해 @{peer_name} 에이전트를 연결해 처리하겠습니다."
+            "⚡ [Nouslet] 빠른 응답을 위해 @{peer_name} 에이전트를 연결해 처리하겠습니다."
         ),
     }
 }

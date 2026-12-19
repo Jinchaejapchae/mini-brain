@@ -269,7 +269,7 @@ def test_loading_a_gguf_or_garbage_gives_clean_message(tmp_path, capsys):
     for bad in (g, junk):
         assert ge.main(["--load", str(bad), "--out", str(tmp_path / "x.gguf")]) == 2
         err = capsys.readouterr().err
-        assert "MiniBrain" in err and "weights_only=False" not in err and "Traceback" not in err
+        assert "Nouslet" in err and "weights_only=False" not in err and "Traceback" not in err
         assert not (tmp_path / "x.gguf").exists()
     plain = tmp_path / "plain.pt"
     torch.save({"a": 1}, plain)

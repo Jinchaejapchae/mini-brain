@@ -261,7 +261,7 @@ def test_no_plugins_installed_means_core_only():
 def test_product_name_is_one_constant():
     from minibrain.brand import PRODUCT_NAME
 
-    assert PRODUCT_NAME == "MiniBrain"
+    assert PRODUCT_NAME == "Nouslet"
 
 
 def test_empty_tier_is_an_error():

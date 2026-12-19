@@ -104,7 +104,7 @@ class OutputPathError(ValueError):
 
 
 class CheckpointLoadError(ValueError):
-    """--load is not a MiniBrain checkpoint (wrong or damaged file)."""
+    """--load is not a Nouslet checkpoint (wrong or damaged file)."""
 
 
 class TokenizerExportError(ValueError):
@@ -438,14 +438,14 @@ def load_checkpoint(path: Path) -> tuple[ModelConfig, ByteBPETokenizer, dict[str
         ck = torch.load(Path(path).resolve(), map_location="cpu", weights_only=True)
     except (pickle.UnpicklingError, RuntimeError, EOFError):
         raise CheckpointLoadError(
-            f"{path} is not a MiniBrain checkpoint (not a torch weights_only file; a GGUF, an unrelated pickle or a damaged file). "
+            f"{path} is not a Nouslet checkpoint (not a torch weights_only file; a GGUF, an unrelated pickle or a damaged file). "
             f"Pass the .pt written by train_torch/sft_torch/grpo_torch.\n"
-            f"{path} 는 MiniBrain 체크포인트가 아닙니다 (torch weights_only 파일이 아니거나 GGUF·다른 pickle·손상된 파일). "
+            f"{path} 는 Nouslet 체크포인트가 아닙니다 (torch weights_only 파일이 아니거나 GGUF·다른 pickle·손상된 파일). "
             f"train_torch/sft_torch/grpo_torch 가 만든 .pt 를 지정하세요."
         ) from None
     if not isinstance(ck, dict) or not {"config", "tokenizer", "weights"} <= set(ck):
         raise CheckpointLoadError(
-            f"{path}: missing config/tokenizer/weights; not a MiniBrain checkpoint / config·tokenizer·weights가 없어 MiniBrain 체크포인트가 아닙니다"
+            f"{path}: missing config/tokenizer/weights; not a Nouslet checkpoint / config·tokenizer·weights가 없어 Nouslet 체크포인트가 아닙니다"
         )
     cfg = ModelConfig.from_dict(ck["config"])
     tok = ByteBPETokenizer.from_dict(ck["tokenizer"])
@@ -524,7 +524,7 @@ def read_back(path: Path) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ..
 # ------------------------------------------------------------------------------------------------ CLI
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Export a MiniBrain checkpoint (plain Llama-style ModernGPT) to a llama.cpp GGUF. / MiniBrain 체크포인트를 llama.cpp GGUF로 내보냅니다."
+        description="Export a Nouslet checkpoint (plain Llama-style ModernGPT) to a llama.cpp GGUF. / Nouslet 체크포인트를 llama.cpp GGUF로 내보냅니다."
     )
     p.add_argument("--load", required=True, type=Path, help="checkpoint .pt (weights_only) / 체크포인트")
     p.add_argument("--out", required=True, type=Path, help="output .gguf / 출력 파일")

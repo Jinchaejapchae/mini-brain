@@ -297,7 +297,7 @@ fn cli_chat_interactive_piped() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr={stderr}");
-    assert!(stderr.contains("MiniBrain chat ready:"), "stderr={stderr}");
+    assert!(stderr.contains("Nouslet chat ready:"), "stderr={stderr}");
     assert!(stdout.contains("[session reset]"), "stdout={stdout}");
     assert!(stdout.contains("DECODE_TOK_PER_SEC="), "stdout={stdout}");
     // Second turn must reuse a non-zero cached prefix from turn 1.

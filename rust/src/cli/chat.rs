@@ -131,7 +131,7 @@ pub(crate) fn cmd_chat(args: &[String]) -> Result<(), String> {
     }
 
     eprintln!(
-        "MiniBrain chat ready: model={} ctx={} simd={} mode={} peers={} board={} (commands: /peers, /board, @peer, @team, /plan, /delegate, /reset, /stats, /quit)",
+        "Nouslet chat ready: model={} ctx={} simd={} mode={} peers={} board={} (commands: /peers, /board, @peer, @team, /plan, /delegate, /reset, /stats, /quit)",
         model.cfg.name,
         model.cfg.context_length,
         simd_backend_name(),
