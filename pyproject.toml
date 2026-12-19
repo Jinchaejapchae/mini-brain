@@ -3,14 +3,14 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "minibrain"
+name = "nouslet"
 version = "0.5.0"
-description = "MiniBrain Step 2-5: From-scratch Byte-BPE, ModernGPT/SDA/MoE, Colab GPU scale-up, and SFT/GRPO post-training"
+description = "Nouslet (formerly MiniBrain) Step 2-5: From-scratch Byte-BPE, ModernGPT/SDA/MoE, Colab GPU scale-up, and SFT/GRPO post-training"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-authors = [{name = "MiniBrain contributors"}]
+authors = [{name = "Nouslet contributors"}]
 keywords = ["llm", "from-scratch", "transformer", "tokenizer", "bpe", "low-spec", "cpu", "education"]
 classifiers = [
     "Development Status :: 3 - Alpha",

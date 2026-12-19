@@ -74,9 +74,9 @@ fn tool_text_result(text: &str, is_error: bool) -> String {
 
 const CORE_TOOLS_JSON: &str = concat!(
         "{\"name\":\"minibrain_chat\",",
-        "\"description\":\"Send a message to the local MiniBrain GGUF model with incremental KV-cache reuse across turns.\",",
+        "\"description\":\"Send a message to the local Nouslet GGUF model with incremental KV-cache reuse across turns.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
-        "\"message\":{\"type\":\"string\",\"description\":\"User message to send to MiniBrain\"},",
+        "\"message\":{\"type\":\"string\",\"description\":\"User message to send to Nouslet\"},",
         "\"system\":{\"type\":\"string\",\"description\":\"Optional system prompt ('default', 'compact', or custom text)\"},",
         "\"max_tokens\":{\"type\":\"integer\",\"description\":\"Max tokens to generate (default 128)\"},",
         "\"temperature\":{\"type\":\"number\",\"description\":\"Sampling temperature (0 = greedy, default 0.7)\"},",
@@ -84,14 +84,14 @@ const CORE_TOOLS_JSON: &str = concat!(
         "\"reset\":{\"type\":\"boolean\",\"description\":\"Clear conversation history and KV cache before this turn\"}",
         "},\"required\":[\"message\"]}},",
         "{\"name\":\"minibrain_complete\",",
-        "\"description\":\"Raw text continuation using the local MiniBrain GGUF model.\",",
+        "\"description\":\"Raw text continuation using the local Nouslet GGUF model.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"prompt\":{\"type\":\"string\",\"description\":\"Text prompt to continue\"},",
         "\"max_tokens\":{\"type\":\"integer\",\"description\":\"Max tokens to generate (default 64)\"},",
         "\"temperature\":{\"type\":\"number\",\"description\":\"Sampling temperature (0 = greedy, default 0.7)\"}",
         "},\"required\":[\"prompt\"]}},",
         "{\"name\":\"minibrain_handoff\",",
-        "\"description\":\"Delegate a subtask to the best-suited configured peer agent (CLI/MCP/HTTP, zero API keys) with automatic failover to local MiniBrain.\",",
+        "\"description\":\"Delegate a subtask to the best-suited configured peer agent (CLI/MCP/HTTP, zero API keys) with automatic failover to local Nouslet.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"task\":{\"type\":\"string\",\"description\":\"Subtask to delegate\"},",
         "\"peer\":{\"type\":\"string\",\"description\":\"Optional explicit peer agent name\"},",
@@ -114,20 +114,20 @@ const CORE_TOOLS_JSON: &str = concat!(
         "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional overall board timeout in milliseconds (0 = no timeout)\"}",
         "},\"required\":[\"task\"]}},",
         "{\"name\":\"minibrain_tokenize\",",
-        "\"description\":\"Encode text into MiniBrain GGUF token IDs and count tokens.\",",
+        "\"description\":\"Encode text into Nouslet GGUF token IDs and count tokens.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"text\":{\"type\":\"string\",\"description\":\"Text to tokenize\"},",
         "\"add_bos\":{\"type\":\"boolean\",\"description\":\"Prepend BOS token (default false)\"},",
         "\"add_eos\":{\"type\":\"boolean\",\"description\":\"Append EOS token (default false)\"}",
         "},\"required\":[\"text\"]}},",
         "{\"name\":\"minibrain_model_info\",",
-        "\"description\":\"Return architecture, context length, vocabulary size, KV cache size, and active SIMD backend of the loaded MiniBrain model.\",",
+        "\"description\":\"Return architecture, context length, vocabulary size, KV cache size, and active SIMD backend of the loaded Nouslet model.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
 );
 
 const BOARD_TOOLS_JSON: &str = concat!(
         "{\"name\":\"minibrain_board_list\",",
-        "\"description\":\"List tasks on the shared MiniBrain task board with per-state counts.\",",
+        "\"description\":\"List tasks on the shared Nouslet task board with per-state counts.\",",
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{",
         "\"status\":{\"type\":\"string\",\"description\":\"Optional filter: pending, running, done, failed\"},",
         "\"group\":{\"type\":\"string\",\"description\":\"Optional group filter\"}",
@@ -907,7 +907,7 @@ pub fn run_mcp_io<R: BufRead, W: Write>(
         let response = match method {
             "initialize" => {
                 let init_res = format!(
-                    "{{\"protocolVersion\":\"{MCP_PROTOCOL_VERSION}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"minibrain-rs\",\"version\":\"0.1.0\"}},\"instructions\":\"Local zero-dependency MiniBrain GGUF inference server (model={}, simd={}).\"}}",
+                    "{{\"protocolVersion\":\"{MCP_PROTOCOL_VERSION}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"minibrain-rs\",\"version\":\"0.1.0\"}},\"instructions\":\"Local zero-dependency Nouslet GGUF inference server (model={}, simd={}).\"}}",
                     json_escape(&model.cfg.name),
                     simd_backend_name(),
                 );

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="minibrain-token" content="__MINIBRAIN_UI_TOKEN__">
-<title>MiniBrain Rust Local Chat</title>
+<title>Nouslet Rust Local Chat</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" onload="if(window.rerenderAllMath)window.rerenderAllMath()"></script>
 <style>
@@ -128,7 +128,7 @@
 <header>
   <div class="brand">
     <button id="sideBtn" class="btn" type="button" title="대화 기록 열기/닫기">☰</button>
-    MiniBrain Rust
+    Nouslet Rust
     <span id="info" class="pill">loading...</span>
     <button id="peersBadge" class="pill pill-btn" type="button" title="클릭하여 연결된 에이전트 ON/OFF 관리">local only</button>
     <span id="vaultBadge" class="pill" style="display:none">vault</span>
@@ -144,7 +144,7 @@
     <label>Max <input id="maxtok" type="number" step="16" min="8" max="2048" value="256"></label>
     <label><input id="raw" type="checkbox"> Raw</label>
     <button id="resetBtn" class="btn" type="button">Reset</button>
-    <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="MiniBrain 로컬 서버를 완전히 종료합니다">종료</button>
+    <button id="quitBtn" class="btn" type="button" style="display:none;border-color:#da3633;color:#f85149" title="Nouslet 로컬 서버를 완전히 종료합니다">종료</button>
   </div>
   <div id="peersPanel" role="dialog" aria-label="에이전트 연결 관리"></div>
   <div id="distillPanel" role="dialog" aria-label="모델 자동 학습 관리"></div>
@@ -215,13 +215,13 @@ let sessions=[],activeId='',history=[],acAll=[],acMatches=[],acIdx=0,peersData=[
 const builtinTargets=[
   {name:'auto',desc:'자동 선택 (능력별 최적 에이전트 + 폴백)'},
   {name:'team',desc:'병렬 협업 (여러 에이전트 동시 실행 & 통합)'},
-  {name:'local',desc:'로컬 MiniBrain 직접 대화 (스트리밍)'}
+  {name:'local',desc:'로컬 Nouslet 직접 대화 (스트리밍)'}
 ];
 acAll=[...builtinTargets];
 const distillTargets=[
-  {id:'mid',label:'🌱 MiniBrain 26M',title:'내장 26M GGUF 학습 (20 steps)'},
+  {id:'mid',label:'🌱 Nouslet 26M',title:'내장 26M GGUF 학습 (20 steps)'},
   {id:'mlx',label:'⚡ @my-mlx',title:'로컬 MLX LoRA 학습 (60 iters)'},
-  {id:'both',label:'🚀 둘 다',title:'MiniBrain 26M + @my-mlx 순차 학습'}
+  {id:'both',label:'🚀 둘 다',title:'Nouslet 26M + @my-mlx 순차 학습'}
 ];
 function renderDistillPanel(){
   if(!distillData||!distillData.enabled)return;
@@ -837,7 +837,7 @@ quitBtn.onclick=async()=>{
   send.disabled=true;inp.disabled=true;quitBtn.disabled=true;
   try{await fetch('/v1/shutdown?grace=0',{method:'POST'});}catch(_){}
   info.textContent='종료됨';
-  addMsg('assistant','MiniBrain 로컬 서버가 완전히 종료되었습니다. 이 창을 닫으셔도 됩니다.');
+  addMsg('assistant','Nouslet 로컬 서버가 완전히 종료되었습니다. 이 창을 닫으셔도 됩니다.');
   setTimeout(()=>{try{window.close();}catch(_){}},250);
 };
 
@@ -1134,7 +1134,7 @@ document.getElementById('f').onsubmit=async e=>{
       refreshSavings();
       send.disabled=false;inp.focus();return;
     }
-    stopWait=startWaiting(botEl,'로컬 MiniBrain 생성 중');
+    stopWait=startWaiting(botEl,'로컬 Nouslet 생성 중');
     const localHistory=vaultNote?[{role:'system',content:ctxSummary},...history]:history;
     const res=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
