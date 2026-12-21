@@ -180,6 +180,22 @@ The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *
 - **Distillation data drops secrets and contact details.** `rust/src/distill.rs` (and `posttrain_data.contains_personal_info` / `contains_secret`) skip records with API keys and tokens (now also Hugging Face `hf_`, GitLab `glpat-` and JWTs), e-mail addresses and phone numbers. `scripts/grow_my_models.sh` filters `collected.jsonl` again, so records saved before this change are cleaned too.
 - **The model that is sold is our own model on our own data.** Qwen (Ollama / MLX) is a local helper only. Replies from teacher agents (`@claude`, `@ollama`, ...) may grow a personal copy, never the base checkpoint: `grow_my_models.sh --target mid` reads `runs/mid_ko_chat.pt` and writes `runs/mid_ko_chat_personal.pt` and `runs/mid_ko_chat_personal_q8.gguf` (the launchers try that personal GGUF first). Do not publish or sell the personal files.
 
+## Own mid model, first full run (2026-12-21)
+
+The whole own-model path ran end to end with no Qwen and no teacher-agent data: own BPE, random init, pretrain, SFT, GGUF, `minibrain-rs`. `scripts/train_own_mid.sh` repeats it (defaults are larger than this run: 150k articles, 30k steps).
+
+- **Data:** Korean Wikipedia (`wikimedia/wikipedia` 20231101.ko, one of three parquet shards), 59,362 articles, one article per document, 125 MB of text. BPE vocab 8192 with `--pretok gpt2`. Train 29.4 M tokens; validation is 2% of the articles (1,187 whole articles, 0.59 M tokens), so no article is on both sides.
+- **Pretrain:** `--tier mid` (26.35 M params, 8 layers, width 512, ctx 256), AdamW lr 1e-3, 7,000 steps of 4,096 tokens (about one epoch), `--compile`, bf16 on a 4-core Xeon with AMX: 5,940 tok/s, 80 minutes. Val BPB on the full held-out set: **1.331** (3.00 at init; 1.97 at step 500, 1.61 at 2,000, 1.44 at 4,000, 1.34 at 7,000 on the 32k-token eval slice).
+- **SFT:** 1,000 steps, batch 8, on 6,120 records: the built-in chat + reasoning templates (`--mode mixed`, 1,200) plus 6,000 Wikipedia definition Q&A (new `--wiki-jsonl`: "X가 뭐야?" answered with the article's own first sentence, from training-split articles only). SFT val loss 3.66 -> 2.23, 6 minutes.
+- **Export:** q8_0 28.4 MB, q4_0 15.2 MB. `minibrain-rs` greedy output matched PyTorch greedy word for word on the two prompts compared (q8_0 and q4_0); decode about 340-360 tok/s on 4 threads (AVX2).
+
+What it can and cannot do yet:
+- Greetings, self-introduction and the other built-in chat replies come out exactly as trained (they are memorized templates).
+- Definition questions get the right shape ("X는 ...이다.") 80% of the time, but the facts are mostly wrong: word-overlap F1 with the true first sentence is 0.065 on 100 articles it saw in pretraining and 0.053 on 100 held-out ones; 0 exact answers. Arithmetic and open small talk fail.
+- The cause is scale, not the code: 29 M tokens is about 5% of the usual ~20 tokens per parameter (~530 M tokens) for 26 M parameters. The next step is a longer pretrain on more articles (the script's defaults: 2.5x the articles and 30,000 steps, which is 123 M training tokens; not run yet), then the same SFT.
+- The chat data still calls the assistant MiniBrain; renaming it to Nouslet in `CHAT_SYSTEM_PROMPT` and the chat bank means the next SFT learns the new name.
+- One seed, one CPU, one corpus. Weights are not in the repository.
+
 ## Third-party data and models
 
 This repository ships no model weights and no third-party datasets. The built-in `starter` corpus is generated from templates written by the project. Scripts can download things at run time, and those have their own licenses:
