@@ -1,5 +1,7 @@
 # Nouslet: hardware tiers, quick start
 
+[한국어 설명은 여기](#nouslet-구-minibrain--바닥부터-만드는-현대식-미니-llm-pytorch--apple-mlx)
+
 Nouslet (formerly MiniBrain) is a small LLM built from scratch (own tokenizer, own transformer, SFT and GRPO). One codebase, three fixed model sizes:
 
 | Tier | For | Hardware | Model (Q4 file) | What you get |
@@ -20,9 +22,9 @@ Licensing and the open-core plugin hook are described in [License / Open core](#
 
 ## Install (CPU only)
 
-MiniBrain targets Linux, macOS and Windows on CPU. Linux is exercised by the test suite; **Windows is a support goal that is being checked in CI and has not been verified on real hardware yet.**
+Nouslet targets Linux, macOS and Windows on CPU. Linux is exercised by the test suite; **Windows is a support goal that is being checked in CI and has not been verified on real hardware yet.**
 
-**Name note:** the `minibrain` package on PyPI is an unrelated project, not this one. For now install from the GitHub repository (clone it, then run the commands below). The distribution name may change when the product name is final (the product name lives in `src/minibrain/brand.py`).
+**Name note:** install from the GitHub repository (clone it, then run the commands below); Nouslet is not on PyPI. The `minibrain` package on PyPI is an unrelated project, not this one. The distribution name is `nouslet` and the import name stays `minibrain` (see [Name](#name-decided-2026-12-19)).
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -109,7 +111,7 @@ Only the plain Llama-style variant is exportable (`norm=rms`, `pos=rope`, `mlp=s
 
 What was verified (llama.cpp built from source, llama-cpp-python 0.3.38 in a scratch venv, and the built-in `minibrain-rs` Rust runtime; CPU only):
 - The file loads in llama.cpp (source build, commit 2fff9e6) and in llama-cpp-python 0.3.38. With f32 weights, f32 KV cache and flash attention off, logits match PyTorch to 6e-5 absolute (3e-6 relative) on a trained nano model and to 4e-4 absolute (4e-5 relative) on a random-init one with enlarged weights, including Korean text and a 300-token sequence (longer than `block_size` 128; the PyTorch reference then uses an extended RoPE table). With llama.cpp's defaults (f16 KV cache, flash attention) the difference is up to about 4e-3 relative; f16 weights are similar, q8_0 weights up to about 2e-2 relative on the trained nano; other models can reach about 3e-2, and small-width models store many tensors as f16 instead of q8_0 (the exporter says so).
-- The zero-dependency Rust runtime (`rust/`, `minibrain-rs`, ~1.7 MB release binary, with x86_64 AVX2+FMA+F16C and aarch64 NEON SIMD kernels) loads MiniBrain's `f32`/`f16`/`q8_0`/`q4_0` GGUFs directly on CPU (~1,700+ tok/s on `nano` `q4_0`/`q8_0` with AVX2+FMA, `< 2e-4` f32 logit parity vs PyTorch, exact greedy & `gpt2` tokenizer parity; see `tests/test_rust_inference.py`). Even from the open-source `low` tier, it interoperates with external AI agents without API keys via a built-in **zero-API-key Peer Hub, capability-based task handoff, parallel multi-agent orchestrator & shared task board** (`peers init|list`, `handoff`, `orchestrate` with `--plan-mode rule|llm|board`, `--review`, `--board`, and scorecard-weighted routing, `@peer`/`@auto`/`@team`/`/plan` in `chat` & Web UI, `GET /v1/peers`, `POST /v1/handoff`, `POST /v1/orchestrate`, `/v1/board/*`, and `board` CLI — see `docs/task-board.md`), a built-in **MCP `stdio` JSON-RPC 2.0 server** (`mcp`, 6 core tools + 9 `minibrain_board_*` tools = 15 with `--board`), a concurrent loopback-only **OpenAI-compatible HTTP/SSE server** (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, up to 32 concurrent requests while serializing local model inference so `/health` and `/v1/board/*` stay responsive during orchestration) + **A2A Agent Card** (`/.well-known/agent.json`) + Web Chat UI (`serve`, with task board & scorecard popover), copy-paste `agent-config` (with optional `--board`), and automatic large-corpus BPE offload (`MINIBRAIN_RUST_BPE=off` to force pure Python).
+- The zero-dependency Rust runtime (`rust/`, `minibrain-rs`, ~1.7 MB release binary, with x86_64 AVX2+FMA+F16C and aarch64 NEON SIMD kernels) loads Nouslet's `f32`/`f16`/`q8_0`/`q4_0` GGUFs directly on CPU (~1,700+ tok/s on `nano` `q4_0`/`q8_0` with AVX2+FMA, `< 2e-4` f32 logit parity vs PyTorch, exact greedy & `gpt2` tokenizer parity; see `tests/test_rust_inference.py`). Even from the open-source `low` tier, it interoperates with external AI agents without API keys via a built-in **zero-API-key Peer Hub, capability-based task handoff, parallel multi-agent orchestrator & shared task board** (`peers init|list`, `handoff`, `orchestrate` with `--plan-mode rule|llm|board`, `--review`, `--board`, and scorecard-weighted routing, `@peer`/`@auto`/`@team`/`/plan` in `chat` & Web UI, `GET /v1/peers`, `POST /v1/handoff`, `POST /v1/orchestrate`, `/v1/board/*`, and `board` CLI — see `docs/task-board.md`), a built-in **MCP `stdio` JSON-RPC 2.0 server** (`mcp`, 6 core tools + 9 `minibrain_board_*` tools = 15 with `--board`), a concurrent loopback-only **OpenAI-compatible HTTP/SSE server** (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, up to 32 concurrent requests while serializing local model inference so `/health` and `/v1/board/*` stay responsive during orchestration) + **A2A Agent Card** (`/.well-known/agent.json`) + Web Chat UI (`serve`, with task board & scorecard popover), copy-paste `agent-config` (with optional `--board`), and automatic large-corpus BPE offload (`MINIBRAIN_RUST_BPE=off` to force pure Python).
 - Greedy decoding gives identical token ids to PyTorch: 100 tokens for f32 and f16 and for q8_0 on this particular model and these three prompts (q8_0 can split at a near-tie on other models or prompts), and 220 tokens for f32, on the trained nano model. The 220-token run goes past `block_size`; there the PyTorch reference is a single forward over absolute positions with an extended RoPE table, which is what llama.cpp does. It is NOT the project's own `generate`, which slides a window and recomputes: that often diverges from llama.cpp once past `block_size` (some prompts did not diverge within 120 tokens; independent measurement: first differing absolute positions 67 and 71 for block_size 64, 63/66/60 for 48, 33/34/70 for 32).
 - llama.cpp's `llama` architecture rotates consecutive pairs of head values, ModernGPT rotates halves: the exporter permutes the q/k rows accordingly (without it, logits are wrong by O(1); there is a test for that).
 - Tokenizer: with `--pretok gpt2` llama.cpp's token ids equal `ByteBPETokenizer.encode` on 44 paragraphs and 400 random strings with unusual unicode/whitespace.
@@ -119,14 +121,14 @@ Limitations, stated plainly:
 - Q4: built-in `--quant q4_0` encodes every 2-D tensor whose row length is a multiple of 32 directly as ggml `Q4_0` (~1.2 MB for `nano` v2048, falling back to `f16` if a row length is not a multiple of 32). K-quants (`Q4_K_M` etc.) need every weight row to be a multiple of 256, so `llama-quantize` on `nano` (width 192) falls back to mostly `Q5_0` (~1.6 MB) and its `Q4_0` keeps the tied embedding as `Q8_0` (~1.4 MB). Width 256 does not fix K-quants either (FFN width 704); only widths like 768 do.
 - Not verified here: loading in PocketPal AI / llama.rn, any phone (ARM) run, memory use on a 3-4 GB device, GPU backends. Context length: llama.cpp rounds the context up to a multiple of 256 (`GGML_PAD` in `llama-context.cpp`), so a nano model trained with `block_size` 128 can never be limited to 128 from an app. Anything past `block_size` (up to at least 256 tokens) is generated with extrapolated RoPE, which the model was not trained for, and quality degrades there; llama.cpp has no sliding-window recompute like `generate`, and an app's context shift (dropping old tokens and re-positioning the cache) is not what the model saw in training either. Keep conversations short. The exporter prints a NOTE about this.
 - No chat template is written. An app may inject its own template, which can differ from the plain ChatML text used by `sft_torch`.
-- Character classes (letter/number) in the `gpt2` splitter follow the running Python's `unicodedata`; another Python version can disagree with llama.cpp only for recently added characters. Older MiniBrain code silently ignores the `pretok` key in `bpe.json`/checkpoints (it would tokenize with the legacy chunker), so use this version to load such files.
+- Character classes (letter/number) in the `gpt2` splitter follow the running Python's `unicodedata`; another Python version can disagree with llama.cpp only for recently added characters. Older versions of this code silently ignore the `pretok` key in `bpe.json`/checkpoints (it would tokenize with the legacy chunker), so use this version to load such files.
 - Only `data_prep --pretok gpt2` followed by `train_torch --data-dir ...` produces a GGUF-ready model. Other paths (`--corpus` without it, the tokenizer SFT/GRPO train for themselves, the Colab scripts, MLX) use the legacy tokenizer, and exporting such a checkpoint prints a warning (`--strict-tokenizer` refuses). `train_torch --load` now also refuses a data dir whose pre-tokenizer differs from the checkpoint's (old checkpoints without the key count as legacy).
 - Writing needs free disk for the whole file. A pre-check exits with code 28 and a message when there is clearly too little; if the disk fills up during the write (ENOSPC) the exporter also exits with 28, keeps any existing file and removes its temporary file.
 - Run the llama.cpp comparison tests with `pip install llama-cpp-python` (they are skipped otherwise); the structure, refusal and numpy-reference tests always run.
 
 ## License / Open core
 
-MiniBrain is released under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+Nouslet is released under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 **Free and open (this repository):** the whole core (tokenizer, model, training, SFT, GRPO, tier framework, Colab scripts) and the **low** tier, which is complete and is designed to run on a CPU-only machine with 2 GB of RAM. The `mid` and `high` tiers exist here as default size profiles only (no trained weights, no premium data).
 
@@ -194,6 +196,32 @@ Details are in [NOTICE](NOTICE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md
 # Nouslet (구 MiniBrain) — 바닥부터 만드는 현대식 미니 LLM (`PyTorch` + `Apple MLX`)
 
 바닥부터 **Byte-Level BPE 토크나이저**, 현대 트랜스포머 블록(`RMSNorm`, `RoPE`, `SwiGLU`, `GQA`, `Muon`), **바이너리 토큰 캐시(`data_prep`)**, **고정 시간 예산 학습(`--time-budget`)**, 그리고 Upstage 논문 **Solar Delta Attention (`SDA`)** · **Hybrid `SDA+GQA`** · **Top-2 MoE**를 직접 구현해 `VAL_BPB`로 실험하는 저장소입니다.
+
+## 모델 크기 3가지 (티어)
+
+| 티어 | 어떤 기기 | 모델 (Q4 파일 크기) |
+|---|---|---|
+| **low** | 오래된 폰, 저사양 노트북. CPU 1~2코어, RAM 2~4GB, GPU 필요 없음 | `nano`, 약 200만 파라미터 (약 1.1MB) |
+| **mid** | 보통 노트북·PC. RAM 8~16GB, 4코어 이상 또는 Apple M 칩, GPU 필요 없음 | `small`, 약 2,600만 파라미터 (약 14MB) |
+| **high** | 램이 넉넉한 PC. RAM 12.5GB 이상, 4코어 이상, GPU는 없어도 되지만 있으면 더 빠름 | `base`, 약 8,800만 파라미터 (약 47MB) |
+
+`--tier auto`를 쓰면 기기에 맞는 티어를 골라 줍니다. 학습된 가중치는 이 저장소에 없으므로 직접 학습해야 합니다. 측정값과 자세한 조건은 맨 위 영문 표에 있습니다.
+
+## 설치와 첫 실행 (CPU)
+
+저장소를 내려받은 폴더에서 실행합니다. 아래 `starter` 말뭉치는 내려받기 없이 만들어지는 작은 연습용이라 동작 확인용으로만 쓰세요.
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # macOS는 pip install torch
+pip install -e ".[torch]"
+python -m minibrain.data_prep --dataset starter --out data/starter --vocab-size 2048
+python -m minibrain.train_torch --tier low --data-dir data/starter --save runs/low_starter.pt
+```
+
+학습한 모델을 폰에서 돌리는 방법은 영문 [Run on a phone](#run-on-a-phone-own-model)에 있습니다.
+
+## 이름
+
+제품 이름은 Nouslet이지만 파이썬 패키지(`import minibrain`), 실행 파일(`minibrain-rs`), 환경 변수(`MINIBRAIN_*`), 스크립트·노트북 파일 이름은 예전 이름 그대로입니다. 기존 체크포인트와 설정이 계속 동작하게 하기 위해서입니다. PyPI에 있는 `minibrain`은 관계없는 다른 프로젝트이니 이 저장소에서 설치하세요.
 
 ## 아키텍처 구성
 
@@ -273,7 +301,7 @@ bash ~/mini-brain/scripts/finetune_mlx_mac.sh --dry-run
 
 Google Colab 실전 스케일업·GGUF 내보내기: `colab/MiniBrain_Step5_Colab.ipynb` 파일을 Colab에 업로드해 GPU 런타임에서 실행하세요 (`pretrain_colab.py` + `finetune_grpo_gguf_colab.py` 포함).
 
-## 4. 자동 탐색 루프 & 단위 테스트
+## 4. 단위 테스트
 
 단위 테스트 실행:
 ```zsh
