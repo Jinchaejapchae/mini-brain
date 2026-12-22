@@ -1,4 +1,4 @@
-"""Korean Wikipedia parquet shards -> a pretraining corpus (one article per line) and titled JSONL for SFT.
+"""Wikipedia parquet shards (Korean, or English to mix in) -> a pretraining corpus (one article per line) and titled JSONL.
 
     python scripts/kowiki_corpus.py --out data/kowiki_full shard0.parquet shard1.parquet shard2.parquet
 
@@ -11,6 +11,9 @@ Writes into --out:
 The train/val split repeats `data.split_docs(seed, val_ratio)`, so pass the same --seed/--val-ratio to data_prep.
 Paragraphs under 30 characters and "각주 / 외부 링크 / 참고 문헌 / 같이 보기" lines are dropped, articles under 200
 characters are skipped and each article is cut at --max-chars. Needs pyarrow (preinstalled on Colab).
+
+English shards use the same cleaning (plus "References / External links / See also / Further reading"); take a slice
+with --max-bytes-per-shard and append its corpus.txt to the Korean one to mix languages before data_prep.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-TAIL_PREFIXES = ("각주", "외부 링크", "참고 문헌", "같이 보기")
+TAIL_PREFIXES = ("각주", "외부 링크", "참고 문헌", "같이 보기", "References", "External links", "See also", "Further reading")
 
 
 def clean_article(text: str, max_chars: int = 6000) -> str | None:

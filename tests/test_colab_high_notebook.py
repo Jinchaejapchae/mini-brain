@@ -20,7 +20,7 @@ def _code() -> str:
 def test_notebook_parses_and_runs_the_own_pipeline():
     code = _code()
     for needle in ('"--tier", "high"', '"--pretok", "gpt2"', '"--vocab-size", "16384"', "kowiki_corpus.py",
-                   '"--wiki-jsonl"', '"--resume"', '"--tokenizer"', "INIT_CKPT", "minibrain.gguf_export", '"q4_0"'):
+                   '"--wiki-jsonl"', '"--resume"', '"--tokenizer"', "INIT_CKPT", "EN_SHARE", "20231101.en", "minibrain.gguf_export", '"q4_0"'):
         assert needle in code, needle
 
 
