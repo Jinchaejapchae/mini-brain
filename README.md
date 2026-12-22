@@ -171,7 +171,7 @@ After `pip install .` of that package, `python -m minibrain.tiers --tier mid` pr
 
 ## Name (decided 2026-12-19)
 
-The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *-let*: a small mind). Only user-facing text changed: banners, the Web UI, MCP tool descriptions, the A2A Agent Card name and the pip distribution name (`nouslet`). The Python package (`import minibrain`), the Rust crate and binary (`minibrain-rs`), script and notebook file names, `MINIBRAIN_*` environment variables, the `X-MiniBrain-Token` header and the `minibrain` model id stay as they are, so existing checkpoints, launchers and peer configs keep working. The training data's built-in assistant name is unchanged too: changing it means retraining the chat models.
+The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *-let*: a small mind). Only user-facing text changed: banners, the Web UI, MCP tool descriptions, the A2A Agent Card name and the pip distribution name (`nouslet`). The Python package (`import minibrain`), the Rust crate and binary (`minibrain-rs`), script and notebook file names, `MINIBRAIN_*` environment variables, the `X-MiniBrain-Token` header and the `minibrain` model id stay as they are, so existing checkpoints, launchers and peer configs keep working. Since 2026-12-21 the chat SFT data (`CHAT_SYSTEM_PROMPT`, the built-in chat bank) and the distillation prompt also say Nouslet; chat models trained before that still call themselves MiniBrain.
 
 ## Phones, optimizer and training data (decided 2026-12-19)
 
@@ -180,7 +180,7 @@ The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *
 - **Distillation data drops secrets and contact details.** `rust/src/distill.rs` (and `posttrain_data.contains_personal_info` / `contains_secret`) skip records with API keys and tokens (now also Hugging Face `hf_`, GitLab `glpat-` and JWTs), e-mail addresses and phone numbers. `scripts/grow_my_models.sh` filters `collected.jsonl` again, so records saved before this change are cleaned too.
 - **The model that is sold is our own model on our own data.** Qwen (Ollama / MLX) is a local helper only. Replies from teacher agents (`@claude`, `@ollama`, ...) may grow a personal copy, never the base checkpoint: `grow_my_models.sh --target mid` reads `runs/mid_ko_chat.pt` and writes `runs/mid_ko_chat_personal.pt` and `runs/mid_ko_chat_personal_q8.gguf` (the launchers try that personal GGUF first). Do not publish or sell the personal files.
 
-## Own mid model, first full run (2026-12-21)
+## Own mid model, first runs (2026-12-21 / 22)
 
 The whole own-model path ran end to end with no Qwen and no teacher-agent data: own BPE, random init, pretrain, SFT, GGUF, `minibrain-rs`. `scripts/train_own_mid.sh` repeats it (defaults are larger than this run: 150k articles, 30k steps).
 
@@ -193,8 +193,14 @@ What it can and cannot do yet:
 - Greetings, self-introduction and the other built-in chat replies come out exactly as trained (they are memorized templates).
 - Definition questions get the right shape ("X는 ...이다.") 80% of the time, but the facts are mostly wrong: word-overlap F1 with the true first sentence is 0.065 on 100 articles it saw in pretraining and 0.053 on 100 held-out ones; 0 exact answers. Arithmetic and open small talk fail.
 - The cause is scale, not the code: 29 M tokens is about 5% of the usual ~20 tokens per parameter (~530 M tokens) for 26 M parameters. The next step is a longer pretrain on more articles (the script's defaults: 2.5x the articles and 30,000 steps, which is 123 M training tokens; not run yet), then the same SFT.
-- The chat data still calls the assistant MiniBrain; renaming it to Nouslet in `CHAT_SYSTEM_PROMPT` and the chat bank means the next SFT learns the new name.
 - One seed, one CPU, one corpus. Weights are not in the repository.
+
+Second run (2026-12-22), 3x the data, chat data renamed to Nouslet:
+- **Data:** the same filter on all three parquet shards, 125 MB of text from each: 146,799 articles, 375 MB, 88.2 M train tokens; 2,936 held-out articles (1.80 M tokens).
+- **Pretrain:** same recipe, 17,000 steps (69.6 M tokens, 0.8 epoch), 4 h 10 min at 4,620 tok/s (a slower host than the first run). Val BPB on its full held-out set: **1.248**.
+- **Same-text comparison:** on 600 held-out articles from shards 0 and 1, which neither run trained on, each model with its own tokenizer: first run 1.409, second run **1.250** BPB (-11%).
+- **SFT:** 1,500 steps on 10,500 records (1,500 template chat + reasoning, 9,000 Wikipedia definitions); val loss 3.56 -> 2.33. It now introduces itself as Nouslet. Export sizes are unchanged (q4_0 15.2 MB); `minibrain-rs` decodes about 240 tok/s on that slower host.
+- **Knowledge is still not there:** on 124 held-out articles neither model saw, definition answers keep the right shape ~80% of the time and word F1 moves only from 0.081 to 0.095 (1 exact answer each). Lower BPB has not turned into correct facts at 26 M parameters; the larger `high` tier (88 M) or far more data is the next lever.
 
 ## Third-party data and models
 
