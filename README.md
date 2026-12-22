@@ -208,6 +208,8 @@ High tier, first run (2026-12-22): `--tier high` (88.1 M params, 12 layers, widt
 - **Export:** q4_0 50.4 MB; `minibrain-rs` about 97 tok/s on 4 threads.
 - Saving the high tier's full 1 GB checkpoint (weights plus AdamW state) to the network-mounted project folder failed with `basic_ios::clear: iostream error`; saving to local disk worked.
 
+To train `high` long enough on a GPU, `colab/Nouslet_High_Korean_Colab.ipynb` downloads the three Korean Wikipedia shards, builds the corpus with `scripts/kowiki_corpus.py` (whole articles, the same train/val split as `data_prep`, titled train/val JSONL for the definition Q&A), trains `--tier high` for one pass over all of it (batch 16 x accumulation 2 = 16,384 tokens per step, fp16 on T4, bf16 on L4/A100), resumes from Google Drive after a disconnect, then runs the same SFT and exports q8_0/q4_0. It was checked end to end on CPU with a tiny corpus; GPU speed and the resulting quality have not been measured yet.
+
 ## Third-party data and models
 
 This repository ships no model weights and no third-party datasets. The built-in `starter` corpus is generated from templates written by the project. Scripts can download things at run time, and those have their own licenses:
