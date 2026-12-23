@@ -1009,6 +1009,41 @@ def wiki_lead_sentence(title: str, text: str, max_chars: int = WIKI_QA_MAX_ANSWE
     return first
 
 
+# English replies about the assistant itself, added with English Wikipedia Q&A so English chat has a name and greeting.
+_CHAT_CONVERSATION_BANK_EN: tuple[tuple[str, str], ...] = (
+    ("Who are you?", "I'm Nouslet, a small AI assistant that runs on your own device."),
+    ("What is your name?", "My name is Nouslet."),
+    ("Hello!", "Hello! How can I help you?"),
+    ("Hi", "Hi! What can I do for you?"),
+    ("Thank you.", "You're welcome."),
+    ("What can you do?", "I can answer short questions and explain simple facts. I can make mistakes, so please check important facts."),
+    ("Can you speak English?", "Yes. I can answer in English or Korean."),
+    ("Are you ChatGPT?", "No, I'm Nouslet, a small local AI assistant."),
+)
+EN_CHAT_REPEATS = 6
+
+
+_WIKI_EN_SENT_END_RE = re.compile(r"(?<=[a-z0-9)\]]\.)\s+(?=[A-Z])")
+
+
+def wiki_lead_sentence_en(title: str, text: str, max_chars: int = 200) -> str | None:
+    """English: the first sentence if it defines `title` ("X is/was ...."), else None."""
+    name = _wiki_title(title)
+    if len(name) < 2 or not isinstance(text, str):
+        return None
+    lead = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+    first = _WIKI_EN_SENT_END_RE.split(lead, maxsplit=1)[0].strip()
+    first = re.sub(r"\s+", " ", _WIKI_PAREN_RE.sub("", first)).strip()
+    if not first.startswith(name) or not first.endswith(".") or not 20 <= len(first) <= max_chars:
+        return None
+    rest = first[len(name):len(name) + 40]
+    if not re.match(r"^,?[^.]{0,30}\b(is|was|are|were)\b", rest):
+        return None
+    if contains_secret(first) or contains_personal_info(first):
+        return None
+    return first
+
+
 def _wiki_questions(name: str) -> list[str]:
     final = _has_final_consonant(name)
     qs = [f"{name}에 대해 알려줘", f"{name} 설명해 줘"]
@@ -1026,8 +1061,14 @@ def generate_wiki_qa_examples(
     n_examples: int,
     seed: int = 42,
     system_prompt: str = CHAT_SYSTEM_PROMPT,
+    lang: str = "ko",
 ) -> list[dict[str, Any]]:
-    """Up to `n_examples` definition Q&A records (one per article) from {"title","text"} dicts, deterministic."""
+    """Up to `n_examples` definition Q&A records (one per article) from {"title","text"} dicts, deterministic.
+
+    `lang="en"` reads English articles: "What is X?" / "Tell me about X." answered with the first sentence."""
+    if lang not in ("ko", "en"):
+        raise ValueError(f"lang must be 'ko' or 'en', got {lang!r}")
+    lead_fn = wiki_lead_sentence if lang == "ko" else wiki_lead_sentence_en
     rng = random.Random(seed)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1042,11 +1083,12 @@ def generate_wiki_qa_examples(
         name = _wiki_title(title)
         if name in seen:
             continue
-        answer = wiki_lead_sentence(title, text)
+        answer = lead_fn(title, text)
         if answer is None:
             continue
         seen.add(name)
-        out.append(format_chat_example(rng.choice(_wiki_questions(name)), answer, system_prompt))
+        questions = _wiki_questions(name) if lang == "ko" else [f"What is {name}?", f"Tell me about {name}."]
+        out.append(format_chat_example(rng.choice(questions), answer, system_prompt))
     return out
 
 
@@ -1072,10 +1114,13 @@ def write_chat_sft_jsonl(
     mixed: bool = False,
     wiki_records: Any = None,
     n_wiki: int = 0,
+    wiki_en_records: Any = None,
+    n_wiki_en: int = 0,
 ) -> dict[str, Any]:
     """Write natural Korean chat (or mixed chat+reasoning) SFT train/valid JSONL files.
 
-    `wiki_records` + `n_wiki` > 0 add up to `n_wiki` Wikipedia definition Q&A records on top of `n_examples`."""
+    `wiki_records` + `n_wiki` > 0 add up to `n_wiki` Wikipedia definition Q&A records on top of `n_examples`.
+    `wiki_en_records` + `n_wiki_en` > 0 add English definition Q&A and a few English replies about Nouslet."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if mixed:
@@ -1095,18 +1140,28 @@ def write_chat_sft_jsonl(
         mode = "chat"
 
     wiki_count = 0
+    en_chat_count = 0
     if wiki_records is not None and n_wiki > 0:
         wiki_recs = generate_wiki_qa_examples(wiki_records, n_wiki, seed=seed + 53, system_prompt=system_prompt)
         wiki_count = len(wiki_recs)
         examples = examples + wiki_recs
         random.Random(seed + 59).shuffle(examples)
         mode += "+wiki"
+    if wiki_en_records is not None and n_wiki_en > 0:
+        en_recs = generate_wiki_qa_examples(wiki_en_records, n_wiki_en, seed=seed + 61, system_prompt=system_prompt, lang="en")
+        wiki_count += len(en_recs)
+        en_chat = [format_chat_example(q, a, system_prompt) for q, a in _CHAT_CONVERSATION_BANK_EN] * EN_CHAT_REPEATS
+        en_chat_count = len(en_chat)
+        examples = examples + en_recs + en_chat
+        random.Random(seed + 67).shuffle(examples)
+        mode += "+wiki_en"
 
     train_recs, val_recs = _split_records(examples, val_ratio=val_ratio, seed=seed)
     _write_jsonl(out / "train.jsonl", train_recs)
     _write_jsonl(out / "valid.jsonl", val_recs)
     return {
         "wiki_examples": wiki_count,
+        "en_chat_examples": en_chat_count,
         "out_dir": out,
         "mode": mode,
         "total_examples": len(examples),
@@ -1135,6 +1190,8 @@ def main(argv: list[str] | None = None) -> int:
         help='--mode chat/mixed: JSONL of {"title","text"} articles; adds Wikipedia definition Q&A (own data, no teacher model)',
     )
     parser.add_argument("--wiki-examples", type=int, default=0, help="How many definition Q&A records to add (with --wiki-jsonl)")
+    parser.add_argument("--wiki-en-jsonl", type=Path, default=None, help="Same as --wiki-jsonl for English Wikipedia articles")
+    parser.add_argument("--wiki-en-examples", type=int, default=0, help="How many English definition Q&A records to add")
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1155,6 +1212,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--wiki-jsonl/--wiki-examples work with --mode chat or --mode mixed")
     if args.wiki_examples and args.wiki_jsonl is None:
         parser.error("--wiki-examples needs --wiki-jsonl")
+    if (args.wiki_en_jsonl is not None or args.wiki_en_examples) and args.mode not in ("chat", "mixed"):
+        parser.error("--wiki-en-jsonl/--wiki-en-examples work with --mode chat or --mode mixed")
+    if args.wiki_en_examples and args.wiki_en_jsonl is None:
+        parser.error("--wiki-en-examples needs --wiki-en-jsonl")
     if args.mode in ("chat", "mixed") and args.system_prompt == "default":
         system_prompt = CHAT_SYSTEM_PROMPT
     else:
@@ -1184,6 +1245,8 @@ def main(argv: list[str] | None = None) -> int:
             mixed=(args.mode == "mixed"),
             wiki_records=read_wiki_jsonl(args.wiki_jsonl) if args.wiki_jsonl is not None else None,
             n_wiki=args.wiki_examples,
+            wiki_en_records=read_wiki_jsonl(args.wiki_en_jsonl) if args.wiki_en_jsonl is not None else None,
+            n_wiki_en=args.wiki_en_examples,
         )
     else:
         info = write_posttrain_jsonl(

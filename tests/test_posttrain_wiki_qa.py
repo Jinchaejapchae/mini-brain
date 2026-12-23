@@ -75,3 +75,26 @@ def test_cli_rejects_wiki_without_chat_mode(tmp_path):
         pd.main(["--mode", "reasoning", "--out", str(tmp_path), "--wiki-jsonl", str(tmp_path / "x.jsonl")])
     with pytest.raises(SystemExit):
         pd.main(["--mode", "mixed", "--out", str(tmp_path), "--wiki-examples", "5"])
+
+
+def test_english_lead_sentence_and_questions():
+    text = "Polyethylene (PE) is the most common plastic in use today. It is a polymer.\nMore."
+    assert pd.wiki_lead_sentence_en("Polyethylene", text) == "Polyethylene is the most common plastic in use today."
+    assert pd.wiki_lead_sentence_en("Seoul", "The city of Seoul is big.") is None  # does not start with the title
+    assert pd.wiki_lead_sentence_en("Seoul", "Seoul has many parks and rivers.") is None  # not a definition
+    recs = [{"title": "Busan", "text": "Busan is a port city in South Korea. It is large."}]
+    ex = pd.generate_wiki_qa_examples(recs, 5, lang="en")
+    assert len(ex) == 1
+    assert ex[0]["messages"][1]["content"] in ("What is Busan?", "Tell me about Busan.")
+    assert ex[0]["messages"][2]["content"] == "Busan is a port city in South Korea."
+
+
+def test_write_chat_sft_with_english_wiki(tmp_path):
+    ko = [{"title": "부산", "text": "부산은 대한민국 남동부에 있는 광역시이다. 항구 도시이다."}]
+    en = [{"title": "Busan", "text": "Busan is a port city in South Korea. It is large."}]
+    info = pd.write_chat_sft_jsonl(tmp_path, n_examples=20, wiki_records=ko, n_wiki=5, wiki_en_records=en, n_wiki_en=5)
+    assert info["wiki_examples"] == 2
+    assert info["en_chat_examples"] == len(pd._CHAT_CONVERSATION_BANK_EN) * pd.EN_CHAT_REPEATS
+    assert info["mode"] == "chat+wiki+wiki_en"
+    text = (tmp_path / "train.jsonl").read_text(encoding="utf-8") + (tmp_path / "valid.jsonl").read_text(encoding="utf-8")
+    assert "Busan is a port city in South Korea." in text and "I'm Nouslet" in text
