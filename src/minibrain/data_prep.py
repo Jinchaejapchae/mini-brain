@@ -449,8 +449,12 @@ def prepare_dataset(
     hf_max_docs: int = 20000,
     verbose: bool = False,
     pretok: str = "legacy",
+    tokenizer_path: Path | None = None,
 ) -> dict[str, Any]:
+    """`tokenizer_path` (a bpe.json, e.g. from an earlier cache) encodes with that tokenizer instead of training one,
+    so a model trained on the earlier cache can keep training on the new one (`train_torch --load`)."""
     t0 = time.monotonic()
+    given_tok = ByteBPETokenizer.load(Path(tokenizer_path)) if tokenizer_path is not None else None
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -514,9 +518,12 @@ def prepare_dataset(
                         f"/ BPE trained on a deterministic {BPE_AUTO_CAP_BYTES // 2**20} MiB sample",
                         flush=True,
                     )
-        bpe_text = _sample_bpe_text(train_docs, bpe_sample_bytes=bpe_effective)
-        tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size, **({"pretok": pretok} if pretok != "legacy" else {}))
-        del bpe_text
+        if given_tok is not None:
+            tok = given_tok
+        else:
+            bpe_text = _sample_bpe_text(train_docs, bpe_sample_bytes=bpe_effective)
+            tok = ByteBPETokenizer.train(bpe_text, vocab_size=vocab_size, **({"pretok": pretok} if pretok != "legacy" else {}))
+            del bpe_text
 
         if verbose:
             print("[data_prep] train/val 토큰 인코딩 중...", flush=True)
@@ -554,6 +561,9 @@ def prepare_dataset(
         }
         if pretok != "legacy":  # recorded only for non-default tokenizers, so existing meta.json files are unchanged
             meta["pretok"] = pretok
+        if given_tok is not None:  # recorded only when a tokenizer was reused, so existing meta.json files are unchanged
+            meta["tokenizer_from"] = str(Path(tokenizer_path).resolve())
+            meta["pretok"] = getattr(tok, "pretok", meta.get("pretok", pretok))
         if auto_capped:  # recorded next to the requested value; `bpe_sample_bytes` keeps the REQUEST so cache keys are unchanged
             meta["bpe_sample_bytes_effective"] = bpe_effective
             meta["bpe_auto_capped"] = True
@@ -638,6 +648,12 @@ def main(argv: list[str] | None = None) -> int:
         default="legacy",
         help="pre-tokenizer: legacy (default, unchanged) or gpt2 (GPT-2 regex; needed for the exact tokenization in llama.cpp / GGUF)",
     )
+    parser.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Reuse this bpe.json instead of training a tokenizer (to keep training a model on new data); --vocab-size/--pretok are then ignored",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -677,6 +693,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
         hf_max_docs=args.hf_max_docs,
         verbose=True,
         pretok=args.pretok,
+        tokenizer_path=args.tokenizer,
     )
     return info
 

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::server::{json_escape, parse_json, JsonVal};
 
 const DISTILL_SYSTEM_PROMPT: &str =
-    "당신은 로컬에서 동작하는 간결하고 정확한 한국어 AI 비서 MiniBrain입니다.";
+    "당신은 로컬에서 동작하는 간결하고 정확한 한국어 AI 비서 Nouslet입니다.";
 
 /// Deterministic secret scanner guarding local distillation files against accidental credential capture.
 pub fn contains_secret(text: &str) -> bool {

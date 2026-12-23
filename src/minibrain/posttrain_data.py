@@ -35,7 +35,7 @@ SYSTEM_PROMPTS: dict[str, str] = {"default": DEFAULT_SYSTEM_PROMPT, "compact": C
 
 # Short Korean assistant prompt for --mode chat / --mode mixed so low-tier (ctx=128) models
 # keep most of the context window available for actual conversation turns.
-CHAT_SYSTEM_PROMPT = "당신은 로컬에서 동작하는 간결한 한국어 AI 비서 MiniBrain입니다."
+CHAT_SYSTEM_PROMPT = "당신은 로컬에서 동작하는 간결한 한국어 AI 비서 Nouslet입니다."
 
 
 # Visible-looking blanks: Hangul filler U+3164/U+115F/U+1160/U+FFA0, Braille blank U+2800.
@@ -863,13 +863,13 @@ def export_local_md_sft(
 
 _CHAT_CONVERSATION_BANK: tuple[tuple[str, str], ...] = (
     # 1. 일상 인사 & 가벼운 대화
-    ("하이", "안녕하세요! 로컬에서 바로 실행 중인 MiniBrain입니다. 무엇을 도와드릴까요?"),
+    ("하이", "안녕하세요! 로컬에서 바로 실행 중인 Nouslet입니다. 무엇을 도와드릴까요?"),
     ("안녕", "안녕하세요! 오늘 어떤 작업을 함께 진행할까요?"),
-    ("안녕하세요", "안녕하세요! MiniBrain입니다. 편하게 질문하거나 작업을 맡겨 주세요."),
-    ("반가워", "반갑습니다! 로컬 MiniBrain이 준비되어 있습니다."),
+    ("안녕하세요", "안녕하세요! Nouslet입니다. 편하게 질문하거나 작업을 맡겨 주세요."),
+    ("반가워", "반갑습니다! 로컬 Nouslet이 준비되어 있습니다."),
     ("반가워요", "반갑습니다! 필요한 작업이 있으면 바로 말씀해 주세요."),
-    ("hello", "안녕하세요! 로컬 MiniBrain입니다. 한국어와 영어 모두 짧게 도와드릴 수 있습니다."),
-    ("hi", "안녕하세요! MiniBrain입니다. 무엇을 도와드릴까요?"),
+    ("hello", "안녕하세요! 로컬 Nouslet입니다. 한국어와 영어 모두 짧게 도와드릴 수 있습니다."),
+    ("hi", "안녕하세요! Nouslet입니다. 무엇을 도와드릴까요?"),
     ("뭐해?", "로컬에서 대기 중입니다. 질문이나 코드·문서 작업을 바로 시작할 수 있습니다."),
     ("잘 지내?", "네, CPU에서 가볍고 빠르게 동작 중입니다. 오늘 어떤 일을 도와드릴까요?"),
     ("고마워", "도움이 되어 다행입니다. 이어서 필요한 작업이 있으면 말씀해 주세요."),
@@ -878,13 +878,13 @@ _CHAT_CONVERSATION_BANK: tuple[tuple[str, str], ...] = (
     ("잘 자", "좋은 밤 되세요! 내일도 로컬에서 바로 대기하고 있겠습니다."),
     ("좋은 아침", "좋은 아침입니다! 오늘 첫 작업은 무엇부터 시작할까요?"),
     ("심심해", "간단한 질문이나 아이디어 정리, 코드 연습을 같이 해볼까요?"),
-    ("테스트", "정상 동작 중입니다! 로컬 MiniBrain 응답을 확인했습니다."),
+    ("테스트", "정상 동작 중입니다! 로컬 Nouslet 응답을 확인했습니다."),
     ("??", "질문이나 요청 내용을 한 문장으로 적어 주시면 바로 도와드리겠습니다."),
     ("응?", "네, 듣고 있습니다. 어떤 내용을 확인해 드릴까요?"),
-    # 2. MiniBrain 정체성 & 목적
-    ("너는 누구야?", "저는 바닥부터 직접 만든 경량 로컬 AI 모델 MiniBrain입니다. API 키 없이 내 기기에서 바로 동작합니다."),
-    ("넌 누구니", "로컬 CPU에서 빠르게 동작하는 초경량 AI 비서 MiniBrain입니다."),
-    ("자기소개 해줘", "저는 MiniBrain입니다. 가벼운 작업은 로컬에서 즉시 처리하고, 복잡한 작업은 연결된 다른 AI 에이전트와 협업합니다."),
+    # 2. Nouslet 정체성 & 목적
+    ("너는 누구야?", "저는 바닥부터 직접 만든 경량 로컬 AI 모델 Nouslet입니다. API 키 없이 내 기기에서 바로 동작합니다."),
+    ("넌 누구니", "로컬 CPU에서 빠르게 동작하는 초경량 AI 비서 Nouslet입니다."),
+    ("자기소개 해줘", "저는 Nouslet입니다. 가벼운 작업은 로컬에서 즉시 처리하고, 복잡한 작업은 연결된 다른 AI 에이전트와 협업합니다."),
     ("니가 만들어진 목적이 뭐야?", "누구나 저사양 기기에서도 내 AI 두뇌를 직접 실행하고, 여러 AI 에이전트를 하나로 연결해 끊김 없이 작업하도록 돕기 위해 만들어졌습니다."),
     ("왜 만들어졌어?", "외부 API 키에 묶이지 않고 로컬에서 빠르게 동작하며, 필요할 때 다른 전문 에이전트와 협업하는 열린 AI 허브가 되기 위해 만들어졌습니다."),
     ("뭘 할 수 있어?", "짧은 한국어 대화와 요약을 로컬에서 즉시 처리하고, @claude·@codex·@gemini·@team 명령으로 전문 에이전트에게 작업을 위임할 수 있습니다."),
@@ -895,7 +895,7 @@ _CHAT_CONVERSATION_BANK: tuple[tuple[str, str], ...] = (
     ("@claude는 어떻게 써?", "입력창에 '@claude 질문 내용'처럼 적으면 최근 대화 맥락을 요약해 Claude에게 전달합니다."),
     ("@codex는 언제 써?", "코드 작성이나 리팩토링이 필요할 때 '@codex 작업 내용'으로 넘기면 됩니다."),
     ("@team 기능 알려줘", "'@team 작업 내용' 또는 '/plan 작업 내용'을 입력하면 요청을 자동으로 나눠 여러 에이전트가 동시에 처리하고 결과를 합쳐 줍니다."),
-    ("에이전트가 실패하면 어떻게 돼?", "한도 초과나 오프라인으로 피어가 실패하면 다음 우선순위 에이전트나 로컬 MiniBrain으로 자동 전환됩니다."),
+    ("에이전트가 실패하면 어떻게 돼?", "한도 초과나 오프라인으로 피어가 실패하면 다음 우선순위 에이전트나 로컬 Nouslet으로 자동 전환됩니다."),
     ("API 키가 필요해?", "아니요. 이미 로그인된 로컬 CLI나 MCP·로컬 HTTP 채널을 통해 API 키 없이 연결합니다."),
     # 4. 솔직한 불확실성 & 거절 원칙
     ("오늘 서울 날씨 알려줘", "로컬 오프라인 모델이라 실시간 날씨는 확인이 필요합니다. 실시간 검색이 가능한 @gemini에게 물어보시거나 날씨 앱을 확인해 주세요."),
@@ -929,7 +929,7 @@ _CHAT_USER_VARIANTS: tuple[tuple[str, str], ...] = (
     ("", ""),
     ("", " "),
     ("저기, ", ""),
-    ("미니브레인, ", ""),
+    ("누슬렛, ", ""),
     ("", " 짧게 답해줘."),
 )
 
@@ -939,7 +939,7 @@ def generate_chat_sft_examples(
     seed: int = 42,
     system_prompt: str = CHAT_SYSTEM_PROMPT,
 ) -> list[dict[str, Any]]:
-    """Generate deterministic natural Korean chat + MiniBrain identity SFT examples."""
+    """Generate deterministic natural Korean chat + Nouslet identity SFT examples."""
     if n_examples < 4:
         raise ValueError("n_examples must be >= 4")
     rng = random.Random(seed)
@@ -972,6 +972,139 @@ def generate_chat_sft_examples(
     return examples
 
 
+# ----------------------------------------------------------------------------------- Wikipedia definition Q&A (own data)
+# "X가 뭐야?" -> the article's own first sentence. Built only from the encyclopedia text (CC BY-SA), never from a
+# teacher model, so it may go into the base (sold) mid model. Input: JSONL lines {"title": ..., "text": ...}.
+_WIKI_PAREN_RE = re.compile(r"\s*[(\[（][^()\[\]（）]*[)\]）]")
+_WIKI_SENT_END_RE = re.compile(r"(?<=다\.)\s")
+WIKI_QA_MAX_ANSWER_CHARS = 140
+
+
+def _has_final_consonant(word: str) -> bool | None:
+    """True/False for a word ending in a Hangul syllable with/without a final consonant; None otherwise."""
+    if not word:
+        return None
+    code = ord(word[-1]) - 0xAC00
+    if not 0 <= code < 11172:
+        return None
+    return code % 28 != 0
+
+
+def _wiki_title(title: str) -> str:
+    return _WIKI_PAREN_RE.sub("", title).strip()
+
+
+def wiki_lead_sentence(title: str, text: str, max_chars: int = WIKI_QA_MAX_ANSWER_CHARS) -> str | None:
+    """The first sentence of an article if it is a clean definition of `title` ("X는 ...이다."), else None."""
+    name = _wiki_title(title)
+    if len(name) < 2 or not isinstance(text, str):
+        return None
+    lead = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+    first = _WIKI_SENT_END_RE.split(lead, maxsplit=1)[0].strip()
+    first = re.sub(r"\s+", " ", _WIKI_PAREN_RE.sub("", first)).strip()
+    if not first.endswith("다.") or not first.startswith(name) or not 10 <= len(first) <= max_chars:
+        return None
+    if contains_secret(first) or contains_personal_info(first):
+        return None
+    return first
+
+
+# English replies about the assistant itself, added with English Wikipedia Q&A so English chat has a name and greeting.
+_CHAT_CONVERSATION_BANK_EN: tuple[tuple[str, str], ...] = (
+    ("Who are you?", "I'm Nouslet, a small AI assistant that runs on your own device."),
+    ("What is your name?", "My name is Nouslet."),
+    ("Hello!", "Hello! How can I help you?"),
+    ("Hi", "Hi! What can I do for you?"),
+    ("Thank you.", "You're welcome."),
+    ("What can you do?", "I can answer short questions and explain simple facts. I can make mistakes, so please check important facts."),
+    ("Can you speak English?", "Yes. I can answer in English or Korean."),
+    ("Are you ChatGPT?", "No, I'm Nouslet, a small local AI assistant."),
+)
+EN_CHAT_REPEATS = 6
+
+
+_WIKI_EN_SENT_END_RE = re.compile(r"(?<=[a-z0-9)\]]\.)\s+(?=[A-Z])")
+
+
+def wiki_lead_sentence_en(title: str, text: str, max_chars: int = 200) -> str | None:
+    """English: the first sentence if it defines `title` ("X is/was ...."), else None."""
+    name = _wiki_title(title)
+    if len(name) < 2 or not isinstance(text, str):
+        return None
+    lead = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+    first = _WIKI_EN_SENT_END_RE.split(lead, maxsplit=1)[0].strip()
+    first = re.sub(r"\s+", " ", _WIKI_PAREN_RE.sub("", first)).strip()
+    if not first.startswith(name) or not first.endswith(".") or not 20 <= len(first) <= max_chars:
+        return None
+    rest = first[len(name):len(name) + 40]
+    if not re.match(r"^,?[^.]{0,30}\b(is|was|are|were)\b", rest):
+        return None
+    if contains_secret(first) or contains_personal_info(first):
+        return None
+    return first
+
+
+def _wiki_questions(name: str) -> list[str]:
+    final = _has_final_consonant(name)
+    qs = [f"{name}에 대해 알려줘", f"{name} 설명해 줘"]
+    if final is not None:
+        qs += [
+            f"{name}{'이' if final else '가'} 뭐야?",
+            f"{name}{'은' if final else '는'} 무엇인가요?",
+            f"{name}{'이란' if final else '란'}?",
+        ]
+    return qs
+
+
+def generate_wiki_qa_examples(
+    records: Any,
+    n_examples: int,
+    seed: int = 42,
+    system_prompt: str = CHAT_SYSTEM_PROMPT,
+    lang: str = "ko",
+) -> list[dict[str, Any]]:
+    """Up to `n_examples` definition Q&A records (one per article) from {"title","text"} dicts, deterministic.
+
+    `lang="en"` reads English articles: "What is X?" / "Tell me about X." answered with the first sentence."""
+    if lang not in ("ko", "en"):
+        raise ValueError(f"lang must be 'ko' or 'en', got {lang!r}")
+    lead_fn = wiki_lead_sentence if lang == "ko" else wiki_lead_sentence_en
+    rng = random.Random(seed)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rec in records:
+        if len(out) >= n_examples:
+            break
+        if not isinstance(rec, dict):
+            continue
+        title, text = rec.get("title"), rec.get("text")
+        if not isinstance(title, str) or not isinstance(text, str):
+            continue
+        name = _wiki_title(title)
+        if name in seen:
+            continue
+        answer = lead_fn(title, text)
+        if answer is None:
+            continue
+        seen.add(name)
+        questions = _wiki_questions(name) if lang == "ko" else [f"What is {name}?", f"Tell me about {name}."]
+        out.append(format_chat_example(rng.choice(questions), answer, system_prompt))
+    return out
+
+
+def read_wiki_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    return rows
+
+
 def write_chat_sft_jsonl(
     out_dir: str | Path,
     n_examples: int = 240,
@@ -979,8 +1112,15 @@ def write_chat_sft_jsonl(
     seed: int = 42,
     system_prompt: str = CHAT_SYSTEM_PROMPT,
     mixed: bool = False,
+    wiki_records: Any = None,
+    n_wiki: int = 0,
+    wiki_en_records: Any = None,
+    n_wiki_en: int = 0,
 ) -> dict[str, Any]:
-    """Write natural Korean chat (or mixed chat+reasoning) SFT train/valid JSONL files."""
+    """Write natural Korean chat (or mixed chat+reasoning) SFT train/valid JSONL files.
+
+    `wiki_records` + `n_wiki` > 0 add up to `n_wiki` Wikipedia definition Q&A records on top of `n_examples`.
+    `wiki_en_records` + `n_wiki_en` > 0 add English definition Q&A and a few English replies about Nouslet."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if mixed:
@@ -999,10 +1139,29 @@ def write_chat_sft_jsonl(
         examples = generate_chat_sft_examples(n_examples, seed=seed, system_prompt=system_prompt)
         mode = "chat"
 
+    wiki_count = 0
+    en_chat_count = 0
+    if wiki_records is not None and n_wiki > 0:
+        wiki_recs = generate_wiki_qa_examples(wiki_records, n_wiki, seed=seed + 53, system_prompt=system_prompt)
+        wiki_count = len(wiki_recs)
+        examples = examples + wiki_recs
+        random.Random(seed + 59).shuffle(examples)
+        mode += "+wiki"
+    if wiki_en_records is not None and n_wiki_en > 0:
+        en_recs = generate_wiki_qa_examples(wiki_en_records, n_wiki_en, seed=seed + 61, system_prompt=system_prompt, lang="en")
+        wiki_count += len(en_recs)
+        en_chat = [format_chat_example(q, a, system_prompt) for q, a in _CHAT_CONVERSATION_BANK_EN] * EN_CHAT_REPEATS
+        en_chat_count = len(en_chat)
+        examples = examples + en_recs + en_chat
+        random.Random(seed + 67).shuffle(examples)
+        mode += "+wiki_en"
+
     train_recs, val_recs = _split_records(examples, val_ratio=val_ratio, seed=seed)
     _write_jsonl(out / "train.jsonl", train_recs)
     _write_jsonl(out / "valid.jsonl", val_recs)
     return {
+        "wiki_examples": wiki_count,
+        "en_chat_examples": en_chat_count,
         "out_dir": out,
         "mode": mode,
         "total_examples": len(examples),
@@ -1024,6 +1183,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Markdown directory when --mode local-md (repeat to combine several folders)",
     )
     parser.add_argument("--max-examples", type=int, default=500)
+    parser.add_argument(
+        "--wiki-jsonl",
+        type=Path,
+        default=None,
+        help='--mode chat/mixed: JSONL of {"title","text"} articles; adds Wikipedia definition Q&A (own data, no teacher model)',
+    )
+    parser.add_argument("--wiki-examples", type=int, default=0, help="How many definition Q&A records to add (with --wiki-jsonl)")
+    parser.add_argument("--wiki-en-jsonl", type=Path, default=None, help="Same as --wiki-jsonl for English Wikipedia articles")
+    parser.add_argument("--wiki-en-examples", type=int, default=0, help="How many English definition Q&A records to add")
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1040,6 +1208,14 @@ def main(argv: list[str] | None = None) -> int:
         help="System prompt written into the records: 'default' (unchanged), 'compact' (short, for 1-4B/4k models) or literal text",
     )
     args = parser.parse_args(argv)
+    if (args.wiki_jsonl is not None or args.wiki_examples) and args.mode not in ("chat", "mixed"):
+        parser.error("--wiki-jsonl/--wiki-examples work with --mode chat or --mode mixed")
+    if args.wiki_examples and args.wiki_jsonl is None:
+        parser.error("--wiki-examples needs --wiki-jsonl")
+    if (args.wiki_en_jsonl is not None or args.wiki_en_examples) and args.mode not in ("chat", "mixed"):
+        parser.error("--wiki-en-jsonl/--wiki-en-examples work with --mode chat or --mode mixed")
+    if args.wiki_en_examples and args.wiki_en_jsonl is None:
+        parser.error("--wiki-en-examples needs --wiki-en-jsonl")
     if args.mode in ("chat", "mixed") and args.system_prompt == "default":
         system_prompt = CHAT_SYSTEM_PROMPT
     else:
@@ -1067,6 +1243,10 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             system_prompt=system_prompt,
             mixed=(args.mode == "mixed"),
+            wiki_records=read_wiki_jsonl(args.wiki_jsonl) if args.wiki_jsonl is not None else None,
+            n_wiki=args.wiki_examples,
+            wiki_en_records=read_wiki_jsonl(args.wiki_en_jsonl) if args.wiki_en_jsonl is not None else None,
+            n_wiki_en=args.wiki_en_examples,
         )
     else:
         info = write_posttrain_jsonl(
@@ -1082,6 +1262,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"MODE={info['mode']}")
     print(f"TRAIN_EXAMPLES={info['train_examples']}")
     print(f"VALID_EXAMPLES={info['valid_examples']}")
+    if info.get("wiki_examples"):
+        print(f"WIKI_QA_EXAMPLES={info['wiki_examples']}")
     if "skipped_secret_sections" in info:
         print(f"SKIPPED_SECRET_SECTIONS={info['skipped_secret_sections']}")
     if "source_counts" in info:

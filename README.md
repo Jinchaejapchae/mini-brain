@@ -173,7 +173,7 @@ After `pip install .` of that package, `python -m minibrain.tiers --tier mid` pr
 
 ## Name (decided 2026-12-19)
 
-The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *-let*: a small mind). Only user-facing text changed: banners, the Web UI, MCP tool descriptions, the A2A Agent Card name and the pip distribution name (`nouslet`). The Python package (`import minibrain`), the Rust crate and binary (`minibrain-rs`), script and notebook file names, `MINIBRAIN_*` environment variables, the `X-MiniBrain-Token` header and the `minibrain` model id stay as they are, so existing checkpoints, launchers and peer configs keep working. The training data's built-in assistant name is unchanged too: changing it means retraining the chat models.
+The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *-let*: a small mind). Only user-facing text changed: banners, the Web UI, MCP tool descriptions, the A2A Agent Card name and the pip distribution name (`nouslet`). The Python package (`import minibrain`), the Rust crate and binary (`minibrain-rs`), script and notebook file names, `MINIBRAIN_*` environment variables, the `X-MiniBrain-Token` header and the `minibrain` model id stay as they are, so existing checkpoints, launchers and peer configs keep working. Since 2026-12-21 the chat SFT data (`CHAT_SYSTEM_PROMPT`, the built-in chat bank) and the distillation prompt also say Nouslet; chat models trained before that still call themselves MiniBrain.
 
 ## Phones, optimizer and training data (decided 2026-12-19)
 
@@ -181,6 +181,42 @@ The product is now called **Nouslet** (Greek *nous*, mind, plus the diminutive *
 - **`--optim adafactor` is opt-in; the tiers stay on AdamW.** It keeps no momentum and a factored second moment, so optimizer state is close to zero instead of AdamW's two floats per weight. `--lr` and the schedule keep their AdamW meaning. Measured on 2026-12-19 (`--tier mid`, 1000 steps, seed 1337, bf16 on a 4-core AMX CPU, 2.2 M tokens of Python source because Korean Wikipedia was not reachable): AdamW val BPB 1.405 at step 1000 (1.422 at step 900), peak RSS 2188 MB, 4500 tok/s; Adafactor at the same lr 1.565 at step 900 (the run was cut off before step 1000), at 3x lr 2.027 at step 1000, peak RSS 2002 MB (-9%), same speed. The memory saving on mid is about 190 MB and the loss is clearly worse, so Adafactor is not worth it there; one seed and one non-Korean corpus only.
 - **Distillation data drops secrets and contact details.** `rust/src/distill.rs` (and `posttrain_data.contains_personal_info` / `contains_secret`) skip records with API keys and tokens (now also Hugging Face `hf_`, GitLab `glpat-` and JWTs), e-mail addresses and phone numbers. `scripts/grow_my_models.sh` filters `collected.jsonl` again, so records saved before this change are cleaned too.
 - **The model that is sold is our own model on our own data.** Qwen (Ollama / MLX) is a local helper only. Replies from teacher agents (`@claude`, `@ollama`, ...) may grow a personal copy, never the base checkpoint: `grow_my_models.sh --target mid` reads `runs/mid_ko_chat.pt` and writes `runs/mid_ko_chat_personal.pt` and `runs/mid_ko_chat_personal_q8.gguf` (the launchers try that personal GGUF first). Do not publish or sell the personal files.
+
+## Own mid model, first runs (2026-12-21 / 22)
+
+The whole own-model path ran end to end with no Qwen and no teacher-agent data: own BPE, random init, pretrain, SFT, GGUF, `minibrain-rs`. `scripts/train_own_mid.sh` repeats it (defaults are larger than this run: 150k articles, 30k steps).
+
+- **Data:** Korean Wikipedia (`wikimedia/wikipedia` 20231101.ko, one of three parquet shards), 59,362 articles, one article per document, 125 MB of text. BPE vocab 8192 with `--pretok gpt2`. Train 29.4 M tokens; validation is 2% of the articles (1,187 whole articles, 0.59 M tokens), so no article is on both sides.
+- **Pretrain:** `--tier mid` (26.35 M params, 8 layers, width 512, ctx 256), AdamW lr 1e-3, 7,000 steps of 4,096 tokens (about one epoch), `--compile`, bf16 on a 4-core Xeon with AMX: 5,940 tok/s, 80 minutes. Val BPB on the full held-out set: **1.331** (3.00 at init; 1.97 at step 500, 1.61 at 2,000, 1.44 at 4,000, 1.34 at 7,000 on the 32k-token eval slice).
+- **SFT:** 1,000 steps, batch 8, on 6,120 records: the built-in chat + reasoning templates (`--mode mixed`, 1,200) plus 6,000 Wikipedia definition Q&A (new `--wiki-jsonl`: "X가 뭐야?" answered with the article's own first sentence, from training-split articles only). SFT val loss 3.66 -> 2.23, 6 minutes.
+- **Export:** q8_0 28.4 MB, q4_0 15.2 MB. `minibrain-rs` greedy output matched PyTorch greedy word for word on the two prompts compared (q8_0 and q4_0); decode about 340-360 tok/s on 4 threads (AVX2).
+
+What it can and cannot do yet:
+- Greetings, self-introduction and the other built-in chat replies come out exactly as trained (they are memorized templates).
+- Definition questions get the right shape ("X는 ...이다.") 80% of the time, but the facts are mostly wrong: word-overlap F1 with the true first sentence is 0.065 on 100 articles it saw in pretraining and 0.053 on 100 held-out ones; 0 exact answers. Arithmetic and open small talk fail.
+- The cause is scale, not the code: 29 M tokens is about 5% of the usual ~20 tokens per parameter (~530 M tokens) for 26 M parameters. The next step is a longer pretrain on more articles (the script's defaults: 2.5x the articles and 30,000 steps, which is 123 M training tokens; not run yet), then the same SFT.
+- One seed, one CPU, one corpus. Weights are not in the repository.
+
+Second run (2026-12-22), 3x the data, chat data renamed to Nouslet:
+- **Data:** the same filter on all three parquet shards, 125 MB of text from each: 146,799 articles, 375 MB, 88.2 M train tokens; 2,936 held-out articles (1.80 M tokens).
+- **Pretrain:** same recipe, 17,000 steps (69.6 M tokens, 0.8 epoch), 4 h 10 min at 4,620 tok/s (a slower host than the first run). Val BPB on its full held-out set: **1.248**.
+- **Same-text comparison:** on 600 held-out articles from shards 0 and 1, which neither run trained on, each model with its own tokenizer: first run 1.409, second run **1.250** BPB (-11%).
+- **SFT:** 1,500 steps on 10,500 records (1,500 template chat + reasoning, 9,000 Wikipedia definitions); val loss 3.56 -> 2.33. It now introduces itself as Nouslet. Export sizes are unchanged (q4_0 15.2 MB); `minibrain-rs` decodes about 240 tok/s on that slower host.
+- **Knowledge is still not there:** on 124 held-out articles neither model saw, definition answers keep the right shape ~80% of the time and word F1 moves only from 0.081 to 0.095 (1 exact answer each). Lower BPB has not turned into correct facts at 26 M parameters; the larger `high` tier (88 M) or far more data is the next lever.
+
+High tier, first run (2026-12-22): `--tier high` (88.1 M params, 12 layers, width 768, ctx 512, vocab 16384 on the same 146,799 articles: 79.6 M train tokens), 2,700 steps of 16,384 tokens (44 M tokens, 0.55 epoch), about 9 hours of training in total at 1,300-1,340 tok/s (bf16, 4-core AMX CPU), resumed once from the step-250 checkpoint after the machine restarted. Val BPB 1.301 on the 32k eval slice. SFT 750 steps x batch 16 on the same 10,500 records.
+- **Same 600 unseen articles:** high **1.243** BPB vs mid (second run) 1.250 and mid (first run) 1.409. At this compute the larger model is only level with mid: 44 M tokens is 0.5 tokens per parameter, far below what 88 M parameters need.
+- **Definition Q&A on the 124 unseen articles:** right shape 74% (mid 81%), word F1 0.069 (mid 0.095), 0 exact. Facts are still wrong, so on this CPU the mid second run stays the best model.
+- **Export:** q4_0 50.4 MB; `minibrain-rs` about 97 tok/s on 4 threads.
+- Saving the high tier's full 1 GB checkpoint (weights plus AdamW state) to the network-mounted project folder failed with `basic_ios::clear: iostream error`; saving to local disk worked.
+
+High tier, Korean plus English Wikipedia (2026-12-22 / 23): continued from the first high run on all of Korean Wikipedia (338,073 articles, the old validation articles left out; 182 M tokens, 750 steps) and then on that text mixed with 108 MB of English Wikipedia (`20231101.en` shards 0 and 20, 47,271 articles), 226.8 M train tokens of which about 20% English, 2,250 steps at lr 3e-4. The Korean tokenizer was kept (`data_prep --tokenizer`), so English costs 2.4 bytes per token against about 4.6 for Korean.
+- **Same 600 unseen Korean articles:** **1.163** BPB (first high 1.243, mid second run 1.250). Adding English did not make Korean worse; this run cannot tell how much of the gain comes from the 2.3x larger Korean data and how much from the mix.
+- **279 unseen English articles:** 2.27 -> **1.59** BPB.
+- **SFT:** the 10,500 Korean records alone give correct Korean greetings and name but broken text for English questions. Adding 2,700 English definition Q&A (new `posttrain_data --wiki-en-jsonl/--wiki-en-examples`: "What is X?" answered with the article's first sentence) and a few English replies about Nouslet, 900 steps: "Who are you?" -> "I'm Nouslet, a small local AI assistant."; English definition answers have the right shape on 75% of 120 articles not in the SFT data (0% before), but the facts are wrong ("Seoul is a municipality in ... Turkey."). On the 124 unseen Korean articles, word F1 stays at 0.07 but the right shape drops from 77% to 67%, so 2,700 English records out of 11,673 cost some Korean format.
+- **Export:** q4_0 50.4 MB, the same `minibrain-rs` runtime.
+
+To train `high` long enough on a GPU, `colab/Nouslet_High_Korean_Colab.ipynb` downloads the three Korean Wikipedia shards, builds the corpus with `scripts/kowiki_corpus.py` (whole articles, the same train/val split as `data_prep`, titled train/val JSONL for the definition Q&A), trains `--tier high` for one pass over all of it (batch 16 x accumulation 2 = 16,384 tokens per step, fp16 on T4, bf16 on L4/A100), resumes from Google Drive after a disconnect, then runs the same SFT (plus 3,000 English definition Q&A when `EN_SHARE` > 0, default 0.2) and exports q8_0/q4_0. It was checked end to end on CPU with a tiny corpus; GPU speed and the resulting quality have not been measured yet.
 
 ## Third-party data and models
 
