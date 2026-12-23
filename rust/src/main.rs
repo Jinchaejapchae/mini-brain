@@ -262,7 +262,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--copy-from" => copy_from = Some(next_arg(args, &mut i, "--copy-from")?),
             "--copy-from-file" => {
                 let p = next_arg(args, &mut i, "--copy-from-file")?;
-                copy_from = Some(fs::read_to_string(&p).map_err(|e| format!("--copy-from-file {p}: {e}"))?);
+                copy_from =
+                    Some(fs::read_to_string(&p).map_err(|e| format!("--copy-from-file {p}: {e}"))?);
             }
             "--help" | "-h" => {
                 print_usage();
@@ -341,7 +342,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         stdout.flush().map_err(|e| e.to_string())?;
     }
 
-    let mut copy = copy_from.as_deref().map(|r| CopyConstraint::new(r, "<|im_end|>"));
+    let mut copy = copy_from
+        .as_deref()
+        .map(|r| CopyConstraint::new(r, "<|im_end|>"));
     let t_decode = Instant::now();
     for step in 0..n_gen {
         let next_id = match copy.as_mut() {

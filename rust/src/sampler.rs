@@ -167,9 +167,10 @@ impl CopyConstraint {
     }
 
     fn copies(&self, piece: &[u8]) -> bool {
-        self.starts
-            .iter()
-            .any(|&st| self.reference.len() >= st + piece.len() && &self.reference[st..st + piece.len()] == piece)
+        self.starts.iter().any(|&st| {
+            self.reference.len() >= st + piece.len()
+                && &self.reference[st..st + piece.len()] == piece
+        })
     }
 
     fn extends_end(&self, b: &[u8]) -> bool {
@@ -195,7 +196,12 @@ impl CopyConstraint {
     }
 
     /// The best allowed token for these logits, or None when nothing may follow.
-    pub fn pick<'a>(&self, logits: &[f32], top_k: usize, token_bytes: impl Fn(u32) -> &'a [u8]) -> Option<u32> {
+    pub fn pick<'a>(
+        &self,
+        logits: &[f32],
+        top_k: usize,
+        token_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> Option<u32> {
         let mut order: Vec<usize> = (0..logits.len()).collect();
         let k = top_k.clamp(1, logits.len());
         order.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
