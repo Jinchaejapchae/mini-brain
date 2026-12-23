@@ -1092,6 +1092,90 @@ def generate_wiki_qa_examples(
     return out
 
 
+WIKI_CONTEXT_MAX_CHARS = 360
+_CONTEXT_SENT_END_RE = re.compile(r"(?:다\.|[a-z0-9)\]]\.)(?=\s|$)")
+WIKI_CONTEXT_HEAD = {"ko": "아래 참고 글을 보고 답해 줘.", "en": "Answer using the reference text below."}
+WIKI_CONTEXT_LABEL = {"ko": ("참고", "질문"), "en": ("Reference", "Question")}
+
+
+def wiki_context_passage(text: str, max_chars: int = WIKI_CONTEXT_MAX_CHARS) -> str:
+    """The article's first paragraph, brackets removed, cut at the last sentence end within `max_chars`."""
+    if not isinstance(text, str):
+        return ""
+    lead = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+    lead = re.sub(r"\s+", " ", _WIKI_PAREN_RE.sub("", lead)).strip()
+    if len(lead) <= max_chars:
+        return lead
+    ends = [m.end() for m in _CONTEXT_SENT_END_RE.finditer(lead, 0, max_chars)]
+    return lead[: ends[-1]] if ends else lead[:max_chars].rstrip()
+
+
+def format_context_question(question: str, passages: list[str], lang: str = "ko") -> str:
+    """The user turn for a question answered from retrieved text ("[참고 1] ...", then "질문: ...")."""
+    ref, q = WIKI_CONTEXT_LABEL[lang]
+    body = "\n".join(f"[{ref} {i}] {p}" for i, p in enumerate(passages, 1))
+    return f"{WIKI_CONTEXT_HEAD[lang]}\n\n{body}\n\n{q}: {question}"
+
+
+def wiki_context_unknown_answer(name: str, lang: str = "ko") -> str:
+    if lang == "en":
+        return f"The reference text does not say what {name} is."
+    return f"참고 글에는 {name}에 대한 내용이 없어요."
+
+
+def generate_wiki_context_qa_examples(
+    records: Any,
+    n_examples: int,
+    seed: int = 42,
+    system_prompt: str = CHAT_SYSTEM_PROMPT,
+    lang: str = "ko",
+    distractor_rate: float = 0.5,
+    unknown_rate: float = 0.1,
+) -> list[dict[str, Any]]:
+    """Definition Q&A answered from text in the prompt (for local retrieval): the article's lead is given,
+    sometimes beside an unrelated lead, and the answer is its first sentence. `unknown_rate` of the records
+    give only unrelated text and teach the model to say the text has no answer."""
+    if lang not in ("ko", "en"):
+        raise ValueError(f"lang must be 'ko' or 'en', got {lang!r}")
+    lead_fn = wiki_lead_sentence if lang == "ko" else wiki_lead_sentence_en
+    rng = random.Random(seed)
+    cands: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for rec in records:
+        if len(cands) >= n_examples * 2 + 2:
+            break
+        if not isinstance(rec, dict):
+            continue
+        title, text = rec.get("title"), rec.get("text")
+        if not isinstance(title, str) or not isinstance(text, str):
+            continue
+        name = _wiki_title(title)
+        answer = lead_fn(title, text)
+        if name in seen or answer is None:
+            continue
+        passage = wiki_context_passage(text)
+        if not passage.startswith(answer) or contains_secret(passage) or contains_personal_info(passage):
+            continue
+        seen.add(name)
+        cands.append((name, answer, passage))
+    if len(cands) < 2:
+        return []
+    out: list[dict[str, Any]] = []
+    for i, (name, answer, passage) in enumerate(cands[:n_examples]):
+        question = rng.choice(_wiki_questions(name) if lang == "ko" else [f"What is {name}?", f"Tell me about {name}."])
+        other = cands[(i + 1 + rng.randrange(len(cands) - 1)) % len(cands)]
+        roll = rng.random()
+        if roll < unknown_rate:
+            passages, reply = [other[2]], wiki_context_unknown_answer(name, lang)
+        elif roll < unknown_rate + distractor_rate:
+            passages = [passage, other[2]] if rng.random() < 0.5 else [other[2], passage]
+            reply = answer
+        else:
+            passages, reply = [passage], answer
+        out.append(format_chat_example(format_context_question(question, passages, lang), reply, system_prompt))
+    return out
+
+
 def read_wiki_jsonl(path: str | Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with open(path, encoding="utf-8") as fh:
@@ -1116,6 +1200,8 @@ def write_chat_sft_jsonl(
     n_wiki: int = 0,
     wiki_en_records: Any = None,
     n_wiki_en: int = 0,
+    n_wiki_context: int = 0,
+    n_wiki_en_context: int = 0,
 ) -> dict[str, Any]:
     """Write natural Korean chat (or mixed chat+reasoning) SFT train/valid JSONL files.
 
@@ -1155,6 +1241,14 @@ def write_chat_sft_jsonl(
         examples = examples + en_recs + en_chat
         random.Random(seed + 67).shuffle(examples)
         mode += "+wiki_en"
+    context_count = 0
+    for recs_in, n_ctx, lang, off in ((wiki_records, n_wiki_context, "ko", 71), (wiki_en_records, n_wiki_en_context, "en", 73)):
+        if recs_in is not None and n_ctx > 0:
+            ctx = generate_wiki_context_qa_examples(recs_in, n_ctx, seed=seed + off, system_prompt=system_prompt, lang=lang)
+            context_count += len(ctx)
+            examples = examples + ctx
+            random.Random(seed + off + 1).shuffle(examples)
+            mode += f"+context_{lang}"
 
     train_recs, val_recs = _split_records(examples, val_ratio=val_ratio, seed=seed)
     _write_jsonl(out / "train.jsonl", train_recs)
@@ -1162,6 +1256,7 @@ def write_chat_sft_jsonl(
     return {
         "wiki_examples": wiki_count,
         "en_chat_examples": en_chat_count,
+        "context_examples": context_count,
         "out_dir": out,
         "mode": mode,
         "total_examples": len(examples),
@@ -1192,6 +1287,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wiki-examples", type=int, default=0, help="How many definition Q&A records to add (with --wiki-jsonl)")
     parser.add_argument("--wiki-en-jsonl", type=Path, default=None, help="Same as --wiki-jsonl for English Wikipedia articles")
     parser.add_argument("--wiki-en-examples", type=int, default=0, help="How many English definition Q&A records to add")
+    parser.add_argument("--wiki-context-examples", type=int, default=0,
+                        help="Definition Q&A answered from article text in the prompt (from --wiki-jsonl), for local retrieval")
+    parser.add_argument("--wiki-en-context-examples", type=int, default=0, help="Same from --wiki-en-jsonl")
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1216,6 +1314,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--wiki-en-jsonl/--wiki-en-examples work with --mode chat or --mode mixed")
     if args.wiki_en_examples and args.wiki_en_jsonl is None:
         parser.error("--wiki-en-examples needs --wiki-en-jsonl")
+    if args.wiki_context_examples and args.wiki_jsonl is None:
+        parser.error("--wiki-context-examples needs --wiki-jsonl")
+    if args.wiki_en_context_examples and args.wiki_en_jsonl is None:
+        parser.error("--wiki-en-context-examples needs --wiki-en-jsonl")
     if args.mode in ("chat", "mixed") and args.system_prompt == "default":
         system_prompt = CHAT_SYSTEM_PROMPT
     else:
@@ -1247,6 +1349,8 @@ def main(argv: list[str] | None = None) -> int:
             n_wiki=args.wiki_examples,
             wiki_en_records=read_wiki_jsonl(args.wiki_en_jsonl) if args.wiki_en_jsonl is not None else None,
             n_wiki_en=args.wiki_en_examples,
+            n_wiki_context=args.wiki_context_examples,
+            n_wiki_en_context=args.wiki_en_context_examples,
         )
     else:
         info = write_posttrain_jsonl(
@@ -1264,6 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"VALID_EXAMPLES={info['valid_examples']}")
     if info.get("wiki_examples"):
         print(f"WIKI_QA_EXAMPLES={info['wiki_examples']}")
+    if info.get("context_examples"):
+        print(f"CONTEXT_QA_EXAMPLES={info['context_examples']}")
     if "skipped_secret_sections" in info:
         print(f"SKIPPED_SECRET_SECTIONS={info['skipped_secret_sections']}")
     if "source_counts" in info:

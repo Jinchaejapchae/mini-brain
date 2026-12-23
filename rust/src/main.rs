@@ -13,7 +13,7 @@ use minibrain_rs::gguf::GgufFile;
 use minibrain_rs::hub::PeerHub;
 use minibrain_rs::model::LlamaModel;
 use minibrain_rs::quant::simd_backend_name;
-use minibrain_rs::sampler::{argmax, sample, Rng, SampleConfig};
+use minibrain_rs::sampler::{argmax, sample, CopyConstraint, Rng, SampleConfig};
 use minibrain_rs::server::json_escape;
 use minibrain_rs::tokenizer::{Tokenizer, Utf8StreamDecoder};
 
@@ -60,6 +60,9 @@ Options for run / chat:
   --temperature <F>      Sampling temperature (0 = greedy, default: 0.8, chat: 0.7)
   --top-k <K>            Top-k cutoff (0 = disabled, default: 40)
   --top-p <P>            Nucleus sampling cutoff (default: 0.95)
+  --copy-from <text>     Greedy, copy-only answer: it must be a piece of <text> starting at one of its lines
+                         (one looked-up passage per line) and ends at a sentence end (run only)
+  --copy-from-file <p>   Same, reading the reference text from a file
   --seed <S>             PRNG seed (default: 42)
   --threads <T>          Worker threads for matvec (default: available CPUs)
   --ctx <C>              Override context length
@@ -212,6 +215,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut ignore_eos = false;
     let mut stats = false;
     let mut dump_logits_json = false;
+    let mut copy_from: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -255,6 +259,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--ignore-eos" => ignore_eos = true,
             "--stats" => stats = true,
             "--dump-logits-json" => dump_logits_json = true,
+            "--copy-from" => copy_from = Some(next_arg(args, &mut i, "--copy-from")?),
+            "--copy-from-file" => {
+                let p = next_arg(args, &mut i, "--copy-from-file")?;
+                copy_from = Some(fs::read_to_string(&p).map_err(|e| format!("--copy-from-file {p}: {e}"))?);
+            }
             "--help" | "-h" => {
                 print_usage();
                 return Ok(());
@@ -332,14 +341,28 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         stdout.flush().map_err(|e| e.to_string())?;
     }
 
+    let mut copy = copy_from.as_deref().map(|r| CopyConstraint::new(r, "<|im_end|>"));
     let t_decode = Instant::now();
     for step in 0..n_gen {
-        let next_id = sample(&state.logits, &scfg, &mut rng);
-        if !ignore_eos && next_id == tok.eos_id {
+        let next_id = match copy.as_mut() {
+            Some(cc) => match cc.pick(&state.logits, top_k.max(64), |t| tok.token_raw_bytes(t)) {
+                Some(t) => t,
+                None => break,
+            },
+            None => sample(&state.logits, &scfg, &mut rng),
+        };
+        if !ignore_eos && copy.is_none() && next_id == tok.eos_id {
             break;
         }
+        let mut hide = false;
+        if let Some(cc) = copy.as_mut() {
+            if cc.push(tok.token_raw_bytes(next_id)) {
+                break;
+            }
+            hide = cc.ending(); // part of the end mark: not printed
+        }
         generated_ids.push(next_id);
-        if !dump_logits_json {
+        if !dump_logits_json && !hide {
             let chunk = decoder.push_bytes(tok.token_raw_bytes(next_id));
             if !chunk.is_empty() {
                 write!(stdout, "{chunk}").map_err(|e| e.to_string())?;
