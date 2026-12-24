@@ -146,8 +146,33 @@ def question_lang(question: str) -> str:
     return "ko" if _HANGUL_RE.search(question) else "en"
 
 
+# A lookup is only for "what is X" questions: greetings, small talk and questions about the assistant itself
+# ("안녕하세요", "너는 누구야?", "Who are you?") must not pull in an article that happens to share the words.
+_KO_ASK_CUES = ("뭐야", "뭐예요", "뭐에요", "뭔가요", "뭐지", "뭐니", "무엇", "알려", "설명", "이란", "란?", "란 ", "뜻",
+                "누구", "어떤 곳", "어디야", "어디에")
+_KO_SELF_RE = re.compile(r"(^|\s)(너|넌|너는|니가|네가|당신|누슬렛|Nouslet)(\s|$|[은는이가의?])", re.IGNORECASE)
+_EN_SELF_SUBJECTS = frozenset("you yourself u nouslet it this that me i we they he she".split())
+
+
+def is_lookup_question(question: str) -> bool:
+    """True for a question that asks what or who something is (the only kind the lookup answers)."""
+    q = question.strip()
+    if not q:
+        return False
+    if _HANGUL_RE.search(q):
+        return any(c in q for c in _KO_ASK_CUES) and not _KO_SELF_RE.search(q)
+    m = _EN_ASK_RE.match(q)
+    if not m:
+        return False
+    subject = (m.group(1) or m.group(2) or "").strip().casefold()
+    return bool(subject) and subject not in _EN_SELF_SUBJECTS
+
+
 def build_user_turn(question: str, index: dict[str, str], k: int = 1) -> tuple[str, list[str]]:
-    """The user message for the model and the names of the articles put in it (empty: no article found)."""
+    """The user message for the model and the names of the articles put in it (empty: no article found,
+    or the question is not one the lookup answers)."""
+    if not is_lookup_question(question):
+        return question, []
     hits = find_articles(question, index, k=k)
     if not hits:
         return question, []
@@ -259,7 +284,11 @@ def main(argv: list[str] | None = None) -> int:
            "--max-tokens", str(args.max_tokens), "--temperature", "0"]
     if names and not args.free:
         cmd += ["--copy-from", "\n".join(index[n] for n in names)]
-    return subprocess.run(cmd, check=False).returncode
+    done = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    print(done.stdout.split(END_MARK)[0].strip())  # free decoding can write the end mark as text
+    if done.returncode != 0:
+        print(done.stderr.strip(), file=sys.stderr)
+    return done.returncode
 
 
 if __name__ == "__main__":

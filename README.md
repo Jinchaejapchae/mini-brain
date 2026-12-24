@@ -223,6 +223,23 @@ Grounded answers with a local Wikipedia lookup (2026-12-23): an 88 M model canno
 - **124 held-out Korean articles (exact first sentence):** no lookup 0 exact (word F1 0.08, right shape 75%, back from 67%); lookup with free decoding 26 exact (F1 0.60; the model misspells names while copying); lookup with copy-only decoding **119 exact (96%, F1 0.97)**. **120 English articles:** no lookup 0 exact (F1 0.24); lookup with copy-only decoding 113 exact (94%).
 - **What does the work:** taking the first sentence of the found article with no model at all gets 120 of the 124, so the accuracy comes from the lookup, not from what the model knows. The five misses are titles the lookup does not find (for example "GSLV") and a different person with the same name.
 - **Limits:** only "what is X" questions whose subject is an article title. "대한민국의 수도는 어디야?" finds the article on the country and answers with its definition, not the capital. Without a found article the answer still comes from the model's memory and is usually wrong.
+- **Only "what is X" questions are looked up** (fixed 2026-12-24): `wiki_rag.is_lookup_question` needs a question cue ("뭐야", "알려줘", "What is ...") and skips questions about the assistant itself. Before, "안녕하세요" and "Who are you?" pulled in the article on a 1981 drama and on a song.
+
+KoBEST and web text (2026-12-23 / 24): KoBEST zero-shot, the first 500 test items of each task (all 397 of SentiNeg), lm-evaluation-harness prompts, mean macro F1 over the five tasks (`scripts/kobest_eval.py`):
+
+| Model | BoolQ | COPA | HellaSwag | SentiNeg | WiC | Mean |
+|---|---|---|---|---|---|---|
+| mid, second run (26 M, Wikipedia) | 0.348 | 0.460 | 0.369 | 0.342 | 0.334 | 0.371 |
+| high, Korean + English Wikipedia (88 M) | 0.348 | 0.490 | 0.360 | 0.332 | 0.334 | 0.373 |
+| high + web text, 6,000 more steps (88 M) | 0.348 | 0.506 | 0.408 | 0.448 | 0.334 | **0.409** |
+| KoGPT2 base v2 (skt, 125 M, public) | 0.350 | 0.584 | 0.432 | 0.626 | 0.342 | 0.467 |
+
+- **Web text:** one file of FineWeb-2 Korean (`HuggingFaceFW/fineweb-2`, kor_Hang, ODC-By): kept documents of 300 to 20,000 characters that are at least 40% Hangul and hold no e-mail address, phone number or secret (34,450 of 185,398 such documents dropped), 150,948 documents, 600 MB. Mixed with 420 MB of the Korean Wikipedia text and the 108 MB of English: 262.8 M train tokens, about half web. Lines holding any of 6,810 KoBEST test sentences were removed first (4 web lines, 175 in all, mostly Wikipedia paragraphs that BoolQ is built from; earlier models trained on those).
+- **Training:** from the Korean + English high, 6,000 steps of 16,384 tokens (98 M tokens, 0.37 epoch), lr 3e-4, about 16.5 hours on the 4-core CPU at 1,450-1,700 tok/s. KoBEST went 0.373 -> 0.378 at 2,000 steps -> 0.405 at 4,000 -> 0.409 at 6,000.
+- **Text it never saw:** the 600 held-out Korean Wikipedia articles 1.163 -> 1.133 BPB; the 279 English articles 1.588 -> 1.461.
+- **Still behind KoGPT2**, which is larger and trained on far more Korean text; COPA is near chance (0.506) and BoolQ and WiC are the always-same-answer floor for every model here, KoGPT2 included. So there is no "best under 100 M" claim yet.
+- **Chat model:** the same SFT as above (1,300 steps on the 16,473 records). With lookup and copy-only decoding: 120 of 124 held-out Korean articles exact (was 119), 114 of 120 English (was 113). Without lookup: 0 exact, right shape 71%.
+
 
 To train `high` long enough on a GPU, `colab/Nouslet_High_Korean_Colab.ipynb` downloads the three Korean Wikipedia shards, builds the corpus with `scripts/kowiki_corpus.py` (whole articles, the same train/val split as `data_prep`, titled train/val JSONL for the definition Q&A), trains `--tier high` for one pass over all of it (batch 16 x accumulation 2 = 16,384 tokens per step, fp16 on T4, bf16 on L4/A100), resumes from Google Drive after a disconnect, then runs the same SFT (plus 3,000 English definition Q&A when `EN_SHARE` > 0, default 0.2) and exports q8_0/q4_0. It was checked end to end on CPU with a tiny corpus; GPU speed and the resulting quality have not been measured yet.
 
