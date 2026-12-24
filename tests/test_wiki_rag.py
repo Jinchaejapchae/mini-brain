@@ -69,3 +69,17 @@ def test_copy_constrained_generate_only_copies_from_a_line_start():
     out = rag.copy_constrained_generate(model, tok, prompt, reference, max_new_tokens=40)
     assert out  # a random model still produces a copied piece
     assert any(line.startswith(out) for line in reference.split("\n"))
+
+
+def test_no_lookup_for_greetings_and_questions_about_the_assistant():
+    ix = rag.WikiIndex(rag.build_index(KO + EN + [
+        {"title": "안녕하세요", "text": "안녕하세요는 1981년에 방영된 드라마이다."},
+        {"title": "You", "text": "You is a song by a singer. It is short."},
+        {"title": "너", "text": "너는 듣는 이를 가리키는 말이다."},
+    ]))
+    for q in ("안녕하세요", "너는 누구야?", "넌 뭐야?", "Who are you?", "What is it?", "Hello!", "고마워"):
+        assert rag.build_user_turn(q, ix) == (q, []), q
+    assert rag.build_user_turn("폴리에틸렌이 뭐야?", ix)[1] == ["폴리에틸렌"]
+    assert rag.build_user_turn("서울은 어떤 곳이야?", ix)[1] == ["서울"]
+    assert rag.build_user_turn("What is Busan?", ix)[1] == ["Busan"]
+    assert rag.is_lookup_question("블루레이 디스크에 대해 알려줘")
