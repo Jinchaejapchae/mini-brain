@@ -14,6 +14,11 @@ characters are skipped and each article is cut at --max-chars. Needs pyarrow (pr
 
 English shards use the same cleaning (plus "References / External links / See also / Further reading"); take a slice
 with --max-bytes-per-shard and append its corpus.txt to the Korean one to mix languages before data_prep.
+
+Appending changes the corpus that data_prep splits, so the train/val JSONL written above no longer match its split. After
+appending, rewrite them from the combined corpus (run once per --out folder, with the same --seed/--val-ratio):
+
+    python scripts/kowiki_corpus.py --resplit data/combined/corpus.txt --out data/kowiki_full
 """
 
 from __future__ import annotations
@@ -81,16 +86,53 @@ def build(paths: list[Path], out: Path, seed: int = 42, val_ratio: float = 0.02,
             "bytes": sum(len(it[2].encode("utf-8")) + 1 for it in items)}
 
 
+def resplit(corpus_txt: Path, out: Path, seed: int = 42, val_ratio: float = 0.02, max_chars: int = 6000) -> dict[str, int]:
+    """Rewrite out/train_articles.jsonl and out/val_articles.jsonl so they follow data_prep's split of `corpus_txt`.
+
+    Needed after other lines were appended to corpus.txt (e.g. English mixed into Korean): data_prep then shuffles a
+    different list, and some articles marked train here would be in its validation split."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from minibrain.data import load_corpus, split_docs
+
+    _train, val = split_docs(load_corpus(corpus_txt), seed=seed, val_ratio=val_ratio)
+    val_set = set(val)
+    rows: list[str] = []
+    for name in ("train_articles.jsonl", "val_articles.jsonl"):
+        p = out / name
+        if p.is_file():
+            rows.extend(ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip())
+    n_train = n_val = 0
+    with open(out / "train_articles.jsonl", "w", encoding="utf-8") as ft, open(out / "val_articles.jsonl", "w", encoding="utf-8") as fv:
+        for row in rows:
+            line = clean_article(json.loads(row).get("text", ""), max_chars)
+            if line is not None and line in val_set:
+                fv.write(row + "\n")
+                n_val += 1
+            else:
+                ft.write(row + "\n")
+                n_train += 1
+    return {"train": n_train, "val": n_val}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("parquet", type=Path, nargs="+")
+    ap.add_argument("parquet", type=Path, nargs="*")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--val-ratio", type=float, default=0.02)
     ap.add_argument("--max-chars", type=int, default=6000)
     ap.add_argument("--max-bytes-per-shard", type=int, default=0, help="0 = whole shard")
+    ap.add_argument("--resplit", type=Path, default=None,
+                    help="corpus.txt that data_prep will read: rewrite --out's train/val JSONL to its split (no parquet)")
     a = ap.parse_args(argv)
-    info = build(a.parquet, a.out, a.seed, a.val_ratio, a.max_chars, a.max_bytes_per_shard)
+    if a.resplit is not None:
+        if a.parquet:
+            ap.error("--resplit takes no parquet files")
+        info = resplit(a.resplit, a.out, a.seed, a.val_ratio, a.max_chars)
+    elif not a.parquet:
+        ap.error("give parquet files, or --resplit CORPUS")
+    else:
+        info = build(a.parquet, a.out, a.seed, a.val_ratio, a.max_chars, a.max_bytes_per_shard)
     for k, v in info.items():
         print(f"{k.upper()}={v}")
     return 0
