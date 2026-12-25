@@ -240,6 +240,21 @@ KoBEST and web text (2026-12-23 / 24): KoBEST zero-shot, the first 500 test item
 - **Still behind KoGPT2**, which is larger and trained on far more Korean text; COPA is near chance (0.506) and BoolQ and WiC are the always-same-answer floor for every model here, KoGPT2 included. So there is no "best under 100 M" claim yet.
 - **Chat model:** the same SFT as above (1,300 steps on the 16,473 records). With lookup and copy-only decoding: 120 of 124 held-out Korean articles exact (was 119), 114 of 120 English (was 113). Without lookup: 0 exact, right shape 71%.
 
+More web text (2026-12-24 / 25): two more FineWeb-2 Korean files under the same filter (152,591 and 151,795 documents kept, 66,877 with personal details dropped), deduplicated with the first file to 455,334 web documents, plus a new 300 MB Wikipedia sample and 47,271 English documents, 131 KoBEST-overlap lines removed: 492.2 M train tokens, about 80% web. From the web-text high above, 8,000 more steps of 16,384 tokens (131 M tokens), lr 2e-4, about 24 hours on the same CPU. Validation BPB 1.197 -> 1.126.
+
+KoBEST again, this time on every test item (1,404 / 1,000 / 500 / 397 / 1,260):
+
+| Model | BoolQ | COPA | HellaSwag | SentiNeg | WiC | Mean |
+|---|---|---|---|---|---|---|
+| high + web text (6,000 steps, above) | 0.334 | 0.526 | 0.408 | 0.448 | 0.328 | 0.409 |
+| + more web text, 3,000 steps | 0.336 | 0.532 | 0.413 | 0.514 | 0.328 | **0.425** |
+| + more web text, 8,000 steps | 0.334 | 0.518 | 0.414 | 0.388 | 0.328 | 0.396 |
+| average of the 3,000 / 6,000 / 8,000 weights | | | | | | 0.406 |
+| KoGPT2 base v2 (skt, 125 M, public) | 0.341 | 0.593 | 0.432 | 0.626 | 0.331 | 0.465 |
+
+- **Lower BPB did not mean a higher KoBEST.** The 3,000-step weights score best; after that SentiNeg (397 items, the noisiest task) fell from 0.514 to 0.388 while BPB kept improving. BoolQ and WiC stay at the always-same-answer floor for every model, KoGPT2 included, so the gap to KoGPT2 (0.04) is COPA and SentiNeg.
+- **Chat model** (same SFT on the 8,000-step weights, validation loss 2.49 vs 2.14 before): with lookup and copy-only decoding 118 of 124 held-out Korean articles exact (was 120) and 110 of 120 English (was 114); without lookup 0 exact. The earlier web-text chat model stays the better one to use.
+
 
 To train `high` long enough on a GPU, `colab/Nouslet_High_Korean_Colab.ipynb` downloads the three Korean Wikipedia shards, builds the corpus with `scripts/kowiki_corpus.py` (whole articles, the same train/val split as `data_prep`, titled train/val JSONL for the definition Q&A), trains `--tier high` for one pass over all of it (batch 16 x accumulation 2 = 16,384 tokens per step, fp16 on T4, bf16 on L4/A100), resumes from Google Drive after a disconnect, then runs the same SFT (plus 3,000 English definition Q&A when `EN_SHARE` > 0, default 0.2) and exports q8_0/q4_0. It was checked end to end on CPU with a tiny corpus; GPU speed and the resulting quality have not been measured yet.
 
