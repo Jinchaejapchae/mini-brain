@@ -195,7 +195,10 @@ def _bf16_matmul_speedup() -> float:
             return res
 
         try:
-            f32, b16 = best(False), best(True)
+            f32 = best(False)
+            # Out of time already: the answer is 'no', so skip the bf16 run (on a CPU without bf16 its kernels can be slow
+            # or, on some virtual machines, not run at all).
+            b16 = best(True) if f32 is not None else None
         finally:
             torch.set_num_threads(prev_threads)
         if f32 is None or b16 is None:

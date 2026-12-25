@@ -154,7 +154,17 @@ def test_mid_high_are_cpu_profiles_low_unchanged():
 
 def test_microbenchmark_stops_early_on_a_slow_cpu(monkeypatch):
     monkeypatch.setattr(train_torch, "BF16_BENCH_MAX_SEC", -1.0)  # deadline already passed after the first timing
+    real_autocast = torch.autocast
+    bf16_runs = []
+
+    def counting_autocast(*args, **kwargs):
+        if kwargs.get("enabled", True):
+            bf16_runs.append(kwargs.get("dtype"))
+        return real_autocast(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "autocast", counting_autocast)
     assert train_torch._bf16_matmul_speedup() == 1.0
+    assert bf16_runs == []  # out of time after the fp32 timing: the bf16 kernels are never run
 
 
 def test_gpu_bypass_gate_only_for_cuda_with_enough_memory():
