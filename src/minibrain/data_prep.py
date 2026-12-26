@@ -578,6 +578,9 @@ def prepare_dataset(
     return {"out_dir": out, **meta}
 
 
+_U32_READ_BLOCK = 1 << 26  # ids converted per step in read_u32_array (256 MB of u32)
+
+
 def read_u32_array(path: Path, vocab_size: int | None = None) -> np.ndarray:
     """Read a little-endian u32 token file as a numpy array (uint16 when every id fits, else uint32).
 
@@ -591,12 +594,22 @@ def read_u32_array(path: Path, vocab_size: int | None = None) -> np.ndarray:
             "/ [ERROR] numpy is not installed. Install it with: pip install numpy (or pip install -e .[torch])"
         ) from None
 
-    arr = np.fromfile(path, dtype="<u4")
+    arr = np.memmap(path, dtype="<u4", mode="r") if Path(path).stat().st_size else np.zeros(0, dtype="<u4")
     if arr.size == 0:
-        return arr.astype(np.uint16 if (vocab_size or 0) <= 0xFFFF else np.uint32)
-    if (vocab_size is None or vocab_size <= 0xFFFF) and int(arr.max()) <= 0xFFFF:
-        return arr.astype(np.uint16)
-    return arr.astype(np.uint32)
+        return np.zeros(0, dtype=np.uint16 if (vocab_size or 0) <= 0xFFFF else np.uint32)
+    # Convert block by block from the mapped file, so a multi-GB cache never sits in memory twice
+    # (an 8 GB u32 file used to need 8 GB + 4 GB at once).
+    block = _U32_READ_BLOCK
+    if vocab_size is None or vocab_size <= 0xFFFF:
+        if all(int(arr[i:i + block].max()) <= 0xFFFF for i in range(0, arr.size, block)):
+            out16 = np.empty(arr.size, dtype=np.uint16)
+            for i in range(0, arr.size, block):
+                out16[i:i + block] = arr[i:i + block]
+            return out16
+    out32 = np.empty(arr.size, dtype=np.uint32)
+    for i in range(0, arr.size, block):
+        out32[i:i + block] = arr[i:i + block]
+    return out32
 
 
 def load_cached_dataset(
