@@ -651,3 +651,39 @@ fn claim_by_id_enforces_deps_lease_and_expiry() {
     let tb = board.claim_by_id_at(b, "ui", 100, 320).unwrap();
     assert_eq!(tb.id, b);
 }
+
+#[cfg(unix)]
+#[test]
+fn file_board_skips_the_write_when_a_call_changes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let path = temp_board_path("noop");
+    let board = TaskBoard::open(&path).unwrap();
+    let id = board
+        .add_task(NewTask::new("t", "only task", "code"))
+        .unwrap();
+    let me = AgentSpec::new("worker", &[]);
+    let t = board.claim(&me, DEFAULT_LEASE_MS).unwrap().unwrap();
+    assert_eq!(t.id, id);
+    let before = fs::metadata(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    // Nothing left to claim: the file must not be rewritten (a write replaces it, so the inode changes).
+    for _ in 0..3 {
+        assert!(board.claim(&me, DEFAULT_LEASE_MS).unwrap().is_none());
+    }
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    // A real change is still written.
+    board.complete(id, "worker", "done").unwrap();
+    assert_ne!(fs::metadata(&path).unwrap().ino(), after.ino());
+    assert_eq!(
+        TaskBoard::open(&path)
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
+    let _ = fs::remove_file(&path);
+}

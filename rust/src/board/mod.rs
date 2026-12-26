@@ -47,6 +47,23 @@ pub const DEPENDENCY_FAILED_PREFIX: &str = "dependency #";
 /// Max characters of each dependency result forwarded into a dependent task's prompt.
 pub const MAX_DEP_RESULT_CHARS: usize = 4000;
 
+/// Read a board file: its state and the exact text read ("" when the file is missing).
+fn read_board_file(path: &Path) -> Result<(BoardState, String), String> {
+    let empty = || BoardState {
+        next_id: 1,
+        tasks: Vec::new(),
+        scorecard: AgentScorecard::default(),
+    };
+    match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok((empty(), text)),
+        Ok(text) => parse_board_json(&text)
+            .map(|st| (st, text))
+            .map_err(|e| format!("invalid board file {}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((empty(), String::new())),
+        Err(e) => Err(format!("cannot read board {}: {e}", path.display())),
+    }
+}
+
 /// Current wall-clock time in milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -493,21 +510,7 @@ impl TaskBoard {
                 .lock()
                 .map_err(|_| "board mutex poisoned".to_string())?
                 .clone()),
-            Backing::File { path, .. } => match fs::read_to_string(path) {
-                Ok(text) if text.trim().is_empty() => Ok(BoardState {
-                    next_id: 1,
-                    tasks: Vec::new(),
-                    scorecard: AgentScorecard::default(),
-                }),
-                Ok(text) => parse_board_json(&text)
-                    .map_err(|e| format!("invalid board file {}: {e}", path.display())),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(BoardState {
-                    next_id: 1,
-                    tasks: Vec::new(),
-                    scorecard: AgentScorecard::default(),
-                }),
-                Err(e) => Err(format!("cannot read board {}: {e}", path.display())),
-            },
+            Backing::File { path, .. } => read_board_file(path).map(|(st, _)| st),
         }
     }
 
@@ -541,9 +544,14 @@ impl TaskBoard {
                     return f(&mut snapshot);
                 }
                 let _lock = FileLock::acquire(lock_path, self.lock_timeout, self.stale_lock_after)?;
-                let mut st = self.load()?;
+                let (mut st, on_disk) = read_board_file(path)?;
                 let out = f(&mut st)?;
-                write_atomic(path, &board_to_json(&st))?;
+                let json = board_to_json(&st);
+                // A call that changed nothing (e.g. a claim with no ready task) leaves the file as it is:
+                // no write and no fsync while other agents wait for the lock.
+                if json != on_disk {
+                    write_atomic(path, &json)?;
+                }
                 *guard = st;
                 Ok(out)
             }
