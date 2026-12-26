@@ -255,6 +255,19 @@ KoBEST again, this time on every test item (1,404 / 1,000 / 500 / 397 / 1,260):
 - **Lower BPB did not mean a higher KoBEST.** The 3,000-step weights score best; after that SentiNeg (397 items, the noisiest task) fell from 0.514 to 0.388 while BPB kept improving. BoolQ and WiC stay at the always-same-answer floor for every model, KoGPT2 included, so the gap to KoGPT2 (0.04) is COPA and SentiNeg.
 - **Chat model** (same SFT on the 8,000-step weights, validation loss 2.49 vs 2.14 before): with lookup and copy-only decoding 118 of 124 held-out Korean articles exact (was 120) and 110 of 120 English (was 114); without lookup 0 exact. The earlier web-text chat model stays the better one to use.
 
+Educational web text and movie reviews (2026-12-25 / 26): 40 of the 120 files of `minpeter/fineweb-2-edu-korean` (FineWeb-2 Korean documents with an education score of 3 or more; the card names no license, the source is ODC-By), same filter as above (548,157 documents kept, 89,665 with personal details and 34,252 duplicates dropped), plus 194,527 NSMC movie reviews (`e9t/nsmc`, CC0; 21 reviews identical to SentiNeg test sentences dropped), plus a 25% sample of the earlier web mix, 110 KoBEST-overlap lines removed, cut to 2.15 GB to fit in memory: 452.8 M train tokens. From the 3,000-step weights above, 8,000 steps of 16,384 tokens (131 M tokens), lr 2e-4, about 23.5 hours on the 4-core CPU at 1,300-1,850 tok/s. Validation BPB on the new mix 1.154 -> 1.064.
+
+| Model | BoolQ | COPA | HellaSwag | SentiNeg | WiC | Mean |
+|---|---|---|---|---|---|---|
+| + edu web text and reviews, 2,000 steps | 0.334 | 0.531 | 0.401 | 0.422 | 0.328 | 0.403 |
+| + edu web text and reviews, 4,000 steps | 0.334 | 0.533 | **0.439** | 0.485 | 0.328 | **0.424** |
+| + edu web text and reviews, 6,000 steps | 0.335 | 0.529 | 0.418 | 0.336 | 0.328 | 0.389 |
+| + edu web text and reviews, 8,000 steps | 0.335 | 0.536 | 0.428 | 0.386 | 0.328 | 0.403 |
+| average of the 4,000 / 6,000 / 8,000 weights | 0.334 | 0.535 | 0.434 | 0.368 | 0.328 | 0.400 |
+
+- **No new best mean.** The 4,000-step weights tie the earlier 3,000-step weights (0.424 vs 0.425). HellaSwag rose to 0.439, above KoGPT2's 0.432; COPA moved little (0.53 vs KoGPT2 0.59).
+- **The movie reviews did not fix SentiNeg.** It still swings between 0.34 and 0.49 from one checkpoint to the next, and at 6,000 steps the model gave almost every item the same answer. SentiNeg has 397 items, so it moves the mean more than any other task.
+
 
 To train `high` long enough on a GPU, `colab/Nouslet_High_Korean_Colab.ipynb` downloads the three Korean Wikipedia shards, builds the corpus with `scripts/kowiki_corpus.py` (whole articles, the same train/val split as `data_prep`, titled train/val JSONL for the definition Q&A), trains `--tier high` for one pass over all of it (batch 16 x accumulation 2 = 16,384 tokens per step, fp16 on T4, bf16 on L4/A100), resumes from Google Drive after a disconnect, then runs the same SFT (plus 3,000 English definition Q&A when `EN_SHARE` > 0, default 0.2) and exports q8_0/q4_0. It was checked end to end on CPU with a tiny corpus; GPU speed and the resulting quality have not been measured yet.
 
