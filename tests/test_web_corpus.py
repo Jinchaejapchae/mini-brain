@@ -114,3 +114,52 @@ def test_drop_pattern_lines_with_and_without_grep(tmp_path: Path, monkeypatch, u
     assert mod.drop_pattern_lines(f, ["시험 문장이 들어 있다"], tmp_path) == 1
     assert f.read_text(encoding="utf-8") == "첫 줄은 그대로 둔다\n셋째 줄\n"
     assert mod.drop_pattern_lines(f, [], tmp_path) == 0
+
+
+def test_pack_and_unpack_round_trip(tmp_path: Path) -> None:
+    import numpy as np
+
+    from minibrain.data_prep import load_cached_dataset, prepare_dataset
+
+    tp = _load("token_cache_pack")
+    a, b = tmp_path / "a", tmp_path / "b"
+    prepare_dataset(out_dir=a, dataset="starter", vocab_size=512, seed=42)
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("\n".join(f"다른 문장 {i} 입니다." for i in range(300)) + "\n", encoding="utf-8")
+    prepare_dataset(out_dir=b, dataset="local", corpus=corpus, vocab_size=512, seed=42, tokenizer_path=a / "bpe.json")
+    packed = tmp_path / "packed"
+    manifest = tp.pack(packed, [a, b], chunk_tokens=1000)
+    assert len(manifest["train"]["chunks"]) > 1  # small chunks: the join across chunk edges is exercised
+    out = tmp_path / "unpacked"
+    tp.unpack(packed, out)
+    assert not (out / "train.bin").exists() and (out / "train.u16.bin").is_file()
+    _, ta, va, _ = load_cached_dataset(a)
+    _, tb, vb, _ = load_cached_dataset(b)
+    _, tl, vl, ml = load_cached_dataset(out)
+    assert tl == ta + tb and vl == va + vb and ml["train_tokens"] == len(ta) + len(tb)
+    _, tn, vn, _ = load_cached_dataset(out, as_numpy=True)
+    assert isinstance(tn, np.ndarray) and tn.dtype == np.uint16 and tn.tolist() == ta + tb
+    total = sum((packed / c["file"]).stat().st_size for c in manifest["train"]["chunks"])
+    assert total < 2 * len(tl)  # compressed below 2 bytes per token
+
+    # a damaged chunk is caught, and a pack without its manifest is refused
+    first = packed / manifest["train"]["chunks"][0]["file"]
+    first.write_bytes(first.read_bytes()[:-3] + b"xyz")
+    with pytest.raises(SystemExit):
+        tp.unpack(packed, tmp_path / "bad")
+    (packed / "pack.json").unlink()
+    with pytest.raises(SystemExit):
+        tp.unpack(packed, tmp_path / "bad2")
+
+
+def test_pack_refuses_mixed_tokenizers(tmp_path: Path) -> None:
+    from minibrain.data_prep import prepare_dataset
+
+    tp = _load("token_cache_pack")
+    a, c = tmp_path / "a", tmp_path / "c"
+    prepare_dataset(out_dir=a, dataset="starter", vocab_size=512, seed=42)
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("\n".join(f"문장 {i}" for i in range(200)) + "\n", encoding="utf-8")
+    prepare_dataset(out_dir=c, dataset="local", corpus=corpus, vocab_size=300, seed=7)
+    with pytest.raises(SystemExit):
+        tp.pack(tmp_path / "p", [a, c])

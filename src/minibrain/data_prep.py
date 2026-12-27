@@ -612,12 +612,25 @@ def read_u32_array(path: Path, vocab_size: int | None = None) -> np.ndarray:
     return out32
 
 
+def read_u16_array(path: Path) -> np.ndarray:
+    """A little-endian 2-byte token file, memory-mapped read-only: training reads it from disk as it goes, so a
+    multi-GB cache costs page cache, not a second copy in RAM."""
+    import numpy as np
+
+    if Path(path).stat().st_size == 0:
+        return np.zeros(0, dtype=np.uint16)
+    return np.memmap(path, dtype="<u2", mode="r")
+
+
 def load_cached_dataset(
     data_dir: Path, as_numpy: bool = False
 ) -> tuple[ByteBPETokenizer, TokenStream, TokenStream, dict[str, Any]]:
     """Load tokenizer + train/val streams. `as_numpy=True` returns numpy arrays instead of Python lists."""
     d = data_dir.resolve()
-    missing = [n for n in ("meta.json", "bpe.json", "train.bin", "val.bin") if not (d / n).is_file()]
+    # A cache unpacked by scripts/token_cache_pack.py holds 2-byte ids (train.u16.bin / val.u16.bin) instead.
+    u16 = (d / "train.u16.bin").is_file() and (d / "val.u16.bin").is_file()
+    bins = ("train.u16.bin", "val.u16.bin") if u16 else ("train.bin", "val.bin")
+    missing = [n for n in ("meta.json", "bpe.json", *bins) if not (d / n).is_file()]
     if missing:
         raise CacheIncompleteError(
             f"[오류] 데이터 캐시가 불완전합니다 ({d}: 없는 파일 {', '.join(missing)}). 만들던 중 중단된 캐시일 수 있습니다. "
@@ -626,9 +639,14 @@ def load_cached_dataset(
             f"interrupted. Rerun `python -m minibrain.data_prep --out {d} ...`."
         )
     tok = ByteBPETokenizer.load(d / "bpe.json")
-    if as_numpy:
-        train_ids: TokenStream = read_u32_array(d / "train.bin", tok.vocab_size)
-        val_ids: TokenStream = read_u32_array(d / "val.bin", tok.vocab_size)
+    if u16:
+        train_ids: TokenStream = read_u16_array(d / bins[0])
+        val_ids: TokenStream = read_u16_array(d / bins[1])
+        if not as_numpy:
+            train_ids, val_ids = train_ids.tolist(), val_ids.tolist()
+    elif as_numpy:
+        train_ids = read_u32_array(d / "train.bin", tok.vocab_size)
+        val_ids = read_u32_array(d / "val.bin", tok.vocab_size)
     else:
         train_ids = _read_u32(d / "train.bin")
         val_ids = _read_u32(d / "val.bin")
