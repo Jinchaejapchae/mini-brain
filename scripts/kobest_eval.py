@@ -76,7 +76,7 @@ def evaluate(rows_by_task: dict[str, list[dict[str, Any]]],
     return out
 
 
-def nouslet_scorer(ckpt: Path) -> Callable[[str, str], tuple[float, int]]:
+def nouslet_scorer(ckpt: Path, device: str = "cpu") -> Callable[[str, str], tuple[float, int]]:
     import torch
     import torch.nn.functional as F
 
@@ -86,6 +86,7 @@ def nouslet_scorer(ckpt: Path) -> Callable[[str, str], tuple[float, int]]:
     cfg, tok, weights = load_checkpoint(ckpt)
     model = ModernGPT(cfg)
     model.load_state_dict(weights)
+    model.to(device)
     model.eval()
     block = cfg.block_size
 
@@ -101,10 +102,10 @@ def nouslet_scorer(ckpt: Path) -> Callable[[str, str], tuple[float, int]]:
             cut = len(full) - block
             full, k = full[cut:], max(1, k - cut)
         with torch.no_grad():
-            logits, _ = model(torch.tensor([full]))
+            logits, _ = model(torch.tensor([full], device=device))
         logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
-        target = torch.tensor(full[1:])
-        lp = logp[torch.arange(len(full) - 1), target][k - 1:].sum().item()
+        target = torch.tensor(full[1:], device=device)
+        lp = logp[torch.arange(len(full) - 1, device=device), target][k - 1:].sum().item()
         return float(lp), len(continuation)
 
     return score
@@ -163,13 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tasks", default=",".join(TASKS))
     ap.add_argument("--limit", type=int, default=None, help="First N rows of each task (default all)")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--device", default="cpu", help="cpu or cuda (Nouslet checkpoints only)")
     args = ap.parse_args(argv)
     tasks = [t for t in args.tasks.split(",") if t]
     bad = [t for t in tasks if t not in TASKS]
     if bad:
         ap.error(f"unknown task(s): {bad}")
     t0 = time.time()
-    scorer = nouslet_scorer(args.load) if args.load else hf_scorer(args.hf)
+    scorer = nouslet_scorer(args.load, args.device) if args.load else hf_scorer(args.hf)
     res = evaluate(load_rows(args.data_dir, tasks, args.limit), scorer)
     mean_f1 = sum(r["macro_f1"] for r in res.values()) / len(res)
     for task, r in res.items():

@@ -164,6 +164,21 @@ def test_sample_batch_tiny_stream_branch_identical() -> None:
         assert xo.shape == xn.shape and yo.shape == yn.shape and torch.equal(xo, xn) and torch.equal(yo, yn)
 
 
+def test_numpy_stream_loading_converts_in_blocks(tmp_path: Path, monkeypatch) -> None:
+    import minibrain.data_prep as dp
+
+    monkeypatch.setattr(dp, "_U32_READ_BLOCK", 4)
+    p = tmp_path / "t.bin"
+    ids = list(range(11))
+    _write_u32(p, ids)
+    a = read_u32_array(p)
+    assert a.dtype == np.uint16 and a.tolist() == ids
+    late_big = [1, 2, 3, 4, 5, 6, 7, 70000, 9]  # the id that needs u32 sits in the second block
+    _write_u32(p, late_big)
+    b = read_u32_array(p)
+    assert b.dtype == np.uint32 and b.tolist() == late_big
+
+
 def test_numpy_stream_loading_round_trip(tmp_path: Path) -> None:
     ids = [0, 1, 65535, 7, 300, 4242] * 50
     p = tmp_path / "t.bin"
