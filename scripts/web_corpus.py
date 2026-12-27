@@ -99,7 +99,10 @@ def drop_pattern_lines(path: Path, patterns: list[str], workdir: Path) -> int:
         pat_file = workdir / ".kobest_patterns.txt"
         pat_file.write_text("\n".join(patterns) + "\n", encoding="utf-8", newline="\n")
         with open(kept, "wb") as fo:
-            r = subprocess.run([grep, "-v", "-F", "-f", str(pat_file), str(path)], stdout=fo, env={**os.environ, "LC_ALL": "C"})
+            # -a: read the chunk as text even when a document holds a NUL byte. Without it grep calls the file
+            # binary, prints only "binary file matches" and exits 0, and the whole chunk would be replaced by nothing.
+            r = subprocess.run([grep, "-a", "-v", "-F", "-f", str(pat_file), str(path)], stdout=fo,
+                               env={**os.environ, "LC_ALL": "C"})
         if r.returncode not in (0, 1):  # 1 = every line matched (nothing kept)
             raise RuntimeError(f"grep failed with exit {r.returncode}")
     else:
